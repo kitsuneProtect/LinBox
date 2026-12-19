@@ -1,0 +1,14 @@
+{
+  "name": "@sandbox/tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opentui/core": "0.9.18",
+    "@opentui/solid": "0.9.18",
+    "@opentui/keymap": "0.9.18",
+    "@sandbox/client": "workspace:*",
+    "@sandbox/shared": "workspace:*",
+    "solid-js": "1.9.17"
+  }
+}

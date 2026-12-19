@@ -1,0 +1,2105 @@
+import { createSignal, For, Show, onMount, onCleanup, createMemo } from "solid-js";
+import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid";
+import { ensureDaemon, rpcCall } from "@sandbox/client";
+import type {
+  BoxInfo,
+  ChangeEntry,
+  ChangesResult,
+  CommitResult,
+  ConnectionEntry,
+  ConnectionsResult,
+  FileActivity,
+  FileGraphResult,
+  FilesystemMode,
+  GuiConfig,
+  LogsResult,
+  ProcessNode,
+  ProcessesResult,
+} from "@sandbox/shared";
+import { theme, statusColor, statusDot } from "./theme";
+import { copyToClipboard } from "./clipboard";
+import { buildConnectionGraph, buildFileGraph } from "./graph";
+
+type View = "main" | "new" | "edit" | "logs" | "run" | "help" | "confirm-delete";
+type PreviewTab = "log" | "files" | "net";
+const PREVIEW_TABS: PreviewTab[] = ["log", "files", "net"];
+const SIDEBAR_WIDTH = 40;
+
+const FS_MODES: FilesystemMode[] = ["overlay", "ephemeral", "readonly"];
+const FORM_FIELDS = [
+  "name",
+  "description",
+  "command",
+  "dataDir",
+  "filesystem",
+  "network",
+  "proxy",
+  "wayland",
+  "x11",
+  "audio",
+  "gpu",
+  "dbus",
+  "security",
+  "audit",
+  "trace",
+] as const;
+type FormField = (typeof FORM_FIELDS)[number];
+const EDIT_FIELDS = [
+  "description",
+  "command",
+  "hostname",
+  "dataDir",
+  "filesystem",
+  "network",
+  "proxy",
+  "wayland",
+  "x11",
+  "audio",
+  "gpu",
+  "dbus",
+  "security",
+  "seccomp",
+  "audit",
+  "trace",
+  "memory",
+  "pids",
+  "cpu",
+] as const;
+type EditField = (typeof EDIT_FIELDS)[number];
+
+function truncate(s: string, max: number): string {
+  if (s.length <= max) return s;
+  return s.slice(0, Math.max(0, max - 1)) + "…";
+}
+
+const EDIT_TOGGLES = [
+  "filesystem",
+  "network",
+  "wayland",
+  "x11",
+  "audio",
+  "gpu",
+  "dbus",
+  "security",
+  "seccomp",
+  "audit",
+  "trace",
+] as const;
+const NEW_TOGGLES = ["filesystem", "network", "wayland", "x11", "audio", "gpu", "dbus", "security", "audit", "trace"] as const;
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+interface ProcessRow {
+  prefix: string;
+  name: string;
+  uid: number;
+}
+
+function flattenProcessTree(nodes: ProcessNode[], maxWidth: number): ProcessRow[] {
+  const rows: ProcessRow[] = [];
+  const walk = (list: ProcessNode[], guides: boolean[]) => {
+    list.forEach((node, idx) => {
+      const last = idx === list.length - 1;
+      const guide = guides.map((more) => (more ? "│  " : "   ")).join("");
+      const prefix = `${guide}${last ? "└─" : "├─"}`;
+      const uidText = `uid ${node.uid}`;
+      const nameWidth = Math.max(4, maxWidth - prefix.length - 2 - uidText.length);
+      rows.push({ prefix, name: truncate(node.name, nameWidth), uid: node.uid });
+      if (node.children.length > 0) walk(node.children, [...guides, !last]);
+    });
+  };
+  walk(nodes, []);
+  return rows;
+}
+
+export function App() {
+  const dimensions = useTerminalDimensions();
+  const renderer = useRenderer();
+  const [boxes, setBoxes] = createSignal<BoxInfo[]>([]);
+  const [processTrees, setProcessTrees] = createSignal<Record<string, ProcessNode[]>>({});
+  const [selected, setSelected] = createSignal(0);
+  const [view, setView] = createSignal<View>("main");
+  const [logs, setLogs] = createSignal("");
+  const [logScroll, setLogScroll] = createSignal(0);
+  const [previewLogScroll, setPreviewLogScroll] = createSignal(0);
+  const [previewTab, setPreviewTab] = createSignal<PreviewTab>("log");
+  const [previewRows, setPreviewRows] = createSignal(8);
+  const [toast, setToast] = createSignal<{ kind: "info" | "error" | "success"; text: string } | null>(null);
+  const [lastError, setLastError] = createSignal("");
+  const [connected, setConnected] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+
+  // new-box form
+  const [field, setField] = createSignal<FormField>("name");
+  const [fName, setFName] = createSignal("");
+  const [fDesc, setFDesc] = createSignal("");
+  const [fCommand, setFCommand] = createSignal("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
+  const [fDataDir, setFDataDir] = createSignal("");
+  const [fMode, setFMode] = createSignal<FilesystemMode>("overlay");
+  const [fNet, setFNet] = createSignal(false);
+  const [fProxy, setFProxy] = createSignal("");
+  const [fWayland, setFWayland] = createSignal(true);
+  const [fX11, setFX11] = createSignal(true);
+  const [fAudio, setFAudio] = createSignal(true);
+  const [fGpu, setFGpu] = createSignal(true);
+  const [fDbus, setFDbus] = createSignal(true);
+  const [fStrict, setFStrict] = createSignal(false);
+  const [fAudit, setFAudit] = createSignal(true);
+  const [fTrace, setFTrace] = createSignal(false);
+
+  // edit-box form
+  const [eField, setEField] = createSignal<EditField>("description");
+  const [eDesc, setEDesc] = createSignal("");
+  const [eCommand, setECommand] = createSignal("");
+  const [eHostname, setEHostname] = createSignal("");
+  const [eDataDir, setEDataDir] = createSignal("");
+  const [eMode, setEMode] = createSignal<FilesystemMode>("overlay");
+  const [eNet, setENet] = createSignal(false);
+  const [eProxy, setEProxy] = createSignal("");
+  const [eWayland, setEWayland] = createSignal(true);
+  const [eX11, setEX11] = createSignal(true);
+  const [eAudio, setEAudio] = createSignal(true);
+  const [eGpu, setEGpu] = createSignal(true);
+  const [eDbus, setEDbus] = createSignal(true);
+  const [eStrict, setEStrict] = createSignal(false);
+  const [eSeccomp, setESeccomp] = createSignal(true);
+  const [eAudit, setEAudit] = createSignal(true);
+  const [eTrace, setETrace] = createSignal(false);
+  const [eMem, setEMem] = createSignal("");
+  const [ePids, setEPids] = createSignal("");
+  const [eCpu, setECpu] = createSignal("");
+
+  // files preview (files tab)
+  const [changes, setChanges] = createSignal<ChangeEntry[]>([]);
+  const [changesTotal, setChangesTotal] = createSignal(0);
+  const [changesScroll, setChangesScroll] = createSignal(0);
+  const [filesMode, setFilesMode] = createSignal<"table" | "graph">("table");
+  const [fileActivities, setFileActivities] = createSignal<FileActivity[]>([]);
+  const [fileAuditAvailable, setFileAuditAvailable] = createSignal(false);
+  const [fileTraceEnabled, setFileTraceEnabled] = createSignal(false);
+
+  // network preview (net tab)
+  const [connections, setConnections] = createSignal<ConnectionEntry[]>([]);
+  const [tracedConnections, setTracedConnections] = createSignal<ConnectionEntry[]>([]);
+  const [netRunning, setNetRunning] = createSignal(false);
+  const [netScroll, setNetScroll] = createSignal(0);
+  const [netMode, setNetMode] = createSignal<"table" | "graph">("table");
+
+  // run-command form
+  const [runCommand, setRunCommand] = createSignal("");
+
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  function showToast(kind: "info" | "error" | "success", text: string) {
+    if (kind === "error") setLastError(text);
+    setToast({ kind, text });
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => setToast(null), 3500);
+  }
+
+  async function copyText(text: string, label: string) {
+    if (!text || text.trim().length === 0) {
+      showToast("info", "Nothing to copy");
+      return;
+    }
+    const res = await copyToClipboard(text, (t) => renderer.copyToClipboardOSC52(t));
+    if (res.ok) {
+      showToast("success", `Copied ${label} (${res.method})`);
+    } else if (res.fallbackPath) {
+      showToast("info", `Clipboard unavailable — saved to ${res.fallbackPath}`);
+    } else {
+      showToast("error", "Clipboard unavailable");
+    }
+  }
+
+  function changesAsText(): string {
+    return changes()
+      .map((c) => `${c.action.padEnd(9)} ${String(c.size).padStart(10)}  ${c.path}`)
+      .join("\n");
+  }
+
+  function connectionRemote(c: ConnectionEntry): string {
+    if (c.state === "DNS") {
+      if (!c.remoteHost) return "-";
+      return c.remotePort > 0 ? `${c.remoteHost}:${c.remotePort}` : c.remoteHost;
+    }
+    if (c.protocol === "unix") return c.remoteAddress ? `unix:${c.remoteAddress}` : "-";
+    if (c.state === "LISTEN") return "-";
+    if (!c.remoteAddress && c.remotePort === 0) return "-";
+    if (c.remotePort === 0 && (c.remoteAddress === "0.0.0.0" || c.remoteAddress === "::")) return "-";
+    const ip = c.protocol === "tcp6" || c.protocol === "udp6" ? `[${c.remoteAddress}]` : c.remoteAddress;
+    const host = c.remoteHost ? `${c.remoteHost} ` : "";
+    return `${host}${ip}:${c.remotePort}`;
+  }
+
+  function connectionLocal(c: ConnectionEntry): string {
+    if (c.protocol === "unix") return c.localAddress ? `unix:${c.localAddress}` : "-";
+    if (!c.localAddress) return "-";
+    return `${c.localAddress}:${c.localPort}`;
+  }
+
+  function connectionsAsText(): string {
+    return allConnections()
+      .map(
+        (c) =>
+          `${c.process}(${c.pid})  ${c.protocol}  ${connectionLocal(c)} -> ${connectionRemote(c)}  ${c.state}${c.source === "trace" ? " [trace]" : ""}`,
+      )
+      .join("\n");
+  }
+
+  async function refreshConnections(silent = true) {
+    const box = selectedBox();
+    if (!box) return;
+    const name = box.config.name;
+    try {
+      const res = await rpcCall<ConnectionsResult>("boxes.connections", { name });
+      if (selectedBox()?.config.name !== name) return;
+      setConnections(res.connections);
+      setTracedConnections(res.traced ?? []);
+      setNetRunning(res.running);
+    } catch (error) {
+      if (!silent) showToast("error", error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  const HELP_TEXT = `Sandbox — Linux-native isolation manager
+
+Keys:
+  ↑/↓ or j/k   select sandbox
+  r / Enter    start default command
+  c            run custom command in the box
+  s            stop running sandbox
+  l            view full logs (y copies all)
+  Tab / Shift+Tab  switch preview tab: log / files / net
+  g            toggle table / graph in the files or net tab
+  Shift+↑/↓    scroll preview one line (log / files / net; mouse wheel too)
+  PgUp/PgDn    scroll preview by page (Home/End jump to top / bottom)
+  Shift+C      commit changed files to host (files tab)
+  e            edit sandbox settings (Trace true/false, Audit)
+  y            copy active tab content (log / files / net)
+  n            create new sandbox
+  d            delete selected sandbox
+  Shift+R      refresh now
+  ? / h        this help (y copies help)
+  q / Ctrl+C   quit
+
+Mouse: drag to select text (copied on release); Ctrl+Shift+C, Ctrl+C or y copies the selection too.
+Esc clears the selection.
+`;
+
+  const selectedBox = createMemo(() => {
+    const list = boxes();
+    if (list.length === 0) return undefined;
+    return list[Math.min(selected(), list.length - 1)];
+  });
+
+  let refreshing = false;
+  async function refresh(silent = true) {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const list = await rpcCall<BoxInfo[]>("boxes.list");
+      setBoxes(list);
+      setConnected(true);
+      if (selected() >= list.length) setSelected(Math.max(0, list.length - 1));
+      const running = list.filter((b) => b.runtime.status === "running");
+      if (running.length > 0) {
+        const entries = await Promise.all(
+          running.map(async (b) => {
+            try {
+              const res = await rpcCall<ProcessesResult>("boxes.processes", { name: b.config.name });
+              return [b.config.name, res.processes] as const;
+            } catch {
+              return [b.config.name, [] as ProcessNode[]] as const;
+            }
+          }),
+        );
+        const map: Record<string, ProcessNode[]> = {};
+        for (const [name, procs] of entries) map[name] = procs;
+        setProcessTrees(map);
+      } else {
+        setProcessTrees({});
+      }
+      const box = list[Math.min(selected(), list.length - 1)];
+      if (box && view() === "main") {
+        if (previewTab() === "log") {
+          const res = await rpcCall<LogsResult>("boxes.logs", { name: box.config.name, lines: 120 });
+          setLogs(res.content);
+        } else if (previewTab() === "files") {
+          await refreshChanges(true);
+        } else {
+          await refreshConnections(true);
+        }
+      }
+    } catch (error) {
+      setConnected(false);
+      if (!silent) showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function refreshLogs() {
+    const box = selectedBox();
+    if (!box) {
+      setLogs("");
+      return;
+    }
+    try {
+      const res = await rpcCall<LogsResult>("boxes.logs", { name: box.config.name, lines: 400 });
+      setLogs(res.content);
+      setLogScroll(0);
+    } catch {
+      setLogs("");
+    }
+  }
+
+  onMount(async () => {
+    // Copy-on-select: releasing the mouse over selected text copies it immediately,
+    // so Ctrl+Shift+C works even in terminals that intercept that shortcut themselves.
+    const onSelection = (selection: any) => {
+      const text: string = selection?.getSelectedText?.() ?? "";
+      if (!text.trim()) return;
+      const a = selection?.anchor;
+      const f = selection?.focus;
+      if (a && f && a.x === f.x && a.y === f.y) return;
+      void copyText(text, "selection");
+    };
+    (renderer as any).on?.("selection", onSelection);
+    try {
+      await ensureDaemon();
+      setConnected(true);
+      await refresh();
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    }
+    const timer = setInterval(() => {
+      void refresh();
+    }, 1500);
+    onCleanup(() => {
+      clearInterval(timer);
+      if (toastTimer) clearTimeout(toastTimer);
+      (renderer as any).off?.("selection", onSelection);
+    });
+  });
+
+  function resetForm() {
+    setField("name");
+    setFName("");
+    setFDesc("");
+    setFCommand("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
+    setFDataDir("");
+    setFMode("overlay");
+    setFNet(false);
+    setFProxy("");
+    setFWayland(true);
+    setFX11(true);
+    setFAudio(true);
+    setFGpu(true);
+    setFDbus(true);
+    setFStrict(false);
+    setFAudit(true);
+    setFTrace(false);
+  }
+
+  async function createBox() {
+    const name = fName().trim();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(name)) {
+      showToast("error", "Name: [a-zA-Z0-9][a-zA-Z0-9._-]{0,47}");
+      return;
+    }
+    setBusy(true);
+    try {
+      await rpcCall("boxes.create", {
+        input: {
+          name,
+          description: fDesc().trim(),
+          command: fCommand().trim() || undefined,
+          storagePath: fDataDir().trim() || undefined,
+          filesystemMode: fMode(),
+          networkEnabled: fNet(),
+          proxy: fProxy().trim() || undefined,
+          gui: {
+            enabled: fWayland() || fX11() || fAudio() || fGpu() || fDbus(),
+            wayland: fWayland(),
+            x11: fX11(),
+            audio: fAudio(),
+            gpu: fGpu(),
+            dbus: fDbus(),
+          },
+          security: { seccomp: true, disableUserns: fStrict(), dropCaps: true },
+          audit: fAudit(),
+          trace: fTrace(),
+        },
+      });
+      setView("main");
+      await refresh(false);
+      const list = boxes();
+      const idx = list.findIndex((b) => b.config.name === name);
+      if (idx >= 0) setSelected(idx);
+      showToast("success", `Sandbox "${name}" created`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openEdit() {
+    const box = selectedBox();
+    if (!box) {
+      showToast("info", "Select a sandbox first");
+      return;
+    }
+    const c = box.config;
+    setEDesc(c.description ?? "");
+    setECommand(c.command);
+    setEHostname(c.hostname ?? c.name);
+    setEDataDir(c.storagePath ?? "");
+    setEMode(c.filesystem.mode);
+    setENet(c.network.enabled);
+    setEProxy(c.network.proxy ?? "");
+    setEWayland(c.gui.enabled && c.gui.wayland);
+    setEX11(c.gui.enabled && c.gui.x11);
+    setEAudio(c.gui.enabled && c.gui.audio);
+    setEGpu(c.gui.enabled && c.gui.gpu);
+    setEDbus(c.gui.enabled && c.gui.dbus);
+    setEStrict(c.security.disableUserns);
+    setESeccomp(c.security.seccomp);
+    setEAudit(c.audit ?? true);
+    setETrace(c.trace ?? false);
+    setEMem(c.limits.memoryMb ? String(c.limits.memoryMb) : "");
+    setEPids(c.limits.pidsMax ? String(c.limits.pidsMax) : "");
+    setECpu(c.limits.cpuPercent ? String(c.limits.cpuPercent) : "");
+    setEField("description");
+    setView("edit");
+  }
+
+  function parseLimitField(value: string, label: string): number | undefined {
+    const v = value.trim();
+    if (v === "" || v === "0") return undefined;
+    if (!/^\d+$/.test(v) || Number(v) <= 0) throw new Error(`${label}: positive integer or empty`);
+    return Number(v);
+  }
+
+  async function saveEdit() {
+    const box = selectedBox();
+    if (!box) return;
+    setBusy(true);
+    try {
+      const memoryMb = parseLimitField(eMem(), "Memory MB");
+      const pidsMax = parseLimitField(ePids(), "PIDs max");
+      const cpuPercent = parseLimitField(eCpu(), "CPU %");
+      const gui: GuiConfig = {
+        enabled: eWayland() || eX11() || eAudio() || eGpu() || eDbus(),
+        wayland: eWayland(),
+        x11: eX11(),
+        audio: eAudio(),
+        gpu: eGpu(),
+        dbus: eDbus(),
+      };
+      const patch = {
+        description: eDesc().trim(),
+        command: eCommand().trim() || box.config.command,
+        hostname: eHostname().trim() || box.config.name,
+        storagePath: eDataDir().trim() || undefined,
+        filesystem: { ...box.config.filesystem, mode: eMode() },
+        network: { ...box.config.network, enabled: eNet(), proxy: eProxy().trim() },
+        gui,
+        security: { ...box.config.security, seccomp: eSeccomp(), disableUserns: eStrict(), dropCaps: true },
+        audit: eAudit(),
+        trace: eTrace(),
+        limits: { memoryMb, pidsMax, cpuPercent },
+      };
+      await rpcCall("boxes.update", { name: box.config.name, patch });
+      setView("main");
+      await refresh(false);
+      showToast(
+        "success",
+        box.runtime.status === "running" ? "Saved — restart box (s, r) to apply" : "Settings saved",
+      );
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startSelected(commandOverride?: string) {
+    const box = selectedBox();
+    if (!box) return;
+    setBusy(true);
+    try {
+      await rpcCall("boxes.start", { name: box.config.name, command: commandOverride });
+      setView("main");
+      await refresh(false);
+      showToast("success", `Started "${box.config.name}"`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runSelectedCommand(command: string) {
+    const box = selectedBox();
+    if (!box) return;
+    setBusy(true);
+    try {
+      const res = await rpcCall<{ mode: "started" | "spawned"; pid?: number }>("boxes.spawn", {
+        name: box.config.name,
+        command,
+      });
+      setView("main");
+      await refresh(false);
+      showToast("success", res.mode === "spawned" ? `Started in "${box.config.name}"` : `Started "${box.config.name}"`);
+      setTimeout(() => void refresh(), 600);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function loadFileData(name: string): Promise<boolean> {
+    const [res, fg] = await Promise.all([
+      rpcCall<ChangesResult>("boxes.changes", { name }),
+      rpcCall<FileGraphResult>("boxes.filegraph", { name }),
+    ]);
+    if (selectedBox()?.config.name !== name) return false;
+    setChanges(res.changes);
+    setChangesTotal(res.totalSize);
+    setFileActivities(fg.activities);
+    setFileAuditAvailable(fg.auditAvailable);
+    setFileTraceEnabled(Boolean(fg.traceEnabled));
+    return true;
+  }
+
+  async function refreshChanges(silent = true) {
+    const box = selectedBox();
+    if (!box) return;
+    try {
+      await loadFileData(box.config.name);
+    } catch (error) {
+      if (!silent) showToast("error", error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  function switchPreviewTab(tab: PreviewTab) {
+    setPreviewTab(tab);
+    const box = selectedBox();
+    if (!box) return;
+    if (tab === "log") void refreshLogs();
+    else if (tab === "files") void refreshChanges(true);
+    else void refreshConnections(true);
+  }
+
+  function cyclePreviewTab(dir: 1 | -1 = 1) {
+    const idx = PREVIEW_TABS.indexOf(previewTab());
+    switchPreviewTab(PREVIEW_TABS[(idx + dir + PREVIEW_TABS.length) % PREVIEW_TABS.length]);
+  }
+
+  function refreshActivePreview() {
+    const box = selectedBox();
+    if (!box) return;
+    if (previewTab() === "log") {
+      setLogScroll(0);
+      setPreviewLogScroll(0);
+      void refreshLogs();
+    } else if (previewTab() === "files") {
+      setChangesScroll(0);
+      void refreshChanges(true);
+    } else {
+      setNetScroll(0);
+      void refreshConnections(true);
+    }
+  }
+
+  function scrollPreviewBy(delta: number) {
+    const tab = previewTab();
+    if (tab === "log") {
+      setPreviewLogScroll((s) => Math.max(0, Math.min(logScrollMax(), s - delta)));
+    } else if (tab === "files") {
+      setChangesScroll((s) => Math.max(0, Math.min(filesScrollMax(), s + delta)));
+    } else {
+      setNetScroll((s) => Math.max(0, Math.min(netScrollMax(), s + delta)));
+    }
+  }
+
+  function scrollPreviewPage(dir: -1 | 1) {
+    const tab = previewTab();
+    if (tab === "log") {
+      const page = logViewHeight();
+      setPreviewLogScroll((s) => Math.max(0, Math.min(logScrollMax(), s - dir * page)));
+    } else if (tab === "files") {
+      const page = filesViewHeight();
+      setChangesScroll((s) => Math.max(0, Math.min(filesScrollMax(), s + dir * page)));
+    } else {
+      const page = netViewHeight();
+      setNetScroll((s) => Math.max(0, Math.min(netScrollMax(), s + dir * page)));
+    }
+  }
+
+  function scrollPreviewTo(pos: "top" | "bottom") {
+    const tab = previewTab();
+    if (tab === "log") {
+      setPreviewLogScroll(pos === "top" ? logScrollMax() : 0);
+    } else if (tab === "files") {
+      setChangesScroll(pos === "top" ? 0 : filesScrollMax());
+    } else {
+      setNetScroll(pos === "top" ? 0 : netScrollMax());
+    }
+  }
+
+  function fileActivitiesAsText(): string {
+    return fileActivities()
+      .map((a) => {
+        const chain = a.chain.length > 0 ? a.chain.join(" → ") : a.process;
+        return `${chain} (${a.pid}) --${a.action}--> ${a.path}${a.oldPath ? ` (from ${a.oldPath})` : ""} [${a.source}]`;
+      })
+      .join("\n");
+  }
+
+  async function commitAllChanges() {
+    const box = selectedBox();
+    if (!box) return;
+    setBusy(true);
+    try {
+      const res = await rpcCall<CommitResult>("boxes.commit", { name: box.config.name });
+      await refresh(false);
+      await refreshChanges(true);
+      if (res.errors.length > 0) {
+        showToast("error", `Committed ${res.committed}, deleted ${res.deleted}, errors: ${res.errors[0]}`);
+      } else {
+        showToast("success", `Committed ${res.committed} file(s) to host, deleted ${res.deleted}`);
+      }
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function stopSelected() {
+    const box = selectedBox();
+    if (!box) return;
+    setBusy(true);
+    try {
+      await rpcCall("boxes.stop", { name: box.config.name });
+      await refresh(false);
+      showToast("info", `Stopped "${box.config.name}"`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteSelected() {
+    const box = selectedBox();
+    if (!box) return;
+    setBusy(true);
+    try {
+      await rpcCall("boxes.delete", { name: box.config.name, purge: true });
+      setView("main");
+      await refresh(false);
+      showToast("info", `Deleted "${box.config.name}"`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function currentTextField(): { get: () => string; set: (v: string) => void } | undefined {
+    switch (field()) {
+      case "name":
+        return { get: fName, set: setFName };
+      case "description":
+        return { get: fDesc, set: setFDesc };
+      case "command":
+        return { get: fCommand, set: setFCommand };
+      case "dataDir":
+        return { get: fDataDir, set: setFDataDir };
+      case "proxy":
+        return { get: fProxy, set: setFProxy };
+      default:
+        return undefined;
+    }
+  }
+
+  function cycleField(dir: 1 | -1) {
+    const idx = FORM_FIELDS.indexOf(field());
+    const next = (idx + dir + FORM_FIELDS.length) % FORM_FIELDS.length;
+    setField(FORM_FIELDS[next]);
+  }
+
+  function currentEditTextField(): { get: () => string; set: (v: string) => void } | undefined {
+    switch (eField()) {
+      case "description":
+        return { get: eDesc, set: setEDesc };
+      case "command":
+        return { get: eCommand, set: setECommand };
+      case "hostname":
+        return { get: eHostname, set: setEHostname };
+      case "dataDir":
+        return { get: eDataDir, set: setEDataDir };
+      case "proxy":
+        return { get: eProxy, set: setEProxy };
+      case "memory":
+        return { get: eMem, set: setEMem };
+      case "pids":
+        return { get: ePids, set: setEPids };
+      case "cpu":
+        return { get: eCpu, set: setECpu };
+      default:
+        return undefined;
+    }
+  }
+
+  function cycleEditField(dir: 1 | -1) {
+    const idx = EDIT_FIELDS.indexOf(eField());
+    const next = (idx + dir + EDIT_FIELDS.length) % EDIT_FIELDS.length;
+    setEField(EDIT_FIELDS[next]);
+  }
+
+  usePaste((event) => {
+    const text = new TextDecoder().decode(event.bytes).replace(/\r?\n/g, " ");
+    if (view() === "new") {
+      const tf = currentTextField();
+      if (tf) tf.set(tf.get() + text);
+    } else if (view() === "edit") {
+      const tf = currentEditTextField();
+      if (tf) tf.set(tf.get() + text);
+    } else if (view() === "run") {
+      setRunCommand(runCommand() + text);
+    }
+  });
+
+  useKeyboard((key) => {
+    if (key.eventType === "release") return;
+    const name = key.name;
+
+    // Copy selected text (mouse drag) with Ctrl+C / Ctrl+Shift+C / Super+C / Ctrl+Insert.
+    const isCopyCombo =
+      (key.ctrl && name === "c") ||
+      (key.ctrl && key.shift && name === "c") ||
+      (key.super && name === "c") ||
+      (key.ctrl && name === "insert");
+    if (isCopyCombo) {
+      const selection = renderer.getSelection();
+      const selected = selection?.getSelectedText?.() ?? "";
+      if (selected.trim().length > 0) {
+        key.preventDefault?.();
+        key.stopPropagation?.();
+        void copyText(selected, "selection");
+        return;
+      }
+      // Ctrl+Shift+C with no selection should never quit the app.
+      if (key.ctrl && (key.shift || name === "insert")) {
+        key.preventDefault?.();
+        return;
+      }
+    }
+
+    if (name === "escape") {
+      if (renderer.getSelection()) {
+        renderer.clearSelection();
+        return;
+      }
+      if (view() !== "main") {
+        setView("main");
+      }
+      return;
+    }
+
+    if (view() === "help") {
+      if (name === "y") {
+        void copyText(HELP_TEXT, "help");
+        return;
+      }
+      if (name === "return" || name === "enter" || name === "?" || name === "q") setView("main");
+      return;
+    }
+
+    if (view() === "confirm-delete") {
+      if (name === "y") void deleteSelected();
+      else if (name === "n" || name === "escape") setView("main");
+      return;
+    }
+
+    if (view() === "logs") {
+      if (name === "y") {
+        void copyText(logs(), "logs");
+        return;
+      }
+      if (name === "up" || name === "k") setLogScroll((s) => s + 1);
+      else if (name === "down" || name === "j") setLogScroll((s) => Math.max(0, s - 1));
+      else if (name === "q" || name === "return" || name === "enter") setView("main");
+      return;
+    }
+
+    if (view() === "edit") {
+      if (key.ctrl && name === "s") {
+        void saveEdit();
+        return;
+      }
+      if (name === "tab" || name === "down") {
+        cycleEditField(1);
+        return;
+      }
+      if (name === "up") {
+        cycleEditField(-1);
+        return;
+      }
+      if (name === "left" || name === "right" || name === "space") {
+        switch (eField()) {
+          case "filesystem": {
+            const idx = FS_MODES.indexOf(eMode());
+            const delta = name === "left" ? -1 : 1;
+            setEMode(FS_MODES[(idx + delta + FS_MODES.length) % FS_MODES.length]);
+            return;
+          }
+          case "network":
+            setENet(!eNet());
+            return;
+          case "wayland":
+            setEWayland(!eWayland());
+            return;
+          case "x11":
+            setEX11(!eX11());
+            return;
+          case "audio":
+            setEAudio(!eAudio());
+            return;
+          case "gpu":
+            setEGpu(!eGpu());
+            return;
+          case "dbus":
+            setEDbus(!eDbus());
+            return;
+          case "security":
+            setEStrict(!eStrict());
+            return;
+          case "seccomp":
+            setESeccomp(!eSeccomp());
+            return;
+          case "audit":
+            setEAudit(!eAudit());
+            return;
+          case "trace":
+            setETrace(!eTrace());
+            return;
+        }
+      }
+      if (name === "return" || name === "enter") {
+        if ((EDIT_TOGGLES as readonly string[]).includes(eField())) {
+          cycleEditField(1);
+        } else {
+          void saveEdit();
+        }
+        return;
+      }
+      const tf = currentEditTextField();
+      if (tf) {
+        if (name === "backspace") {
+          tf.set(tf.get().slice(0, -1));
+          return;
+        }
+        if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+          if ((eField() === "memory" || eField() === "pids" || eField() === "cpu") && !/[0-9]/.test(key.sequence)) return;
+          tf.set(tf.get() + key.sequence);
+          return;
+        }
+      }
+      return;
+    }
+
+    if (view() === "new") {
+      if (name === "tab" || name === "down") {
+        cycleField(1);
+        return;
+      }
+      if (name === "up") {
+        cycleField(-1);
+        return;
+      }
+      if (name === "left" || name === "right" || name === "space") {
+        switch (field()) {
+          case "filesystem": {
+            const idx = FS_MODES.indexOf(fMode());
+            const delta = name === "left" ? -1 : 1;
+            setFMode(FS_MODES[(idx + delta + FS_MODES.length) % FS_MODES.length]);
+            return;
+          }
+          case "network":
+            setFNet(!fNet());
+            return;
+          case "wayland":
+            setFWayland(!fWayland());
+            return;
+          case "x11":
+            setFX11(!fX11());
+            return;
+          case "audio":
+            setFAudio(!fAudio());
+            return;
+          case "gpu":
+            setFGpu(!fGpu());
+            return;
+          case "dbus":
+            setFDbus(!fDbus());
+            return;
+          case "security":
+            setFStrict(!fStrict());
+            return;
+          case "audit":
+            setFAudit(!fAudit());
+            return;
+          case "trace":
+            setFTrace(!fTrace());
+            return;
+        }
+      }
+      if (name === "return" || name === "enter") {
+        if ((NEW_TOGGLES as readonly string[]).includes(field())) {
+          cycleField(1);
+        } else {
+          void createBox();
+        }
+        return;
+      }
+      const tf = currentTextField();
+      if (tf) {
+        if (name === "backspace") {
+          tf.set(tf.get().slice(0, -1));
+          return;
+        }
+        if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+          tf.set(tf.get() + key.sequence);
+          return;
+        }
+      }
+      return;
+    }
+
+    if (view() === "run") {
+      if (name === "backspace") {
+        setRunCommand(runCommand().slice(0, -1));
+        return;
+      }
+      if (name === "return" || name === "enter") {
+        const cmd = runCommand().trim();
+        if (cmd) void runSelectedCommand(cmd);
+        return;
+      }
+      if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+        setRunCommand(runCommand() + key.sequence);
+      }
+      return;
+    }
+
+    // main view
+    if (name === "q" || (key.ctrl && name === "c")) {
+      process.exit(0);
+    }
+    if (name === "tab") {
+      cyclePreviewTab(key.shift ? -1 : 1);
+      return;
+    }
+    if (name === "?" || name === "h") {
+      setView("help");
+      return;
+    }
+    if (name === "n") {
+      resetForm();
+      setView("new");
+      return;
+    }
+    if (name === "r" && key.shift) {
+      void refresh(false);
+      return;
+    }
+    if ((name === "up" || name === "down") && key.shift) {
+      scrollPreviewBy(name === "up" ? -1 : 1);
+      return;
+    }
+    const list = boxes();
+    if (list.length === 0) return;
+    if (name === "up" || name === "k") {
+      setSelected((i) => Math.max(0, i - 1));
+      refreshActivePreview();
+      return;
+    }
+    if (name === "down" || name === "j") {
+      setSelected((i) => Math.min(list.length - 1, i + 1));
+      refreshActivePreview();
+      return;
+    }
+    if (name === "return" || name === "enter" || name === "r") {
+      const box = selectedBox();
+      if (box) {
+        if (box.runtime.status === "running") {
+          refreshActivePreview();
+          showToast("info", `"${box.config.name}" is already running`);
+        } else {
+          void startSelected();
+        }
+      }
+      return;
+    }
+    if (name === "s") {
+      void stopSelected();
+      return;
+    }
+    if (name === "g" && previewTab() !== "log") {
+      if (previewTab() === "files") {
+        setFilesMode((m) => (m === "table" ? "graph" : "table"));
+        setChangesScroll(0);
+      } else {
+        setNetMode((m) => (m === "table" ? "graph" : "table"));
+        setNetScroll(0);
+      }
+      return;
+    }
+    if (name === "pageup" || name === "pagedown" || name === "home" || name === "end") {
+      if (name === "pageup") scrollPreviewPage(-1);
+      else if (name === "pagedown") scrollPreviewPage(1);
+      else if (name === "home") scrollPreviewTo("top");
+      else scrollPreviewTo("bottom");
+      return;
+    }
+    if (name === "c" && key.shift && previewTab() === "files") {
+      void commitAllChanges();
+      return;
+    }
+    if (name === "c") {
+      const box = selectedBox();
+      setRunCommand(box?.config.command ?? "");
+      setView("run");
+      return;
+    }
+    if (name === "l") {
+      void refreshLogs();
+      setView("logs");
+      return;
+    }
+    if (name === "y") {
+      if (previewTab() === "files") {
+        void copyText(filesMode() === "graph" || fileTraceEnabled() ? fileActivitiesAsText() : changesAsText(), "file list");
+        return;
+      }
+      if (previewTab() === "net") {
+        void copyText(connectionsAsText(), "connections");
+        return;
+      }
+      const box = selectedBox();
+      const parts: string[] = [];
+      const log = logs().trim();
+      if (log.length > 0) parts.push(log);
+      const err = lastError().trim();
+      if (err.length > 0 && !log.includes(err)) parts.push(`--- last error ---\n${err}`);
+      if (parts.length === 0) {
+        const t = toast();
+        if (t) void copyText(t.text, "message");
+        else showToast("info", "Nothing to copy");
+      } else {
+        void copyText(parts.join("\n\n"), box ? `"${box.config.name}" log` : "log");
+      }
+      return;
+    }
+    if (name === "e") {
+      openEdit();
+      return;
+    }
+    if (name === "d") {
+      setView("confirm-delete");
+      return;
+    }
+  });
+
+  const termWidth = () => dimensions().width;
+  const termHeight = () => dimensions().height;
+  const previewInnerWidth = () => Math.max(20, termWidth() - SIDEBAR_WIDTH - 10);
+  const allConnections = createMemo(() => [...connections(), ...tracedConnections()]);
+  const previewActivities = createMemo(() => [...fileActivities()].sort((a, b) => b.ts - a.ts));
+  const netGraph = createMemo(() =>
+    buildConnectionGraph(allConnections(), Math.max(40, previewInnerWidth()), Math.max(6, previewRows())),
+  );
+  const fileGraph = createMemo(() =>
+    buildFileGraph(fileActivities(), Math.max(40, previewInnerWidth()), Math.max(6, previewRows())),
+  );
+
+  const filesTotal = () =>
+    filesMode() === "graph"
+      ? fileGraph().lines.length
+      : fileTraceEnabled()
+        ? previewActivities().length
+        : changes().length;
+  const filesViewHeight = () => Math.max(1, previewRows());
+  const filesScrollMax = () => Math.max(0, filesTotal() - filesViewHeight());
+  const filesScrollClamped = () => Math.min(changesScroll(), filesScrollMax());
+
+  const netTotal = () => (netMode() === "graph" ? netGraph().lines.length : allConnections().length);
+  const netViewHeight = () => Math.max(1, previewRows() - (netMode() === "graph" ? 0 : 1));
+  const netScrollMax = () => Math.max(0, netTotal() - netViewHeight());
+  const netScrollClamped = () => Math.min(netScroll(), netScrollMax());
+
+  const previewRange = (total: number, height: number, scroll: number) => {
+    if (total <= height) return "";
+    const top = Math.min(scroll, Math.max(0, total - height));
+    return ` ${top + 1}-${Math.min(top + height, total)}/${total}`;
+  };
+
+  const fileActionColor = (action: string) =>
+    action === "delete" || action === "rmdir" || action === "deleted"
+      ? theme.error
+      : action === "read" || action === "exec"
+        ? theme.info
+        : action === "create" || action === "added"
+          ? theme.success
+          : theme.warning;
+
+  const logAllLines = () => {
+    const raw = logs().trim().length > 0 ? logs().replace(/\n$/, "") : "";
+    return raw ? raw.split("\n") : [];
+  };
+  const logTotal = () => logAllLines().length;
+  const logViewHeight = () => Math.max(1, previewRows());
+  const logScrollMax = () => Math.max(0, logTotal() - logViewHeight());
+  const logScrollClamped = () => Math.min(previewLogScroll(), logScrollMax());
+  const logWindow = () => {
+    const all = logAllLines();
+    const h = logViewHeight();
+    const off = logScrollClamped();
+    const end = Math.max(0, all.length - off);
+    const start = Math.max(0, end - h);
+    return { lines: all.slice(start, end), start, end, total: all.length };
+  };
+  const logPreviewLines = () => logWindow().lines;
+
+  const previewNetWidths = () => {
+    const w = Math.max(36, previewInnerWidth());
+    const remaining = Math.max(16, w - 16 - 5 - 13 - 3);
+    const localW = Math.max(8, Math.floor(remaining * 0.42));
+    const remoteW = Math.max(8, remaining - localW);
+    return { localW, remoteW };
+  };
+  const previewNetHeader = () => {
+    const { localW, remoteW } = previewNetWidths();
+    return `${"PROCESS".padEnd(16)} ${"PROTO".padEnd(5)} ${"LOCAL".padEnd(localW)} ${"REMOTE".padEnd(remoteW)} ${"STATE".padEnd(13)}`;
+  };
+  const previewNetRow = (c: ConnectionEntry) => {
+    const { localW, remoteW } = previewNetWidths();
+    const state = `${c.state}${c.source === "trace" ? " ~" : ""}`;
+    return `${truncate(`${c.process}(${c.pid})`, 16).padEnd(16)} ${c.protocol.padEnd(5)} ${truncate(connectionLocal(c), localW).padEnd(localW)} ${truncate(connectionRemote(c), remoteW).padEnd(remoteW)} ${state}`;
+  };
+
+  const previewBottomTitle = () => {
+    if (previewTab() === "log") {
+      const w = logWindow();
+      const range = previewRange(w.total, logViewHeight(), w.start);
+      return ` ${w.total > 0 ? `${w.total} lines${range}` : "last 120 lines"} · l full `;
+    }
+    if (previewTab() === "files") {
+      const count = filesMode() === "graph" || fileTraceEnabled() ? fileActivities().length : changes().length;
+      const range = previewRange(filesTotal(), filesViewHeight(), filesScrollClamped());
+      const mode = filesMode();
+      return ` ${count} ${fileTraceEnabled() ? "activities" : "changes"}${range} · ${mode} · g ${mode === "graph" ? "table" : "graph"}${mode === "table" ? " · Shift+C commit" : ""} `;
+    }
+    const live = connections().length;
+    const tr = tracedConnections().length;
+    const range = previewRange(netTotal(), netViewHeight(), netScrollClamped());
+    const mode = netMode();
+    return ` ${live} live${tr > 0 ? ` + ${tr} trace` : ""}${range} · ${mode} · g ${mode === "graph" ? "table" : "graph"} `;
+  };
+
+  const previewHint = () => {
+    if (previewTab() === "log") return "Tab switch · Shift+↑↓/PgUp/PgDn scroll · l full";
+    if (previewTab() === "files") {
+      return `Tab switch · g ${filesMode() === "graph" ? "table" : "graph"} · Shift+↑↓/PgUp/PgDn · Shift+C commit`;
+    }
+    return `Tab switch · g ${netMode() === "graph" ? "table" : "graph"} · Shift+↑↓/PgUp/PgDn`;
+  };
+
+  let previewBodyEl: { height: number } | undefined;
+  const syncPreviewRows = () => {
+    const h = Math.max(1, Math.floor(previewBodyEl?.height ?? 8));
+    if (h !== previewRows()) setPreviewRows(h);
+  };
+
+  return (
+    <box flexDirection="column" width="100%" height="100%" backgroundColor={theme.bg}>
+      {/* Header — OpenCode-style top bar */}
+      <box
+        flexDirection="row"
+        justifyContent="space-between"
+        alignItems="center"
+        height={3}
+        paddingLeft={2}
+        paddingRight={2}
+        border={["bottom"]}
+        borderColor={theme.border}
+        backgroundColor={theme.panel}
+      >
+        <box flexDirection="row" gap={1} alignItems="center">
+          <text fg={theme.accent}>
+            <strong>◆ Sandbox</strong>
+          </text>
+          <text fg={theme.dim}>│</text>
+          <text fg={theme.muted}>Linux isolation manager</text>
+        </box>
+        <box flexDirection="row" gap={2} alignItems="center">
+          <text fg={connected() ? theme.success : theme.error}>{connected() ? "● daemon connected" : "○ daemon offline"}</text>
+          <text fg={theme.dim}>v0.1.0</text>
+        </box>
+      </box>
+
+      {/* Body */}
+      <box flexDirection="row" flexGrow={1} minHeight={0}>
+        {/* Sidebar */}
+        <box
+          flexDirection="column"
+          width={SIDEBAR_WIDTH}
+          border={["right"]}
+          borderColor={theme.border}
+          backgroundColor={theme.panel}
+        >
+          <box flexDirection="row" justifyContent="space-between" paddingLeft={2} paddingRight={2} paddingTop={1}>
+            <text fg={theme.muted}>
+              <strong>SANDBOXES</strong>
+            </text>
+            <text fg={theme.dim}>{boxes().length}</text>
+          </box>
+          <box flexDirection="column" paddingTop={1} flexGrow={1} minHeight={0} overflow="hidden">
+            <Show
+              when={boxes().length > 0}
+              fallback={
+                <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} gap={1}>
+                  <text fg={theme.dim}>No sandboxes yet</text>
+                  <text fg={theme.muted}>Press n to create your first box</text>
+                </box>
+              }
+            >
+              <For each={boxes()}>
+                {(box, index) => {
+                  const active = () => index() === selected() && view() === "main";
+                  const status = () => box.runtime.status;
+                  return (
+                    <box
+                      flexDirection="column"
+                      paddingLeft={2}
+                      paddingRight={2}
+                      paddingTop={0}
+                      paddingBottom={1}
+                      backgroundColor={active() ? theme.panelAlt : theme.panel}
+                    >
+                      <box flexDirection="row" gap={1} alignItems="center">
+                        <text fg={active() ? theme.accent : theme.dim}>{active() ? "▌" : " "}</text>
+                        <text fg={statusColor(status())}>{statusDot(status())}</text>
+                        <text fg={active() ? theme.textBright : theme.text}>
+                          <strong>{truncate(box.config.name, 18)}</strong>
+                        </text>
+                        <text fg={theme.dim}> {box.config.filesystem.mode === "overlay" ? "fs" : box.config.filesystem.mode === "ephemeral" ? "tmp" : "ro"}</text>
+                        <text fg={box.config.network.enabled ? theme.info : theme.dim}> {box.config.network.enabled ? "net" : "off"}</text>
+                      </box>
+                      <box flexDirection="row" paddingLeft={2}>
+                        <text fg={theme.dim}>
+                          {status()}
+                          {box.runtime.pid ? ` · pid ${box.runtime.pid}` : ""}
+                        </text>
+                      </box>
+                      <Show when={status() === "running" && (processTrees()[box.config.name]?.length ?? 0) > 0}>
+                        <box flexDirection="column" paddingLeft={2}>
+                          <For each={flattenProcessTree(processTrees()[box.config.name] ?? [], SIDEBAR_WIDTH - 7)}>
+                            {(row) => (
+                              <box flexDirection="row" gap={1}>
+                                <text fg={theme.dim}>{row.prefix}</text>
+                                <text fg={active() ? theme.text : theme.muted}>{row.name}</text>
+                                <text fg={theme.dim}>uid {row.uid}</text>
+                              </box>
+                            )}
+                          </For>
+                        </box>
+                      </Show>
+                    </box>
+                  );
+                }}
+              </For>
+            </Show>
+          </box>
+          <box
+            flexDirection="row"
+            gap={1}
+            paddingLeft={2}
+            paddingRight={2}
+            paddingTop={1}
+            paddingBottom={1}
+            border={["top"]}
+            borderColor={theme.border}
+          >
+            <text fg={theme.accent}>+</text>
+            <text fg={theme.muted}>n new sandbox</text>
+          </box>
+        </box>
+
+        {/* Detail */}
+        <box flexDirection="column" flexGrow={1} padding={2} gap={1} minHeight={0}>
+          <Show
+            when={selectedBox()}
+            fallback={
+              <box flexDirection="column" flexGrow={1} alignItems="center" justifyContent="center" gap={1}>
+                <text fg={theme.accent}>
+                  <strong>Welcome to Sandbox</strong>
+                </text>
+                <text fg={theme.muted}>Isolate processes with namespaces, overlayfs and network control.</text>
+                <box flexDirection="row" gap={2} paddingTop={1}>
+                  <box flexDirection="row" gap={1}>
+                    <text fg={theme.accent}>n</text>
+                    <text fg={theme.text}>create sandbox</text>
+                  </box>
+                  <box flexDirection="row" gap={1}>
+                    <text fg={theme.accent}>?</text>
+                    <text fg={theme.text}>help</text>
+                  </box>
+                  <box flexDirection="row" gap={1}>
+                    <text fg={theme.accent}>q</text>
+                    <text fg={theme.text}>quit</text>
+                  </box>
+                </box>
+              </box>
+            }
+          >
+            {(box) => (
+              <>
+                {/* Title row */}
+                <box flexDirection="row" justifyContent="space-between" alignItems="center" flexShrink={0}>
+                  <box flexDirection="row" gap={2} alignItems="center">
+                    <text fg={theme.textBright}>
+                      <strong>{box().config.name}</strong>
+                    </text>
+                    <text fg={statusColor(box().runtime.status)}>
+                      {statusDot(box().runtime.status)} {box().runtime.status}
+                    </text>
+                    <Show when={box().runtime.pid}>
+                      <text fg={theme.dim}>pid {box().runtime.pid}</text>
+                    </Show>
+                  </box>
+                  <box flexDirection="row" gap={1}>
+                    <Show when={box().runtime.status !== "running"}>
+                      <text fg={theme.success}>[r] start</text>
+                    </Show>
+                    <Show when={box().runtime.status === "running"}>
+                      <text fg={theme.warning}>[s] stop</text>
+                    </Show>
+                    <text fg={theme.info}>[c] run cmd</text>
+                    <box onMouseDown={() => openEdit()}>
+                      <text fg={theme.muted}>[e] edit</text>
+                    </box>
+                    <text fg={theme.muted}>[l] logs</text>
+                    <text fg={theme.error}>[d] delete</text>
+                  </box>
+                </box>
+                <Show when={box().config.description}>
+                  <text fg={theme.muted} flexShrink={0}>
+                    {box().config.description}
+                  </text>
+                </Show>
+
+                {/* Config cards */}
+                <box flexDirection="row" gap={1} flexGrow={0} flexShrink={0}>
+                  <box
+                    flexDirection="column"
+                    flexGrow={1}
+                    flexBasis={0}
+                    border
+                    borderStyle="rounded"
+                    borderColor={theme.border}
+                    backgroundColor={theme.panel}
+                    paddingLeft={2}
+                    paddingRight={2}
+                    paddingTop={0}
+                    paddingBottom={1}
+                    title=" Isolation "
+                    titleColor={theme.accent}
+                  >
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>filesystem</text>
+                      <text fg={box().config.filesystem.mode === "readonly" ? theme.warning : theme.text}>
+                        {box().config.filesystem.mode}
+                      </text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>network</text>
+                      <text fg={box().config.network.enabled ? theme.success : theme.warning}>
+                        {box().config.network.enabled ? "enabled (host netns shared)" : "disabled (isolated netns)"}
+                      </text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>hostname</text>
+                      <text fg={theme.text}>{box().config.hostname ?? box().config.name}</text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>proxy</text>
+                      <text fg={box().config.network.proxy ? theme.text : theme.dim}>
+                        {box().config.network.proxy || "none"}
+                      </text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>overlay</text>
+                      <text fg={theme.muted}>{truncate(box().config.filesystem.overlayPaths.join(", "), 52)}</text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>gui</text>
+                      <text fg={box().config.gui.enabled ? theme.success : theme.dim}>
+                        {box().config.gui.enabled
+                          ? [
+                              box().config.gui.wayland ? "wayland" : null,
+                              box().config.gui.x11 ? "x11" : null,
+                              box().config.gui.audio ? "audio" : null,
+                              box().config.gui.gpu ? "gpu" : null,
+                              box().config.gui.dbus ? "dbus" : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" + ") || "on"
+                          : "off"}
+                      </text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>security</text>
+                      <text fg={theme.muted}>
+                        {box().config.security.seccomp ? "seccomp" : "no-seccomp"}
+                        {box().config.security.disableUserns ? " + no-userns" : ""}
+                        {box().config.limits.memoryMb ? ` · ${box().config.limits.memoryMb}MB` : ""}
+                        {box().config.limits.pidsMax ? ` · ${box().config.limits.pidsMax} pids` : ""}
+                        {box().config.limits.cpuPercent ? ` · ${box().config.limits.cpuPercent}% cpu` : ""}
+                      </text>
+                    </box>
+                  </box>
+
+                  <box
+                    flexDirection="column"
+                    flexGrow={1}
+                    flexBasis={0}
+                    border
+                    borderStyle="rounded"
+                    borderColor={theme.border}
+                    backgroundColor={theme.panel}
+                    paddingLeft={2}
+                    paddingRight={2}
+                    paddingTop={0}
+                    paddingBottom={1}
+                    title=" Runtime "
+                    titleColor={theme.accent}
+                  >
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>command</text>
+                      <text fg={theme.text}>{truncate(box().runtime.command ?? box().config.command, 50)}</text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>started</text>
+                      <text fg={theme.muted}>{box().runtime.startedAt?.replace("T", " ").slice(0, 19) ?? "—"}</text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>exit code</text>
+                      <text fg={box().runtime.exitCode === 0 ? theme.success : box().runtime.exitCode != null ? theme.error : theme.dim}>
+                        {box().runtime.exitCode != null ? String(box().runtime.exitCode) : "—"}
+                      </text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>log file</text>
+                      <text fg={theme.muted}>{truncate(box().paths.log.replace(process.env.HOME ?? "", "~"), 50)}</text>
+                    </box>
+                  </box>
+                </box>
+                <box flexDirection="row" gap={2} flexShrink={0}>
+                  <text fg={theme.dim}>data path</text>
+                  <text fg={theme.muted}>{box().paths.root}</text>
+                </box>
+
+                {/* Preview panel: log / files / net tabs */}
+                <box
+                  flexDirection="column"
+                  flexGrow={1}
+                  flexShrink={1}
+                  minHeight={0}
+                  border
+                  borderStyle="rounded"
+                  borderColor={theme.border}
+                  backgroundColor={theme.panel}
+                  paddingLeft={2}
+                  paddingRight={2}
+                  paddingTop={0}
+                  paddingBottom={0}
+                  title=" Activity "
+                  titleColor={theme.accent}
+                  bottomTitle={previewBottomTitle()}
+                  bottomTitleAlignment="right"
+                  onMouseScroll={(event) => {
+                    const dir = event.scroll?.direction;
+                    if (dir !== "up" && dir !== "down") return;
+                    const step = Math.max(1, Math.round(event.scroll?.delta ?? 1));
+                    scrollPreviewBy(dir === "up" ? -step : step);
+                  }}
+                >
+                  <box flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
+                    <For each={PREVIEW_TABS}>
+                      {(tab) => (
+                        <box
+                          paddingLeft={1}
+                          paddingRight={1}
+                          backgroundColor={previewTab() === tab ? theme.accent : theme.panelAlt}
+                          onMouseDown={() => switchPreviewTab(tab)}
+                        >
+                          <text fg={previewTab() === tab ? theme.bg : theme.muted}>
+                            <strong>{tab}</strong>
+                          </text>
+                        </box>
+                      )}
+                    </For>
+                    <text fg={theme.dim}>{previewHint()}</text>
+                  </box>
+                  <box
+                    ref={(el) => {
+                      previewBodyEl = el;
+                      syncPreviewRows();
+                    }}
+                    onSizeChange={syncPreviewRows}
+                    flexDirection="column"
+                    flexGrow={1}
+                    minHeight={0}
+                    overflow="hidden"
+                  >
+                    <Show when={previewTab() === "log"}>
+                      <Show
+                        when={logPreviewLines().length > 0}
+                        fallback={<text fg={theme.dim}>No output yet — press r to start the sandbox</text>}
+                      >
+                        <For each={logPreviewLines()}>
+                          {(line) => (
+                            <text fg={line.startsWith("===") ? theme.accent : line.includes("error") || line.includes("denied") ? theme.error : theme.muted}>
+                              {truncate(line, previewInnerWidth())}
+                            </text>
+                          )}
+                        </For>
+                      </Show>
+                    </Show>
+                    <Show when={previewTab() === "files"}>
+                      <Show
+                        when={filesMode() === "graph"}
+                        fallback={
+                          <Show
+                            when={fileTraceEnabled() ? previewActivities().length > 0 : changes().length > 0}
+                            fallback={
+                              <text fg={theme.dim}>
+                                {fileTraceEnabled() ? "No file activity recorded yet." : "No changes in the overlay yet."}
+                              </text>
+                            }
+                          >
+                            <Show
+                              when={fileTraceEnabled()}
+                              fallback={
+                                <For each={changes().slice(filesScrollClamped(), filesScrollClamped() + filesViewHeight())}>
+                                  {(c) => (
+                                    <box flexDirection="row" gap={1}>
+                                      <text fg={fileActionColor(c.action)}>{c.action.padEnd(8)}</text>
+                                      <text fg={theme.text}>
+                                        {truncate(c.path.replace(process.env.HOME ?? "", "~"), Math.max(16, previewInnerWidth() - 19))}
+                                      </text>
+                                      <text fg={theme.dim}>{c.action === "deleted" ? "" : formatBytes(c.size)}</text>
+                                    </box>
+                                  )}
+                                </For>
+                              }
+                            >
+                              <For each={previewActivities().slice(filesScrollClamped(), filesScrollClamped() + filesViewHeight())}>
+                                {(a) => (
+                                  <box flexDirection="row" gap={1}>
+                                    <text fg={fileActionColor(a.action)}>{a.action.padEnd(8)}</text>
+                                    <text fg={theme.dim}>
+                                      {truncate(a.chain.length > 0 ? a.chain.join(" → ") : a.process, 22).padEnd(22)}
+                                    </text>
+                                    <text fg={theme.text}>
+                                      {truncate(a.path.replace(process.env.HOME ?? "", "~"), Math.max(16, previewInnerWidth() - 32))}
+                                    </text>
+                                  </box>
+                                )}
+                              </For>
+                            </Show>
+                          </Show>
+                        }
+                      >
+                        <Show
+                          when={fileActivities().length > 0}
+                          fallback={<text fg={theme.dim}>No file activity recorded yet.</text>}
+                        >
+                          <Show
+                            when={fileGraph().lines.length > 0}
+                            fallback={<text fg={theme.dim}>Graph does not fit the panel — press g for table view.</text>}
+                          >
+                            <For each={fileGraph().lines.slice(filesScrollClamped(), filesScrollClamped() + filesViewHeight())}>
+                              {(line) => <text fg={theme.text}>{truncate(line, previewInnerWidth())}</text>}
+                            </For>
+                          </Show>
+                        </Show>
+                      </Show>
+                    </Show>
+                    <Show when={previewTab() === "net"}>
+                      <Show
+                        when={allConnections().length > 0}
+                        fallback={
+                          <text fg={theme.dim}>
+                            {netRunning()
+                              ? "No active connections."
+                              : "Sandbox is not running — start it (r) or enable Trace (e) to record connections."}
+                          </text>
+                        }
+                      >
+                        <Show
+                          when={netMode() === "graph"}
+                          fallback={
+                            <box flexDirection="column" flexGrow={1} minHeight={0}>
+                              <text fg={theme.muted}>
+                                <strong>{previewNetHeader()}</strong>
+                              </text>
+                              <For each={allConnections().slice(netScrollClamped(), netScrollClamped() + netViewHeight())}>
+                                {(c) => (
+                                  <text
+                                    fg={
+                                      c.state === "LISTEN"
+                                        ? theme.info
+                                        : c.state === "ESTABLISHED"
+                                          ? theme.text
+                                          : c.source === "trace"
+                                            ? theme.info
+                                            : theme.muted
+                                    }
+                                  >
+                                    {previewNetRow(c)}
+                                  </text>
+                                )}
+                              </For>
+                            </box>
+                          }
+                        >
+                          <Show
+                            when={netGraph().lines.length > 0}
+                            fallback={<text fg={theme.dim}>Graph does not fit the panel — press g for table view.</text>}
+                          >
+                            <For each={netGraph().lines.slice(netScrollClamped(), netScrollClamped() + netViewHeight())}>
+                              {(line) => <text fg={theme.text}>{truncate(line, previewInnerWidth())}</text>}
+                            </For>
+                          </Show>
+                        </Show>
+                      </Show>
+                    </Show>
+                  </box>
+                </box>
+              </>
+            )}
+          </Show>
+        </box>
+      </box>
+
+      {/* Footer */}
+      <box
+        flexDirection="row"
+        justifyContent="space-between"
+        height={1}
+        paddingLeft={2}
+        paddingRight={2}
+        backgroundColor={theme.panel}
+      >
+        <box flexDirection="row" gap={1}>
+          <Show when={view() === "main"}>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>↑↓</text>
+              <text fg={theme.dim}>select</text>
+            </box>
+            <box flexDirection="row" gap={1} onMouseDown={() => openEdit()}>
+              <text fg={theme.accent}>e</text>
+              <text fg={theme.dim}>edit</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>r</text>
+              <text fg={theme.dim}>start</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>s</text>
+              <text fg={theme.dim}>stop</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>c</text>
+              <text fg={theme.dim}>cmd</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>Tab</text>
+              <text fg={theme.dim}>panel</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>l</text>
+              <text fg={theme.dim}>logs</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>y</text>
+              <text fg={theme.dim}>copy</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>n</text>
+              <text fg={theme.dim}>new</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>d</text>
+              <text fg={theme.dim}>del</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>?</text>
+              <text fg={theme.dim}>help</text>
+            </box>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>q</text>
+              <text fg={theme.dim}>quit</text>
+            </box>
+          </Show>
+          <Show when={view() !== "main"}>
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.accent}>Esc</text>
+              <text fg={theme.dim}>back</text>
+            </box>
+          </Show>
+        </box>
+        <Show when={toast()}>
+          {(t) => (
+            <text fg={t().kind === "error" ? theme.error : t().kind === "success" ? theme.success : theme.info}>
+              {t().text}
+            </text>
+          )}
+        </Show>
+      </box>
+
+      {/* Modals */}
+      <Show when={view() === "edit"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 22) / 2))}
+          width={78}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={0}
+          paddingBottom={0}
+          title={` Edit Sandbox — ${selectedBox()?.config.name ?? ""} `}
+          titleColor={theme.accent}
+          gap={0}
+        >
+          <text fg={theme.muted}>Tab/↑↓ move · ←→ toggle · Enter / Ctrl+S save · Esc cancel</text>
+          <box flexDirection="column" gap={0}>
+            <FormTextRow label="Description" value={eDesc()} focused={eField() === "description"} placeholder="optional" />
+            <FormTextRow label="Command" value={eCommand()} focused={eField() === "command"} placeholder="default command" />
+            <FormTextRow label="Hostname" value={eHostname()} focused={eField() === "hostname"} placeholder="box name" />
+            <FormTextRow
+              label="Data dir"
+              value={eDataDir()}
+              focused={eField() === "dataDir"}
+              placeholder={selectedBox()?.paths.root ?? "default path"}
+            />
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.dim}>{eField() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
+              <text fg={eField() === "filesystem" ? theme.accent : theme.text}>‹ {eMode()} ›</text>
+              <text fg={theme.dim}>
+                {eMode() === "overlay" ? "persistent copy-on-write" : eMode() === "ephemeral" ? "writes vanish" : "read-only host"}
+              </text>
+            </box>
+            <ToggleRow label="Network" focused={eField() === "network"} on={eNet()} onText="true" offText="false" note="isolated netns when false" />
+            <FormTextRow label="Proxy" value={eProxy()} focused={eField() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
+            <ToggleRow label="Wayland" focused={eField() === "wayland"} on={eWayland()} onText="true" offText="false" note="wayland socket" />
+            <ToggleRow label="X11" focused={eField() === "x11"} on={eX11()} onText="true" offText="false" note="weakens isolation" />
+            <ToggleRow label="Audio" focused={eField() === "audio"} on={eAudio()} onText="true" offText="false" note="pipewire / pulse" />
+            <ToggleRow label="GPU" focused={eField() === "gpu"} on={eGpu()} onText="true" offText="false" note="/dev/dri/renderD*" />
+            <ToggleRow label="D-Bus" focused={eField() === "dbus"} on={eDbus()} onText="true" offText="false" note="session bus" />
+            <ToggleRow
+              label="Hardening"
+              focused={eField() === "security"}
+              on={eStrict()}
+              onText="strict"
+              offText="compat"
+              note={eStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
+            />
+            <ToggleRow label="Seccomp" focused={eField() === "seccomp"} on={eSeccomp()} onText="true" offText="false" note="syscall deny-list" />
+            <ToggleRow label="Audit" focused={eField() === "audit"} on={eAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
+            <ToggleRow label="Trace" focused={eField() === "trace"} on={eTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />
+            <FormTextRow label="Memory MB" value={eMem()} focused={eField() === "memory"} placeholder="unlimited" />
+            <FormTextRow label="PIDs max" value={ePids()} focused={eField() === "pids"} placeholder="unlimited" />
+            <FormTextRow label="CPU %" value={eCpu()} focused={eField() === "cpu"} placeholder="unlimited" />
+          </box>
+          <box flexDirection="row" gap={2} justifyContent="space-between">
+            <text fg={theme.dim}>Apply on next start · data path moves when stopped</text>
+            <text fg={busy() ? theme.dim : theme.accent}>
+              <strong>{busy() ? "Saving…" : "Enter / Ctrl+S save"}</strong>
+            </text>
+          </box>
+        </box>
+      </Show>
+
+      <Show when={view() === "new"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 22) / 2))}
+          width={78}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={0}
+          paddingBottom={0}
+          title=" New Sandbox "
+          titleColor={theme.accent}
+          gap={0}
+        >
+          <text fg={theme.muted}>Tab/↑↓ move · ←→ toggle · Enter create · Esc cancel</text>
+          <box flexDirection="column" gap={0}>
+            <FormTextRow label="Name" value={fName()} focused={field() === "name"} placeholder="my-sandbox" />
+            <FormTextRow label="Description" value={fDesc()} focused={field() === "description"} placeholder="optional" />
+            <FormTextRow label="Command" value={fCommand()} focused={field() === "command"} placeholder="default shell command" />
+            <FormTextRow label="Data dir" value={fDataDir()} focused={field() === "dataDir"} placeholder="default (~/.local/share/sandbox/boxes/<name>)" />
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.dim}>{field() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
+              <text fg={field() === "filesystem" ? theme.accent : theme.text}>‹ {fMode()} ›</text>
+              <text fg={theme.dim}>
+                {fMode() === "overlay" ? "persistent copy-on-write" : fMode() === "ephemeral" ? "writes vanish" : "read-only host"}
+              </text>
+            </box>
+            <ToggleRow label="Network" focused={field() === "network"} on={fNet()} onText="true" offText="false" note="isolated netns when false" />
+            <FormTextRow label="Proxy" value={fProxy()} focused={field() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
+            <ToggleRow label="Wayland" focused={field() === "wayland"} on={fWayland()} onText="true" offText="false" note="wayland socket" />
+            <ToggleRow label="X11" focused={field() === "x11"} on={fX11()} onText="true" offText="false" note="weakens isolation" />
+            <ToggleRow label="Audio" focused={field() === "audio"} on={fAudio()} onText="true" offText="false" note="pipewire / pulse" />
+            <ToggleRow label="GPU" focused={field() === "gpu"} on={fGpu()} onText="true" offText="false" note="/dev/dri/renderD*" />
+            <ToggleRow label="D-Bus" focused={field() === "dbus"} on={fDbus()} onText="true" offText="false" note="session bus" />
+            <ToggleRow
+              label="Hardening"
+              focused={field() === "security"}
+              on={fStrict()}
+              onText="strict"
+              offText="compat"
+              note={fStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
+            />
+            <ToggleRow label="Audit" focused={field() === "audit"} on={fAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
+            <ToggleRow label="Trace" focused={field() === "trace"} on={fTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />
+          </box>
+          <box flexDirection="row" gap={2} justifyContent="flex-end">
+            <text fg={theme.dim}>Esc cancel</text>
+            <text fg={busy() ? theme.dim : theme.accent}>
+              <strong>{busy() ? "Creating…" : "Enter create"}</strong>
+            </text>
+          </box>
+        </box>
+      </Show>
+
+      <Show when={view() === "run"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 72) / 2))}
+          top={Math.max(2, Math.floor(termHeight() / 2) - 4)}
+          width={72}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title=" Run Command in Sandbox "
+          titleColor={theme.accent}
+          gap={1}
+        >
+          <text fg={theme.muted}>
+            {selectedBox() ? `Box: ${selectedBox()?.config.name ?? ""}` : "No sandbox selected"}
+          </text>
+          <box flexDirection="row" gap={1}>
+            <text fg={theme.accent}>$</text>
+            <text fg={theme.text}>{runCommand()}</text>
+            <text fg={theme.accent}>▌</text>
+          </box>
+          <text fg={theme.dim}>Enter run · Esc cancel</text>
+        </box>
+      </Show>
+
+      <Show when={view() === "confirm-delete"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 58) / 2))}
+          top={Math.max(2, Math.floor(termHeight() / 2) - 3)}
+          width={58}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.error}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title=" Delete Sandbox "
+          titleColor={theme.error}
+          gap={1}
+        >
+          <text fg={theme.text}>
+            Delete <strong>{selectedBox()?.config.name}</strong> and its overlay data?
+          </text>
+          <text fg={theme.muted}>This removes all files written inside the sandbox.</text>
+          <box flexDirection="row" gap={2}>
+            <text fg={theme.error}>
+              <strong>[y]</strong> delete
+            </text>
+            <text fg={theme.muted}>
+              <strong>[n]</strong> cancel
+            </text>
+          </box>
+        </box>
+      </Show>
+
+      <Show when={view() === "logs"}>
+        <box
+          position="absolute"
+          left={4}
+          right={4}
+          top={3}
+          bottom={3}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.bg}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title={` Logs — ${selectedBox()?.config.name ?? ""} `}
+          titleColor={theme.accent}
+          onMouseScroll={(event) => {
+            const dir = event.scroll?.direction;
+            if (dir === "up") setLogScroll((s) => s + 1);
+            else if (dir === "down") setLogScroll((s) => Math.max(0, s - 1));
+          }}
+        >
+          <box flexDirection="column" flexGrow={1} minHeight={0}>
+            <For each={logs().split("\n").slice(0, Math.max(1, termHeight() - 10 - logScroll())).slice(-Math.max(1, termHeight() - 10))}>
+              {(line) => <text fg={line.startsWith("===") ? theme.accent : theme.text}>{truncate(line, termWidth() - 14)}</text>}
+            </For>
+          </box>
+          <text fg={theme.dim}>↑↓ scroll · y copy all · Esc/q close · {logs().split("\n").length} lines</text>
+        </box>
+      </Show>
+
+      <Show when={view() === "help"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 72) / 2))}
+          top={Math.max(1, Math.floor((termHeight() - 20) / 2))}
+          width={72}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title=" Help "
+          titleColor={theme.accent}
+          gap={1}
+        >
+          <text fg={theme.accent}>
+            <strong>Sandbox</strong> — Linux-native isolation manager
+          </text>
+          <text fg={theme.muted}>Every box runs in its own namespaces (user, pid, ipc, uts, net, mount).</text>
+          <text fg={theme.muted}>Writes are captured in an overlayfs upper directory per box.</text>
+          <text fg={theme.muted}>Network is disabled by default; enable it per box in the create form.</text>
+          <box flexDirection="column" paddingTop={1} gap={0}>
+            <text fg={theme.text}>↑/↓ or j/k   select sandbox</text>
+            <text fg={theme.text}>r / Enter    start default command</text>
+            <text fg={theme.text}>c            run custom command in the box</text>
+            <text fg={theme.text}>s            stop running sandbox</text>
+            <text fg={theme.text}>l            view full logs</text>
+            <text fg={theme.text}>Tab          switch preview panel tab (log / files / net)</text>
+            <text fg={theme.text}>g            toggle table / graph (files / net tab)</text>
+            <text fg={theme.text}>Shift+↑↓/PgUp/PgDn scroll preview (all tabs; wheel too)</text>
+            <text fg={theme.text}>Shift+C      commit changed files to host (files tab)</text>
+            <text fg={theme.text}>e            edit sandbox settings</text>
+            <text fg={theme.text}>y            copy active tab (log / files / net) or selection</text>
+            <text fg={theme.text}>n            create new sandbox</text>
+            <text fg={theme.text}>d            delete selected sandbox</text>
+            <text fg={theme.text}>Shift+R      refresh now</text>
+            <text fg={theme.text}>? / h        this help</text>
+            <text fg={theme.text}>q / Ctrl+C   quit</text>
+          </box>
+          <text fg={theme.dim}>Esc / Enter close · y copy help</text>
+        </box>
+      </Show>
+    </box>
+  );
+}
+
+function ToggleRow(props: {
+  label: string;
+  focused: boolean;
+  on: boolean;
+  onText?: string;
+  offText?: string;
+  note?: string;
+}) {
+  return (
+    <box flexDirection="row" gap={1}>
+      <text fg={theme.dim}>
+        {props.focused ? "▸" : " "} {props.label.padEnd(12)}
+      </text>
+      <text fg={props.focused ? theme.accent : props.on ? theme.success : theme.warning}>
+        {props.on ? (props.onText ?? "true") : (props.offText ?? "false")}
+      </text>
+      <Show when={props.note}>
+        <text fg={theme.dim}>{props.note}</text>
+      </Show>
+    </box>
+  );
+}
+
+function FormTextRow(props: { label: string; value: string; focused: boolean; placeholder?: string }) {
+  const isPlaceholder = () => props.value.length === 0;
+  return (
+    <box flexDirection="row" gap={1}>
+      <text fg={theme.dim}>
+        {props.focused ? "▸" : " "} {props.label.padEnd(12)}
+      </text>
+      <Show
+        when={!isPlaceholder() || props.focused}
+        fallback={<text fg={theme.dim}>{props.placeholder ?? ""}</text>}
+      >
+        <box flexDirection="row">
+          <text fg={isPlaceholder() ? theme.dim : props.focused ? theme.textBright : theme.text}>
+            {props.value}
+          </text>
+          <Show when={props.focused}>
+            <text fg={theme.accent}>▌</text>
+          </Show>
+        </box>
+      </Show>
+    </box>
+  );
+}

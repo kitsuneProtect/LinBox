@@ -1,0 +1,21 @@
+{
+  "name": "sandbox",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sandbox — Linux-native process isolation manager with an OpenCode-style TUI",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "daemon": "bun run packages/daemon/src/index.ts",
+    "tui": "cd packages/tui && bun run src/index.tsx",
+    "cli": "bun run packages/cli/src/index.ts",
+    "dev": "bun run scripts/dev.ts",
+    "typecheck": "bun x tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  }
+}

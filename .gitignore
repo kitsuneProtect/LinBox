@@ -1,0 +1,117 @@
+# ==========================================
+# Зависимости и менеджеры пакетов
+# ==========================================
+node_modules/
+jspm_packages/
+bower_components/
+.pnp
+.pnp.js
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/sdks
+!.yarn/versions
+
+# ==========================================
+# Сборка TypeScript и бандлеры
+# ==========================================
+dist/
+build/
+out/
+lib/
+*.tsbuildinfo
+.next/
+.nuxt/
+.output/
+.svelte-kit/
+.vite/
+.turbo/
+.parcel-cache/
+
+# ==========================================
+# Логи
+# ==========================================
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+pnpm-debug.log*
+
+# ==========================================
+# Переменные окружения и секреты
+# ==========================================
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+
+# ==========================================
+# Тесты и покрытие кода (Coverage)
+# ==========================================
+coverage/
+*.lcov
+.nyc_output/
+.jest/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# ==========================================
+# Кэш линтеров, форматтеров и рантаймов
+# ==========================================
+.eslintcache
+.stylelintcache
+.prettiercache
+.cache/
+.npm/
+.node_repl_history
+*.tgz
+
+# ==========================================
+# Linux (системные и временные файлы)
+# ==========================================
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+nohup.out
+
+# ==========================================
+# Редакторы кода и IDE
+# ==========================================
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Vim / Neovim / Emacs
+*.swp
+*.swo
+*.swn
+*#
+.#*
+
+# ==========================================
+# Локальные заметки и служебные файлы
+# ==========================================
+AGENTS.md
+docs/AGENTS.md
+docs/Final.txt
+Final.txt
+
+# Скомпилированный LD_PRELOAD шим (собирается автоматически из native/sandbox-audit.c)
+packages/daemon/bin/
