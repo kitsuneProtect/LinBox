@@ -1,39 +1,149 @@
-import { chmodSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSocket, type Socket as DgramSocket } from "node:dgram";
 import { connect, createServer, type Server as NetServer, type Socket } from "node:net";
 import path from "node:path";
-import type { NetworkDnsConfig } from "@sandbox/shared";
+import type { DnsStats, NetworkDnsConfig } from "@sandbox/shared";
 import { resolveDnsServers } from "./netns";
 
-export interface DnsStats {
-  queries: number;
-  allowed: number;
-  denied: number;
-  failed: number;
-}
+export type { DnsStats };
 
 interface DnsServerEntry {
   server: NetServer;
   socketPath: string;
 }
 
+interface CacheEntry {
+  response: Buffer;
+  expiresAt: number;
+}
+
+const CACHE_MAX_ENTRIES = 512;
+const CACHE_MAX_TTL_SEC = 3600;
+const NEGATIVE_TTL_SEC = 30;
+
 const running = new Map<string, DnsServerEntry>();
 const stats = new Map<string, DnsStats>();
+const statsPaths = new Map<string, string>();
+const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function defaultStats(): DnsStats {
+  const now = new Date().toISOString();
+  return {
+    queries: 0,
+    allowed: 0,
+    denied: 0,
+    failed: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    since: now,
+    updatedAt: now,
+  };
+}
+
+function normalizeLoadedStats(raw: unknown): DnsStats {
+  const base = defaultStats();
+  if (!raw || typeof raw !== "object") return base;
+  const obj = raw as Record<string, unknown>;
+  const num = (key: string): number => {
+    const n = Number(obj[key]);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  };
+  return {
+    queries: num("queries"),
+    allowed: num("allowed"),
+    denied: num("denied"),
+    failed: num("failed"),
+    cacheHits: num("cacheHits"),
+    cacheMisses: num("cacheMisses"),
+    since: typeof obj.since === "string" && obj.since ? obj.since : base.since,
+    updatedAt: typeof obj.updatedAt === "string" && obj.updatedAt ? obj.updatedAt : base.updatedAt,
+  };
+}
+
+function statsPathForSocket(socketPath: string): string {
+  return path.join(path.dirname(socketPath), "dns-stats.json");
+}
 
 function statsFor(name: string): DnsStats {
   let s = stats.get(name);
-  if (!s) {
-    s = { queries: 0, allowed: 0, denied: 0, failed: 0 };
-    stats.set(name, s);
+  if (s) return s;
+  const file = statsPaths.get(name);
+  if (file && existsSync(file)) {
+    try {
+      s = normalizeLoadedStats(JSON.parse(readFileSync(file, "utf8")));
+    } catch {
+      s = defaultStats();
+    }
+  } else {
+    s = defaultStats();
   }
+  stats.set(name, s);
   return s;
 }
 
-export function getDnsStats(name: string): DnsStats {
+function saveStatsNow(name: string): void {
+  const file = statsPaths.get(name);
+  const s = stats.get(name);
+  if (!file || !s) return;
+  s.updatedAt = new Date().toISOString();
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch {
+    /* best effort */
+  }
+}
+
+function scheduleSave(name: string): void {
+  if (!statsPaths.has(name)) return;
+  if (saveTimers.has(name)) return;
+  const timer = setTimeout(() => {
+    saveTimers.delete(name);
+    saveStatsNow(name);
+  }, 500);
+  timer.unref?.();
+  saveTimers.set(name, timer);
+}
+
+function bump(name: string, key: "queries" | "allowed" | "denied" | "failed" | "cacheHits" | "cacheMisses"): void {
+  const s = statsFor(name);
+  s[key]++;
+  s.updatedAt = new Date().toISOString();
+  scheduleSave(name);
+}
+
+export function getDnsStats(name: string, statsPath?: string): DnsStats {
+  if (statsPath) statsPaths.set(name, statsPath);
   return { ...statsFor(name) };
 }
 
+export function clearDnsStats(name: string): void {
+  const timer = saveTimers.get(name);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(name);
+  }
+  stats.delete(name);
+  statsPaths.delete(name);
+}
+
+export function resetDnsStats(name: string, statsPath?: string): DnsStats {
+  if (statsPath) statsPaths.set(name, statsPath);
+  const fresh = defaultStats();
+  stats.set(name, fresh);
+  saveStatsNow(name);
+  return { ...fresh };
+}
+
 export async function stopDnsServer(name: string): Promise<void> {
+  const timer = saveTimers.get(name);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(name);
+  }
+  saveStatsNow(name);
   const entry = running.get(name);
   if (!entry) return;
   running.delete(name);
@@ -56,6 +166,80 @@ export async function stopDnsServer(name: string): Promise<void> {
   }
 }
 
+function cacheKeyFor(query: Buffer, q: ParsedQuestion): string | null {
+  if (query.length < 12) return null;
+  const flags = query.readUInt16BE(2);
+  if ((flags & 0x8000) !== 0) return null; // response, not query
+  if (((flags >> 11) & 0x0f) !== 0) return null; // only standard queries
+  const qdcount = query.readUInt16BE(4);
+  if (qdcount !== 1) return null;
+  const arcount = query.readUInt16BE(10);
+  return `${q.name}|${q.qtype}|${q.qclass}|${arcount > 0 ? 1 : 0}`;
+}
+
+function skipDnsName(buf: Buffer, start: number): number | null {
+  let off = start;
+  let hops = 0;
+  while (off < buf.length) {
+    const len = buf[off];
+    if (len === 0) return off + 1;
+    if ((len & 0xc0) === 0xc0) {
+      if (off + 1 >= buf.length) return null;
+      return off + 2;
+    }
+    if ((len & 0xc0) !== 0) return null;
+    off += 1 + len;
+    if (off > buf.length) return null;
+    if (++hops > 128) return null;
+  }
+  return null;
+}
+
+function cacheTtlForResponse(response: Buffer): number {
+  if (response.length < 12) return 0;
+  const flags = response.readUInt16BE(2);
+  if ((flags & 0x0200) !== 0) return 0; // truncated, do not cache
+  const rcode = flags & 0x0f;
+  if (rcode !== 0 && rcode !== 3) return 0;
+  const qdcount = response.readUInt16BE(4);
+  const ancount = response.readUInt16BE(6);
+  let off = 12;
+  for (let i = 0; i < qdcount; i++) {
+    const next = skipDnsName(response, off);
+    if (next === null || next + 4 > response.length) return 0;
+    off = next + 4;
+  }
+  let minTtl = Infinity;
+  for (let i = 0; i < ancount; i++) {
+    const next = skipDnsName(response, off);
+    if (next === null || next + 10 > response.length) return 0;
+    const ttl = response.readUInt32BE(next + 4);
+    const rdlength = response.readUInt16BE(next + 8);
+    off = next + 10 + rdlength;
+    if (off > response.length) return 0;
+    if (ttl < minTtl) minTtl = ttl;
+  }
+  if (!Number.isFinite(minTtl)) {
+    if (rcode === 3 || (rcode === 0 && ancount === 0)) return NEGATIVE_TTL_SEC;
+    return 0;
+  }
+  if (minTtl <= 0) return 0;
+  return Math.min(minTtl, CACHE_MAX_TTL_SEC);
+}
+
+function cacheStore(cache: Map<string, CacheEntry>, key: string, response: Buffer): void {
+  const ttl = cacheTtlForResponse(response);
+  if (ttl <= 0) return;
+  if (cache.size >= CACHE_MAX_ENTRIES && !cache.has(key)) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, {
+    response: Buffer.from(response),
+    expiresAt: Date.now() + ttl * 1000,
+  });
+}
+
 export async function startDnsServer(name: string, dnsConfig: NetworkDnsConfig, socketPath: string): Promise<void> {
   await stopDnsServer(name);
   mkdirSync(path.dirname(socketPath), { recursive: true });
@@ -64,7 +248,9 @@ export async function startDnsServer(name: string, dnsConfig: NetworkDnsConfig, 
   } catch {
     /* ignore */
   }
-  stats.set(name, { queries: 0, allowed: 0, denied: 0, failed: 0 });
+  const statsPath = statsPathForSocket(socketPath);
+  statsPaths.set(name, statsPath);
+  statsFor(name);
   let hostResolv = "";
   try {
     hostResolv = readFileSync("/etc/resolv.conf", "utf8");
@@ -79,33 +265,50 @@ export async function startDnsServer(name: string, dnsConfig: NetworkDnsConfig, 
     deny: [...dnsConfig.deny],
     servers: [...dnsConfig.servers],
   };
+  const cache = new Map<string, CacheEntry>();
 
   const handle = async (query: Buffer): Promise<Buffer> => {
-    const s = statsFor(name);
-    s.queries++;
+    bump(name, "queries");
     const q = parseQuestion(query);
     if (!q) {
-      s.failed++;
+      bump(name, "failed");
       return errorResponse(query, 12, 1);
     }
     if (!config.enabled) {
-      s.denied++;
+      bump(name, "denied");
       return errorResponse(query, q.end, 5);
     }
     if (config.deny.some((p) => domainMatches(q.name, p))) {
-      s.denied++;
+      bump(name, "denied");
       return errorResponse(query, q.end, 5);
     }
     if (config.mode === "allow" && !config.allow.some((p) => domainMatches(q.name, p))) {
-      s.denied++;
+      bump(name, "denied");
       return errorResponse(query, q.end, 5);
     }
-    s.allowed++;
+    bump(name, "allowed");
+    const cacheKey = cacheKeyFor(query, q);
+    if (cacheKey) {
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAt > Date.now()) {
+          bump(name, "cacheHits");
+          cache.delete(cacheKey);
+          cache.set(cacheKey, cached);
+          const out = Buffer.from(cached.response);
+          out.writeUInt16BE(query.readUInt16BE(0), 0);
+          return out;
+        }
+        cache.delete(cacheKey);
+      }
+      bump(name, "cacheMisses");
+    }
     const response = await forwardQuery(query, upstreams);
     if (!response) {
-      s.failed++;
+      bump(name, "failed");
       return errorResponse(query, q.end, 2);
     }
+    if (cacheKey) cacheStore(cache, cacheKey, response);
     return response;
   };
 
@@ -149,8 +352,17 @@ export async function startDnsServer(name: string, dnsConfig: NetworkDnsConfig, 
   running.set(name, { server, socketPath });
 }
 
-function parseQuestion(query: Buffer): { name: string; end: number } | null {
+interface ParsedQuestion {
+  name: string;
+  end: number;
+  qtype: number;
+  qclass: number;
+}
+
+function parseQuestion(query: Buffer): ParsedQuestion | null {
   if (query.length < 12) return null;
+  const qdcount = query.readUInt16BE(4);
+  if (qdcount < 1) return null;
   let off = 12;
   const labels: string[] = [];
   let terminated = false;
@@ -165,7 +377,9 @@ function parseQuestion(query: Buffer): { name: string; end: number } | null {
     off += len;
   }
   if (!terminated || off + 4 > query.length) return null;
-  return { name: labels.join(".").toLowerCase(), end: off + 4 };
+  const qtype = query.readUInt16BE(off);
+  const qclass = query.readUInt16BE(off + 2);
+  return { name: labels.join(".").toLowerCase(), end: off + 4, qtype, qclass };
 }
 
 function domainMatches(host: string, pattern: string): boolean {

@@ -2,7 +2,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync, mkdirSync, openSync, closeSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, renameSync, statSync, unlinkSync } from "node:fs";
 import type { RpcRequest, RpcResponse } from "@sandbox/shared";
 
 export function sandboxSocketPath(): string {
@@ -71,6 +71,32 @@ export async function isDaemonAlive(): Promise<boolean> {
   }
 }
 
+function rotateFileIfNeeded(file: string): void {
+  const maxRaw = Number(process.env.SANDBOX_LOG_MAX_MB);
+  const maxMb = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 10;
+  const keepRaw = Number(process.env.SANDBOX_LOG_KEEP);
+  const keep = Number.isInteger(keepRaw) && keepRaw >= 0 ? keepRaw : 3;
+  const maxBytes = Math.max(1, Math.floor(maxMb * 1024 * 1024));
+  try {
+    if (!existsSync(file) || statSync(file).size < maxBytes) return;
+    if (keep <= 0) {
+      unlinkSync(file);
+      return;
+    }
+    try {
+      unlinkSync(`${file}.${keep}`);
+    } catch {
+      /* ignore */
+    }
+    for (let i = keep - 1; i >= 1; i--) {
+      if (existsSync(`${file}.${i}`)) renameSync(`${file}.${i}`, `${file}.${i + 1}`);
+    }
+    renameSync(file, `${file}.1`);
+  } catch {
+    /* best effort */
+  }
+}
+
 export async function ensureDaemon(): Promise<void> {
   if (await isDaemonAlive()) return;
   const daemonEntry = fileURLToPath(new URL("../../daemon/src/index.ts", import.meta.url));
@@ -78,6 +104,7 @@ export async function ensureDaemon(): Promise<void> {
   const data = sandboxDataDir();
   mkdirSync(data, { recursive: true });
   const logFile = path.join(data, "daemon.log");
+  rotateFileIfNeeded(logFile);
   const fd = openSync(logFile, "a");
   try {
     const proc = Bun.spawn([process.execPath, daemonEntry], {

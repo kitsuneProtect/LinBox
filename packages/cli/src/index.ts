@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { fileURLToPath } from "node:url";
 import { ensureDaemon, rpcCall } from "@sandbox/client";
-import { normalizeSecurityConfig } from "@sandbox/shared";
+import { normalizePrivacyConfig, normalizeSecurityConfig } from "@sandbox/shared";
 import type {
   BoxInfo,
   ChangesResult,
@@ -11,11 +11,13 @@ import type {
   ExecResult,
   GuiConfig,
   LogsResult,
+  NetworkBackend,
   NetworkConfig,
   NetworkMode,
   NetworkRule,
   NetworkStatus,
   PortForward,
+  PrivacyConfig,
   ProxyMode,
   SecurityConfig,
   SnapshotInfo,
@@ -27,6 +29,7 @@ function usage(): never {
 Usage:
   sandbox list
   sandbox create <name> [--command <cmd>] [--data-dir <path>] [--net] [--net-mode isolated|host|managed]
+                 [--net-backend auto|pasta|slirp4netns|veth]
                  [--proxy <url>] [--proxy-mode off|env|transparent|both] [--ephemeral] [--readonly]
                  [--dns-mode any|allow|deny] [--dns-allow a.com,b.com] [--dns-deny c.com] [--dns-servers 1.1.1.1]
                  [--rules "allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8"] [--ports "8080:80,5353:53/udp"]
@@ -37,12 +40,17 @@ Usage:
                  [--landlock-mode allowlist|denylist] [--landlock-allow /usr,/etc]
                  [--landlock-deny ~/.ssh,~/.gnupg] [--landlock-access read|write|full]
                  [--landlock-net|--no-landlock-net] [--landlock-connect-ports 443,80] [--landlock-bind-ports 8080]
+                 [--mask-secrets|--no-mask-secrets] [--mask-paths ~/.aws,~/.kube]
+                 [--anti-fingerprint|--no-anti-fingerprint]
+                 [--fp-machine-id|--no-fp-machine-id] [--fp-passwd|--no-fp-passwd]
+                 [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip]
                  [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
                  [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
                  [--io-max "8:0 rbps=1048576 wbps=524288"] [--cpuset-cpus 0-3] [--cpuset-mems 0]
   sandbox info <name>
   sandbox update <name> [--description <text>] [--command <cmd>] [--hostname <name>] [--data-dir <path>]
-                 [--net|--no-net] [--net-mode isolated|host|managed] [--proxy <url>]
+                 [--net|--no-net] [--net-mode isolated|host|managed]
+                 [--net-backend auto|pasta|slirp4netns|veth] [--proxy <url>]
                  [--proxy-mode off|env|transparent|both] [--dns-mode any|allow|deny]
                  [--dns-allow a.com,b.com] [--dns-deny c.com] [--dns-servers 1.1.1.1]
                  [--rules "allow 0.0.0.0/0 443 tcp"] [--ports "8080:80"] [--static-ip ...] [--static-mac ...]
@@ -50,7 +58,10 @@ Usage:
                  [--strict|--compat] [--seccomp|--no-seccomp] [--seccomp-mode deny|allowlist]
                  [--landlock|--no-landlock] [--landlock-mode allowlist|denylist] [--landlock-allow ...]
                  [--landlock-deny ...] [--landlock-access read|write|full] [--landlock-net|--no-landlock-net]
-                 [--landlock-connect-ports ...] [--landlock-bind-ports ...] [--no-gui] [--wayland-only]
+                 [--landlock-connect-ports ...] [--landlock-bind-ports ...]
+                 [--mask-secrets|--no-mask-secrets] [--mask-paths ...] [--anti-fingerprint|--no-anti-fingerprint]
+                 [--fp-machine-id|--no-fp-machine-id] [--fp-passwd|--no-fp-passwd]
+                 [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip] [--no-gui] [--wayland-only]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--audit|--no-audit] [--trace|--no-trace]
                  [--memory MB] [--memory-high MB] [--swap-max MB] [--process-memory MB] [--pids N]
@@ -60,7 +71,7 @@ Usage:
   sandbox stop <name>
   sandbox logs <name> [--lines N] [--clear]
   sandbox exec <name> -- <command...>
-  sandbox network <name>
+  sandbox network <name> [--reset]
   sandbox changes <name>
   sandbox commit <name>
   sandbox connections <name>
@@ -112,6 +123,12 @@ function parseNetworkMode(value: string | boolean | undefined): NetworkMode | un
   if (typeof value !== "string") return undefined;
   if (value === "isolated" || value === "host" || value === "managed") return value;
   throw new Error(`Invalid --net-mode: ${value} (use isolated|host|managed)`);
+}
+
+function parseNetworkBackend(value: string | boolean | undefined): NetworkBackend | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value === "auto" || value === "pasta" || value === "slirp4netns" || value === "veth") return value;
+  throw new Error(`Invalid --net-backend: ${value} (use auto|pasta|slirp4netns|veth)`);
 }
 
 function parseProxyMode(value: string | boolean | undefined): ProxyMode | undefined {
@@ -182,6 +199,8 @@ function applyNetworkFlags(net: NetworkConfig, flags: Record<string, string | bo
   };
   const mode = parseNetworkMode(flags["--net-mode"]);
   if (mode) next.mode = mode;
+  const backend = parseNetworkBackend(flags["--net-backend"]);
+  if (backend) next.backend = backend;
   if (flags["--net"] && !mode) next.mode = "managed";
   if (flags["--no-net"] && !mode) next.mode = "isolated";
   next.enabled = next.mode !== "isolated";
@@ -266,6 +285,40 @@ function applySecurityFlags(sec: SecurityConfig, flags: Record<string, string | 
   if (connect) next.landlock.network.connectPorts = connect;
   const bind = parsePortList(flags["--landlock-bind-ports"]);
   if (bind) next.landlock.network.bindPorts = bind;
+  return next;
+}
+
+function applyPrivacyFlags(privacy: PrivacyConfig, flags: Record<string, string | boolean>): PrivacyConfig {
+  const next: PrivacyConfig = {
+    ...privacy,
+    maskPaths: [...privacy.maskPaths],
+    fingerprint: { ...privacy.fingerprint },
+  };
+  if (flags["--mask-secrets"] === true) next.maskSecrets = true;
+  if (flags["--no-mask-secrets"] === true) next.maskSecrets = false;
+  if (flags["--mask-paths"] !== undefined) next.maskPaths = splitList(flags["--mask-paths"]);
+  if (flags["--no-mask-paths"] === true) next.maskPaths = [];
+  if (flags["--anti-fingerprint"] === true) {
+    next.antiFingerprint = true;
+    next.fingerprint = { machineId: true, passwd: true, mac: true, ip: true };
+  }
+  if (flags["--no-anti-fingerprint"] === true) {
+    next.antiFingerprint = false;
+    next.fingerprint = { machineId: false, passwd: false, mac: false, ip: false };
+  }
+  const fpFlags: Array<[string, keyof PrivacyConfig["fingerprint"]]> = [
+    ["--fp-machine-id", "machineId"],
+    ["--fp-passwd", "passwd"],
+    ["--fp-mac", "mac"],
+    ["--fp-ip", "ip"],
+  ];
+  for (const [flag, key] of fpFlags) {
+    if (flags[flag] === true) {
+      next.fingerprint[key] = true;
+      next.antiFingerprint = true;
+    }
+    if (flags[`--no-${flag.slice(2)}`] === true) next.fingerprint[key] = false;
+  }
   return next;
 }
 
@@ -361,6 +414,7 @@ async function main() {
         dbus,
       };
       const security = applySecurityFlags(normalizeSecurityConfig({}), flags);
+      const privacy = applyPrivacyFlags(normalizePrivacyConfig({}), flags);
       const limits: Record<string, unknown> = {};
       applyLimitFlags(limits, flags);
       const netModeFlag = parseNetworkMode(flags["--net-mode"]);
@@ -381,6 +435,7 @@ async function main() {
         storagePath: typeof flags["--data-dir"] === "string" ? flags["--data-dir"] : undefined,
         networkEnabled: networkMode ? networkMode !== "isolated" : false,
         networkMode,
+        networkBackend: parseNetworkBackend(flags["--net-backend"]),
         proxy: typeof flags["--proxy"] === "string" ? flags["--proxy"].trim() || undefined : undefined,
         proxyMode: parseProxyMode(flags["--proxy-mode"]),
         dns: Object.keys(dnsInput).length > 0 ? (dnsInput as Partial<NetworkConfig["dns"]>) : undefined,
@@ -392,6 +447,7 @@ async function main() {
         filesystemMode: flags["--ephemeral"] ? "ephemeral" : flags["--readonly"] ? "readonly" : "overlay",
         gui,
         security,
+        privacy,
         audit: flags["--no-audit"] ? false : flags["--audit"] ? true : undefined,
         trace: flags["--no-trace"] ? false : flags["--trace"] ? true : undefined,
         limits: limits as CreateBoxInput["limits"],
@@ -444,6 +500,8 @@ async function main() {
       }
       const security = applySecurityFlags(box.config.security, flags);
       if (JSON.stringify(security) !== JSON.stringify(box.config.security)) patch.security = security;
+      const privacy = applyPrivacyFlags(box.config.privacy, flags);
+      if (JSON.stringify(privacy) !== JSON.stringify(box.config.privacy)) patch.privacy = privacy;
       const limits: Record<string, unknown> = { ...box.config.limits };
       applyLimitFlags(limits, flags);
       if (JSON.stringify(limits) !== JSON.stringify(box.config.limits)) patch.limits = limits;
@@ -535,16 +593,26 @@ async function main() {
     case "network": {
       const name = positional[0];
       if (!name) usage();
+      if (flags["--reset"] === true) {
+        await rpcCall("boxes.resetDnsStats", { name });
+        console.log("DNS statistics reset");
+      }
       const st = await rpcCall<NetworkStatus>("boxes.network", { name });
-      console.log(`mode: ${st.mode}${st.backend ? ` (${st.backend})` : ""}  running: ${st.running}`);
-      if (st.identity) console.log(`identity: ip ${st.identity.ipWithPrefix} gw ${st.identity.gateway} mac ${st.identity.mac}`);
-      console.log(`proxy: ${st.proxy ?? "none"} (${st.proxyMode})`);
+      const backendText = st.backend ? `${st.backend}${st.backend !== st.backendRequested ? ` (requested ${st.backendRequested ?? "auto"})` : ""}` : "none";
+      console.log(`mode: ${st.mode} (${backendText})  running: ${st.running}`);
+      if (st.identity) {
+        console.log(
+          `identity: ip ${st.identity.ipWithPrefix} gw ${st.identity.gateway} mac ${st.identity.mac}` +
+            (st.identity.ipv6WithPrefix ? ` ipv6 ${st.identity.ipv6WithPrefix} gw6 ${st.identity.gateway6}` : ""),
+        );
+      }
+      console.log(`proxy: ${st.proxy ?? "none"} (${st.proxyMode})  udp proxy: ${st.udpProxy ?? "none"}`);
       console.log(
         `dns: enabled=${st.dns.enabled} mode=${st.dns.mode} allow=[${st.dns.allow.join(", ")}] deny=[${st.dns.deny.join(", ")}] servers=[${st.dns.servers.join(", ")}]`,
       );
       if (st.dnsStats) {
         console.log(
-          `dns stats: queries=${st.dnsStats.queries} allowed=${st.dnsStats.allowed} denied=${st.dnsStats.denied} failed=${st.dnsStats.failed}`,
+          `dns stats: queries=${st.dnsStats.queries} allowed=${st.dnsStats.allowed} denied=${st.dnsStats.denied} failed=${st.dnsStats.failed} cacheHits=${st.dnsStats.cacheHits} cacheMisses=${st.dnsStats.cacheMisses} since=${st.dnsStats.since}`,
         );
       }
       console.log(

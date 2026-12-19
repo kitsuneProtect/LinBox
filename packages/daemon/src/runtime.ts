@@ -1,4 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import net, { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import {
   existsSync,
@@ -9,28 +11,47 @@ import {
   writeFileSync,
   appendFileSync,
   statSync,
+  lstatSync,
+  realpathSync,
   readdirSync,
   unlinkSync,
   chmodSync,
 } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import type { BoxConfig, ExecResult, LogsResult, NetworkStatus } from "@sandbox/shared";
+import type {
+  ActiveNetworkBackend,
+  BoxConfig,
+  ExecResult,
+  LogsResult,
+  NetworkBackend,
+  NetworkConfig,
+  NetworkStatus,
+} from "@sandbox/shared";
+import { DEFAULT_SECRET_MASK_PATHS } from "@sandbox/shared";
 import { boxPaths, dataDir } from "./paths";
 import { readConfig, readRuntime, writeRuntime, RpcError } from "./store";
 import { buildSeccompFilter } from "./seccomp";
 import { joinCgroup, joinCgroupTree, killCgroup, removeCgroup, setupCgroup } from "./cgroup";
-import { startDnsServer, stopDnsServer, getDnsStats } from "./dns";
+import { startDnsServer, stopDnsServer, getDnsStats, resetDnsStats } from "./dns";
 import {
+  SANDBOX_TRANS_TCP_PORT,
+  boxHashHex,
   buildNftRuleset,
   buildPastaArgs,
+  buildSlirpArgs,
   deriveNetworkIdentity,
+  ipv4PrefixOf,
+  parseProxyUrl,
   resolvConfContent,
   resolveProxyForNetns,
   validateNetworkConfig,
 } from "./netns";
+import { rotateBoxLogs } from "./logs";
+import { closeRelays, startVethPortRelays, vethNames, type RelayHandle } from "./veth";
 
 const children = new Map<string, ChildProcess>();
+const vethRelays = new Map<string, RelayHandle[]>();
 
 function ensureDir(dir: string) {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -179,6 +200,198 @@ export function ensureLauncherBin(): string | null {
   }
 }
 
+export function ensureNetHelperBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-nethelper.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-nethelper", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+function isPrivilegedHelper(file: string): boolean {
+  if (process.getuid?.() === 0) return true;
+  try {
+    const st = statSync(file);
+    return st.uid === 0 && (st.mode & 0o4000) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function findNetHelper(): string | null {
+  const override = process.env.SANDBOX_NETHELPER;
+  if (override && existsSync(override)) return override;
+  for (const candidate of ["/usr/local/libexec/sandbox-nethelper", "/usr/libexec/sandbox-nethelper"]) {
+    if (existsSync(candidate) && isPrivilegedHelper(candidate)) return candidate;
+  }
+  if (process.getuid?.() === 0) {
+    const bin = ensureNetHelperBin();
+    if (bin && existsSync(bin)) return bin;
+  }
+  return null;
+}
+
+function findSlirp4netns(): string | null {
+  const override = process.env.SANDBOX_SLIRP4NETNS;
+  if (override && existsSync(override)) return override;
+  for (const candidate of ["/usr/bin/slirp4netns", "/usr/local/bin/slirp4netns"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  try {
+    return Bun.which("slirp4netns") || null;
+  } catch {
+    return null;
+  }
+}
+
+function findUnshare(): string {
+  for (const candidate of ["/usr/bin/unshare", "/bin/unshare", "/usr/local/bin/unshare"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "unshare";
+}
+
+function resolveManagedBackend(network: NetworkConfig): ActiveNetworkBackend {
+  const requested: NetworkBackend = network.backend ?? "auto";
+  if (requested === "pasta") {
+    if (!findPasta()) {
+      throw new RpcError("NETWORK_BACKEND_MISSING", 'Network backend "pasta" requires pasta (install the passt package)');
+    }
+    return "pasta";
+  }
+  if (requested === "slirp4netns") {
+    if (!findSlirp4netns()) {
+      throw new RpcError("NETWORK_BACKEND_MISSING", 'Network backend "slirp4netns" requires slirp4netns');
+    }
+    return "slirp4netns";
+  }
+  if (requested === "veth") {
+    if (!findNetHelper()) {
+      throw new RpcError(
+        "NETWORK_HELPER",
+        "veth backend requires a privileged sandbox-nethelper (install packages/daemon/bin/sandbox-nethelper setuid root or set SANDBOX_NETHELPER)",
+      );
+    }
+    return "veth";
+  }
+  if (findPasta()) return "pasta";
+  if (findSlirp4netns()) return "slirp4netns";
+  throw new RpcError(
+    "NETWORK_BACKEND_MISSING",
+    "Managed network mode requires pasta or slirp4netns (install passt or slirp4netns)",
+  );
+}
+
+function detectManagedBackendSafe(network: NetworkConfig): ActiveNetworkBackend | null {
+  try {
+    return resolveManagedBackend(network);
+  } catch {
+    return null;
+  }
+}
+
+function shortNetSocket(name: string, suffix: string): string {
+  const dir = path.join(os.tmpdir(), `sandbox-net-${process.getuid?.() ?? "u"}`);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+  } catch {
+    /* ignore */
+  }
+  return path.join(dir, `${boxHashHex(name)}-${suffix}.sock`);
+}
+
+async function waitForPath(file: string, timeoutMs: number, alive?: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(file)) return true;
+    if (alive && !alive()) return false;
+    await Bun.sleep(25);
+  }
+  return existsSync(file);
+}
+
+async function slirpApiCall(socketPath: string, payload: unknown, timeoutMs = 3000): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const sock = net.createConnection(socketPath);
+    let buffer = "";
+    let done = false;
+    const finish = (err?: Error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        sock.destroy();
+      } catch {
+        /* ignore */
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+    const tryParse = (): boolean => {
+      if (!buffer.trim()) return false;
+      try {
+        const obj = JSON.parse(buffer.trim()) as { error?: { desc?: string } };
+        if (obj.error) finish(new Error(obj.error.desc ?? JSON.stringify(obj.error)));
+        else finish();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const timer = setTimeout(() => finish(new Error("slirp4netns API timeout")), timeoutMs);
+    sock.setEncoding("utf8");
+    sock.on("connect", () => sock.write(JSON.stringify(payload) + "\n"));
+    sock.on("data", (chunk: string) => {
+      buffer += chunk;
+      tryParse();
+    });
+    sock.on("error", (err) => finish(err));
+    sock.on("close", () => {
+      if (!done && !tryParse()) finish(new Error("empty slirp4netns API response"));
+    });
+  });
+}
+
+async function addSlirpPortForwards(apiSock: string, ports: NetworkConfig["ports"], guestIp: string): Promise<void> {
+  for (const p of ports) {
+    await slirpApiCall(apiSock, {
+      execute: "add_hostfwd",
+      arguments: {
+        proto: p.protocol === "udp" ? "udp" : "tcp",
+        host_addr: p.hostAddress ?? "127.0.0.1",
+        host_port: p.host,
+        guest_addr: guestIp,
+        guest_port: p.guest,
+      },
+    });
+  }
+}
+
+function teardownVethHelper(name: string): void {
+  const helper = findNetHelper();
+  if (!helper) return;
+  const names = vethNames(name);
+  try {
+    spawnSync(
+      helper,
+      ["teardown", "--box", name, "--bridge", names.bridge, "--veth", names.veth, "--table", names.table],
+      { encoding: "utf8", timeout: 10000, env: { PATH: process.env.PATH || "/usr/bin:/bin" } },
+    );
+  } catch {
+    /* best effort */
+  }
+}
+
 function expandLandlockPath(input: string): string {
   const raw = input.trim();
   if (raw === "~") return homePath();
@@ -266,6 +479,11 @@ function cleanupManagedFiles(name: string, config?: BoxConfig): void {
       /* ignore */
     }
   }
+  try {
+    unlinkSync(shortNetSocket(name, "slirp"));
+  } catch {
+    /* ignore */
+  }
 }
 
 function auditLogPath(name: string, config: BoxConfig): string {
@@ -321,6 +539,190 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
     }
   }
   return env;
+}
+
+function safeUserInfo(): { username: string; uid: number; gid: number; homedir: string } {
+  try {
+    const info = os.userInfo();
+    return {
+      username: info.username || userName(),
+      uid: typeof info.uid === "number" ? info.uid : process.getuid?.() ?? 1000,
+      gid: typeof info.gid === "number" ? info.gid : process.getgid?.() ?? 1000,
+      homedir: homePath(),
+    };
+  } catch {
+    return {
+      username: userName(),
+      uid: process.getuid?.() ?? 1000,
+      gid: process.getgid?.() ?? 1000,
+      homedir: homePath(),
+    };
+  }
+}
+
+function writePrivateFile(file: string, content: string, mode = 0o444): void {
+  ensureDir(path.dirname(file));
+  let same = false;
+  try {
+    same = readFileSync(file, "utf8") === content;
+  } catch {
+    same = false;
+  }
+  if (!same) writeFileSync(file, content, { mode });
+  try {
+    chmodSync(file, mode);
+  } catch {
+    /* ignore */
+  }
+}
+
+function boxMachineId(name: string): string {
+  return createHash("sha256").update(`sandbox-machine-id:${name}`).digest("hex").slice(0, 32);
+}
+
+function privacyPaths(config: BoxConfig): string[] {
+  const raw = [...(config.privacy.maskSecrets ? DEFAULT_SECRET_MASK_PATHS : []), ...config.privacy.maskPaths];
+  const out: string[] = [];
+  for (const item of raw) {
+    const expanded = expandLandlockPath(item);
+    if (!expanded || expanded.includes("\n") || expanded.includes("\0")) continue;
+    const resolved = path.resolve(expanded);
+    if (resolved === "/") continue;
+    if (!out.includes(resolved)) out.push(resolved);
+  }
+  return out;
+}
+
+function ensureMaskEmptyFile(name: string, config: BoxConfig): string {
+  const p = boxPaths(name, config.storagePath);
+  ensureDir(p.root);
+  const file = path.join(p.root, "mask-empty");
+  if (!existsSync(file)) writeFileSync(file, "", { mode: 0o400 });
+  try {
+    chmodSync(file, 0o400);
+  } catch {
+    /* ignore */
+  }
+  return file;
+}
+
+function ensureMachineIdFile(name: string, config: BoxConfig): string {
+  const p = boxPaths(name, config.storagePath);
+  ensureDir(p.root);
+  const file = path.join(p.root, "machine-id");
+  writePrivateFile(file, `${boxMachineId(name)}\n`, 0o444);
+  return file;
+}
+
+function parseHostGroups(): Map<number, string> {
+  const map = new Map<number, string>();
+  try {
+    for (const line of readFileSync("/etc/group", "utf8").split("\n")) {
+      const parts = line.split(":");
+      if (parts.length < 3) continue;
+      const gid = Number(parts[2]);
+      if (Number.isInteger(gid) && parts[0]) map.set(gid, parts[0]);
+    }
+  } catch {
+    /* ignore */
+  }
+  return map;
+}
+
+function ensurePasswdFiles(name: string, config: BoxConfig): { passwd: string; group: string } {
+  const p = boxPaths(name, config.storagePath);
+  ensureDir(p.root);
+  const info = safeUserInfo();
+  const passwdFile = path.join(p.root, "passwd");
+  const groupFile = path.join(p.root, "group");
+  const passwdLines: string[] = [];
+  if (info.uid === 0) {
+    passwdLines.push(`root:x:0:0:root:${info.homedir}:/bin/sh`);
+  } else {
+    passwdLines.push("root:x:0:0:root:/root:/bin/sh");
+    passwdLines.push(`${info.username}:x:${info.uid}:${info.gid}:${info.username}:${info.homedir}:/bin/sh`);
+  }
+  passwdLines.push("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin");
+  writePrivateFile(passwdFile, passwdLines.join("\n") + "\n", 0o444);
+  const hostGroups = parseHostGroups();
+  const gids = new Set<number>([0, info.gid, 65534]);
+  try {
+    if (typeof process.getgroups === "function") {
+      for (const g of process.getgroups()) if (Number.isInteger(g)) gids.add(g);
+    }
+  } catch {
+    /* ignore */
+  }
+  const ordered: number[] = [];
+  for (const g of [0, info.gid, ...gids]) if (!ordered.includes(g)) ordered.push(g);
+  const groupLines = ordered.map((gid) => {
+    const gname = gid === 0 ? "root" : gid === 65534 ? "nogroup" : hostGroups.get(gid) || `group${gid}`;
+    return `${gname}:x:${gid}:`;
+  });
+  writePrivateFile(groupFile, groupLines.join("\n") + "\n", 0o444);
+  return { passwd: passwdFile, group: groupFile };
+}
+
+function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): void {
+  const p = boxPaths(name, config.storagePath);
+  ensureDir(p.root);
+  let emptyFile: string | undefined;
+  const getEmpty = () => (emptyFile ??= ensureMaskEmptyFile(name, config));
+  for (const masked of privacyPaths(config)) {
+    let lst;
+    try {
+      lst = lstatSync(masked);
+    } catch {
+      continue;
+    }
+    let target = masked;
+    if (lst.isSymbolicLink()) {
+      try {
+        target = realpathSync(masked);
+      } catch {
+        continue;
+      }
+    }
+    let st;
+    try {
+      st = statSync(target);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory()) {
+      args.push("--tmpfs", target, "--chmod", "0700", target);
+    } else if (st.isFile()) {
+      args.push("--ro-bind", getEmpty(), target);
+    }
+  }
+  const fp = config.privacy.fingerprint;
+  const anyFp = config.privacy.antiFingerprint || fp.machineId || fp.passwd || fp.mac || fp.ip;
+  if (fp.machineId) {
+    const file = ensureMachineIdFile(name, config);
+    args.push("--ro-bind", file, "/etc/machine-id");
+    try {
+      const st = lstatSync("/var/lib/dbus/machine-id");
+      if (st.isFile()) args.push("--ro-bind", file, "/var/lib/dbus/machine-id");
+    } catch {
+      /* ignore */
+    }
+  }
+  if (fp.passwd) {
+    const { passwd, group } = ensurePasswdFiles(name, config);
+    args.push("--ro-bind", passwd, "/etc/passwd", "--ro-bind", group, "/etc/group");
+    if (existsSync("/etc/shadow")) args.push("--ro-bind", getEmpty(), "/etc/shadow");
+    if (existsSync("/etc/gshadow")) args.push("--ro-bind", getEmpty(), "/etc/gshadow");
+  }
+  if (anyFp) {
+    const hostFile = path.join(p.root, "hostname");
+    writePrivateFile(hostFile, `${config.hostname || name}\n`, 0o444);
+    if (existsSync("/etc/hostname")) args.push("--ro-bind", hostFile, "/etc/hostname");
+  }
+  if (fp.mac || fp.ip) {
+    if (existsSync("/sys/class/net")) {
+      args.push("--tmpfs", "/sys/class/net", "--chmod", "0555", "/sys/class/net");
+    }
+  }
 }
 
 function ensureSeccompFile(name: string, config: BoxConfig): string {
@@ -441,6 +843,8 @@ function buildBwrapArgs(
     args.push("--tmpfs", tmp);
   }
 
+  applyPrivacyMounts(args, name, config);
+
   // Hide Sandbox's own state from the sandboxed process.
   if (existsSync(dataDir())) {
     args.push("--tmpfs", dataDir());
@@ -506,13 +910,21 @@ function buildBwrapArgs(
 }
 
 interface PreparedManagedNetwork {
-  pasta: string;
-  pastaArgs: string[];
+  backend: ActiveNetworkBackend;
+  identity: ReturnType<typeof deriveNetworkIdentity>;
+  pasta?: { bin: string; args: string[] };
+  slirp?: { bin: string; apiSock: string };
+  veth?: {
+    helper: string;
+    setupArgs: (agentPid: number) => string[];
+    teardownArgs: string[];
+  };
+  agentCommand: string[];
   agentConfigPath: string;
   pidFile: string;
   dnsSock: string;
-  identity: ReturnType<typeof deriveNetworkIdentity>;
   proxyEnvUrl?: string;
+  udpProxy: "socks5" | "none";
 }
 
 async function prepareManagedNetwork(
@@ -526,30 +938,46 @@ async function prepareManagedNetwork(
   } catch (error) {
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
   }
-  const pasta = findPasta();
-  if (!pasta) {
-    throw new RpcError("NETWORK_BACKEND_MISSING", "Managed network mode requires pasta (install the passt package)");
-  }
+  const backend = resolveManagedBackend(config.network);
   const p = boxPaths(name, config.storagePath);
   ensureDir(p.root);
   const paths = managedPaths(name, config);
-  const identity = deriveNetworkIdentity(name, config.network);
+  let identity: ReturnType<typeof deriveNetworkIdentity>;
+  try {
+    identity = deriveNetworkIdentity(name, config.network, backend);
+  } catch (error) {
+    throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
+  }
+  if (backend === "slirp4netns") {
+    for (const port of config.network.ports) {
+      if (port.hostAddress && isIP(port.hostAddress) !== 4) {
+        throw new RpcError("INVALID_NETWORK", "slirp4netns backend supports only IPv4 port forward bind addresses");
+      }
+    }
+  }
   let resolvedProxy;
   try {
-    resolvedProxy = await resolveProxyForNetns(config.network, identity);
+    resolvedProxy = await resolveProxyForNetns(config.network, identity, backend);
   } catch (error) {
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
   }
   const transparent = Boolean(
     resolvedProxy && (config.network.proxyMode === "transparent" || config.network.proxyMode === "both"),
   );
-  const transPort = transparent ? 9040 : undefined;
+  const transPort = transparent ? SANDBOX_TRANS_TCP_PORT : undefined;
+  const udpTransparent = Boolean(transparent && resolvedProxy?.parsed.kind === "socks5");
+  const udpProxy: "socks5" | "none" = udpTransparent ? "socks5" : "none";
+  const ipv6Enabled = backend !== "slirp4netns";
   const proxyInfo = resolvedProxy
     ? { connectHost: resolvedProxy.connectHost, port: resolvedProxy.parsed.port, kind: resolvedProxy.parsed.kind }
     : null;
   let nftRuleset: string;
   try {
-    nftRuleset = buildNftRuleset(config.network, identity, proxyInfo, transPort);
+    nftRuleset = buildNftRuleset(config.network, identity, proxyInfo, {
+      transparentPort: transPort,
+      udpQueue: udpTransparent,
+      ipv6: ipv6Enabled,
+    });
   } catch (error) {
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
   }
@@ -571,7 +999,6 @@ async function prepareManagedNetwork(
   }
   const agentScript = fileURLToPath(new URL("./netns-agent.ts", import.meta.url));
   const agentCommand = [process.execPath, "run", agentScript, "--config", paths.netnsJson];
-  const pastaArgs = buildPastaArgs(config.network, identity, agentCommand);
   const agentConfig = {
     bwrapBin: "bwrap",
     bwrapArgs,
@@ -579,14 +1006,34 @@ async function prepareManagedNetwork(
     pidFile: forExec ? undefined : paths.pidFile,
     nftRuleset,
     dns: { socketPath: paths.dnsSock, enabled: config.network.dns.enabled },
+    networkSetup:
+      backend === "slirp4netns"
+        ? { backend, iface: "tap0" }
+        : backend === "veth"
+          ? {
+              backend,
+              iface: "eth0",
+              ipWithPrefix: identity.ipWithPrefix,
+              gateway: identity.gateway,
+              mac: identity.mac,
+              ipv6WithPrefix: identity.ipv6WithPrefix,
+              gateway6: identity.gateway6,
+            }
+          : { backend: "pasta" },
     transProxy:
       transparent && resolvedProxy && transProxyBin && transPort
         ? {
             bin: transProxyBin,
-            listenPort: transPort,
+            listenTcp: [
+              `127.0.0.1:${transPort}`,
+              ...(ipv6Enabled ? [`[::1]:${transPort}`] : []),
+            ],
+            udpQueue: udpTransparent ? 0 : undefined,
             proxyKind: resolvedProxy.parsed.kind,
             proxyHost: resolvedProxy.connectHost,
             proxyPort: resolvedProxy.parsed.port,
+            hostV4: identity.gateway,
+            hostV6: ipv6Enabled ? identity.gateway6 : undefined,
             proxyUser: resolvedProxy.parsed.username,
             proxyPass: resolvedProxy.parsed.password,
             rules: config.network.rules.map((r) => ({
@@ -609,14 +1056,92 @@ async function prepareManagedNetwork(
   } catch {
     /* ignore */
   }
+
+  let pasta: PreparedManagedNetwork["pasta"];
+  let slirp: PreparedManagedNetwork["slirp"];
+  let veth: PreparedManagedNetwork["veth"];
+  let spawnCommand: string[];
+  if (backend === "pasta") {
+    const bin = findPasta();
+    if (!bin) throw new RpcError("NETWORK_BACKEND_MISSING", "Managed network mode requires pasta (install the passt package)");
+    pasta = { bin, args: buildPastaArgs(config.network, identity, agentCommand, { ipv6: ipv6Enabled }) };
+    spawnCommand = agentCommand;
+  } else if (backend === "slirp4netns") {
+    const bin = findSlirp4netns();
+    if (!bin) throw new RpcError("NETWORK_BACKEND_MISSING", "Managed network mode requires slirp4netns");
+    const apiSock = shortNetSocket(name, "slirp");
+    try {
+      unlinkSync(apiSock);
+    } catch {
+      /* ignore */
+    }
+    slirp = { bin, apiSock };
+    spawnCommand = [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
+  } else {
+    const helper = findNetHelper();
+    if (!helper) {
+      throw new RpcError(
+        "NETWORK_HELPER",
+        "veth backend requires a privileged sandbox-nethelper (install packages/daemon/bin/sandbox-nethelper setuid root or set SANDBOX_NETHELPER)",
+      );
+    }
+    const names = vethNames(name);
+    const prefix = ipv4PrefixOf(identity.ipWithPrefix);
+    veth = {
+      helper,
+      setupArgs: (agentPid: number) => [
+        "setup",
+        "--box",
+        name,
+        "--pid",
+        String(agentPid),
+        "--bridge",
+        names.bridge,
+        "--veth",
+        names.veth,
+        "--peer",
+        names.peer,
+        "--table",
+        names.table,
+        "--gateway",
+        identity.gateway,
+        "--prefix",
+        String(prefix),
+        ...(identity.gateway6
+          ? [
+              "--gateway6",
+              identity.gateway6,
+              "--prefix6",
+              String(Number(identity.ipv6WithPrefix?.split("/")[1] ?? 64) || 64),
+            ]
+          : []),
+      ],
+      teardownArgs: [
+        "teardown",
+        "--box",
+        name,
+        "--bridge",
+        names.bridge,
+        "--veth",
+        names.veth,
+        "--table",
+        names.table,
+      ],
+    };
+    spawnCommand = [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
+  }
   return {
+    backend,
+    identity,
     pasta,
-    pastaArgs,
+    slirp,
+    veth,
+    agentCommand: spawnCommand,
     agentConfigPath: paths.netnsJson,
     pidFile: paths.pidFile,
     dnsSock: paths.dnsSock,
-    identity,
     proxyEnvUrl: resolvedProxy?.envUrl,
+    udpProxy,
   };
 }
 
@@ -625,7 +1150,6 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
   ensureDir(p.root);
   const startedAt = new Date().toISOString();
   const command = commandOverride ?? config.command;
-  appendFileSync(p.log, `\n=== ${startedAt} start: ${command} ===\n`);
   let prep: PreparedManagedNetwork;
   try {
     prep = await prepareManagedNetwork(name, config, commandOverride, false);
@@ -633,44 +1157,175 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
     cleanupManagedFiles(name, config);
     throw error;
   }
+  rotateBoxLogs(name, config);
+  appendFileSync(p.log, `\n=== ${startedAt} start: ${command} ===\n`);
   const logFd = openSync(p.log, "a");
-  let child: ChildProcess;
-  try {
-    child = spawn(prep.pasta, prep.pastaArgs, {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-      env: { ...process.env },
-    });
-  } finally {
-    closeSync(logFd);
-  }
-  if (!child.pid) {
+  let supervisor: ChildProcess | undefined;
+  let auxChild: ChildProcess | undefined;
+  let relayHandles: RelayHandle[] | undefined;
+  let vethSetupDone = false;
+  let logFdClosed = false;
+  const closeLogFd = () => {
+    if (logFdClosed) return;
+    logFdClosed = true;
+    try {
+      closeSync(logFd);
+    } catch {
+      /* ignore */
+    }
+  };
+  const killSupervisor = (sig: NodeJS.Signals) => {
+    if (!supervisor?.pid) return;
+    try {
+      process.kill(-supervisor.pid, sig);
+    } catch {
+      try {
+        supervisor.kill(sig);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  const killAux = (sig: NodeJS.Signals) => {
+    if (!auxChild?.pid) return;
+    try {
+      process.kill(-auxChild.pid, sig);
+    } catch {
+      try {
+        auxChild.kill(sig);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  const teardownVeth = () => {
+    if (!vethSetupDone || !prep.veth) return;
+    vethSetupDone = false;
+    try {
+      spawnSync(prep.veth.helper, prep.veth.teardownArgs, {
+        encoding: "utf8",
+        timeout: 10000,
+        env: { PATH: process.env.PATH || "/usr/bin:/bin" },
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+  const cleanupFailedStart = async () => {
+    closeLogFd();
+    killSupervisor("SIGKILL");
+    killAux("SIGKILL");
+    closeRelays(relayHandles);
+    vethRelays.delete(name);
+    relayHandles = undefined;
+    teardownVeth();
+    if (prep.slirp) {
+      try {
+        unlinkSync(prep.slirp.apiSock);
+      } catch {
+        /* ignore */
+      }
+    }
     await stopDnsServer(name);
     cleanupManagedFiles(name, config);
-    throw new RpcError("SPAWN_FAILED", "Failed to spawn pasta");
+  };
+
+  try {
+    if (prep.pasta) {
+      supervisor = spawn(prep.pasta.bin, prep.pasta.args, {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        env: { ...process.env },
+      });
+    } else {
+      supervisor = spawn(prep.agentCommand[0], prep.agentCommand.slice(1), {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        env: { ...process.env },
+      });
+      if (!supervisor.pid) throw new RpcError("SPAWN_FAILED", "Failed to spawn network agent");
+      if (prep.slirp) {
+        const slirpArgs = buildSlirpArgs(prep.identity, supervisor.pid, prep.slirp.apiSock);
+        auxChild = spawn(prep.slirp.bin, slirpArgs, {
+          detached: true,
+          stdio: ["ignore", logFd, logFd],
+          env: { ...process.env },
+        });
+        if (!auxChild.pid) throw new RpcError("SPAWN_FAILED", "Failed to spawn slirp4netns");
+        const apiReady = await waitForPath(prep.slirp.apiSock, 5000, () => supervisor!.exitCode === null);
+        if (!apiReady) throw new RpcError("NETWORK_START_FAILED", "slirp4netns API socket did not appear");
+        try {
+          await addSlirpPortForwards(prep.slirp.apiSock, config.network.ports, prep.identity.ip);
+        } catch (error) {
+          throw new RpcError(
+            "NETWORK_START_FAILED",
+            `slirp4netns port forward failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      } else if (prep.veth) {
+        const res = spawnSync(prep.veth.helper, prep.veth.setupArgs(supervisor.pid), {
+          encoding: "utf8",
+          timeout: 15000,
+          env: { PATH: process.env.PATH || "/usr/bin:/bin" },
+        });
+        if (res.error || res.status !== 0) {
+          throw new RpcError(
+            "NETWORK_HELPER",
+            `veth helper setup failed: ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
+          );
+        }
+        vethSetupDone = true;
+      }
+    }
+  } catch (error) {
+    await cleanupFailedStart();
+    throw error;
+  } finally {
+    closeLogFd();
   }
+  if (!supervisor?.pid) {
+    await cleanupFailedStart();
+    throw new RpcError("SPAWN_FAILED", "Failed to spawn network supervisor");
+  }
+  const sup = supervisor;
   let exited = false;
+  let auxExited = false;
   let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   let ready = false;
   let finalized = false;
+  let bwrapPid: number | undefined;
   const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
     if (finalized) return;
     finalized = true;
     children.delete(name);
     const prev = readRuntime(name);
-    if (prev.netPid === child.pid || prev.pid === bwrapPid) {
+    if (prev.netPid === sup.pid || prev.pid === bwrapPid) {
       killCgroup(prev.cgroup);
       if (prev.cgroup) {
         const cg = prev.cgroup;
         setTimeout(() => removeCgroup(cg), 200);
       }
+      closeRelays(relayHandles);
+      vethRelays.delete(name);
+      relayHandles = undefined;
+      killAux("SIGKILL");
+      teardownVeth();
+      if (prep.slirp) {
+        try {
+          unlinkSync(prep.slirp.apiSock);
+        } catch {
+          /* ignore */
+        }
+      }
       void stopDnsServer(name);
       cleanupManagedFiles(name, config);
+      rotateBoxLogs(name, config);
       writeRuntime(name, {
         ...prev,
         status: "exited",
         pid: undefined,
         netPid: undefined,
+        netAuxPid: undefined,
         netBackend: undefined,
         netProxyUrl: undefined,
         exitedAt: prev.exitedAt ?? new Date().toISOString(),
@@ -679,13 +1334,25 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
       });
     }
   };
-  child.on("exit", (code, signal) => {
+  sup.on("exit", (code, signal) => {
     exited = true;
     exitInfo = { code, signal };
     if (ready) finalize(code, signal);
   });
-  let bwrapPid: number | undefined;
-  const deadline = Date.now() + 6000;
+  if (auxChild) {
+    auxChild.on("exit", (code, signal) => {
+      auxExited = true;
+      if (!finalized && ready) {
+        try {
+          appendFileSync(p.log, `network backend (slirp4netns) exited: code=${code ?? "?"} signal=${signal ?? "?"}\n`);
+        } catch {
+          /* ignore */
+        }
+        killSupervisor("SIGTERM");
+      }
+    });
+  }
+  const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     if (existsSync(prep.pidFile)) {
       const n = Number(readFileSync(prep.pidFile, "utf8").trim());
@@ -694,21 +1361,11 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
         break;
       }
     }
-    if (exited) break;
+    if (exited || auxExited) break;
     await Bun.sleep(25);
   }
   if (!bwrapPid) {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* ignore */
-      }
-    }
-    await stopDnsServer(name);
-    cleanupManagedFiles(name, config);
+    await cleanupFailedStart();
     let tail = "";
     try {
       tail = readFileSync(p.log, "utf8").split("\n").slice(-10).join("\n");
@@ -717,13 +1374,26 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
     }
     throw new RpcError("NETWORK_START_FAILED", `Managed network failed to start${tail ? `:\n${tail}` : ""}`);
   }
+  if (prep.veth) {
+    try {
+      relayHandles = await startVethPortRelays(config.network.ports, prep.identity.ip);
+      vethRelays.set(name, relayHandles);
+    } catch (error) {
+      await cleanupFailedStart();
+      throw new RpcError(
+        "NETWORK_START_FAILED",
+        `veth port forwarding failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   const cgroup = setupCgroup(name, bwrapPid, config.limits);
-  children.set(name, child);
+  children.set(name, sup);
   writeRuntime(name, {
     status: "running",
     pid: bwrapPid,
-    netPid: child.pid,
-    netBackend: "pasta",
+    netPid: sup.pid,
+    netAuxPid: auxChild?.pid,
+    netBackend: prep.backend,
     netProxyUrl: prep.proxyEnvUrl,
     startedAt,
     command,
@@ -732,10 +1402,16 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
   ready = true;
   const pendingExit = exitInfo as { code: number | null; signal: NodeJS.Signals | null } | null;
   if (pendingExit) finalize(pendingExit.code, pendingExit.signal);
-  child.on("error", (err) => {
+  sup.on("error", (err) => {
     appendFileSync(p.log, `network spawn error: ${String(err)}\n`);
   });
-  child.unref();
+  if (auxChild) {
+    auxChild.on("error", (err) => {
+      appendFileSync(p.log, `network aux spawn error: ${String(err)}\n`);
+    });
+    auxChild.unref();
+  }
+  sup.unref();
   return { pid: bwrapPid, startedAt, command };
 }
 
@@ -749,6 +1425,7 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
   }
   const p = boxPaths(name, config.storagePath);
   ensureDir(p.root);
+  rotateBoxLogs(name, config);
   const logFd = openSync(p.log, "a");
   const startedAt = new Date().toISOString();
   const command = commandOverride ?? config.command;
@@ -787,6 +1464,7 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
         exitCode: code ?? (signal ? 128 : null),
         cgroup: undefined,
       });
+      rotateBoxLogs(name, config);
     }
   });
   child.on("error", (err) => {
@@ -801,8 +1479,10 @@ export async function stopBox(name: string, timeoutMs = 3000) {
   if (runtime.status !== "running" || !runtime.pid) {
     throw new RpcError("NOT_RUNNING", `Box "${name}" is not running`);
   }
+  const config = readConfig(name) ?? undefined;
   const pid = runtime.pid;
   const netPid = runtime.netPid;
+  const netAuxPid = runtime.netAuxPid;
   const groupPid = netPid ?? pid;
   const sendSignal = (sig: NodeJS.Signals) => {
     try {
@@ -821,6 +1501,17 @@ export async function stopBox(name: string, timeoutMs = 3000) {
         /* already gone */
       }
     }
+    if (netAuxPid) {
+      try {
+        process.kill(-netAuxPid, sig);
+      } catch {
+        try {
+          process.kill(netAuxPid, sig);
+        } catch {
+          /* already gone */
+        }
+      }
+    }
   };
   sendSignal("SIGTERM");
   const isAlive = (p?: number) => {
@@ -834,14 +1525,24 @@ export async function stopBox(name: string, timeoutMs = 3000) {
   };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!isAlive(pid) && !isAlive(netPid)) break;
+    if (!isAlive(pid) && !isAlive(netPid) && !isAlive(netAuxPid)) break;
     await Bun.sleep(100);
   }
-  if (isAlive(pid) || isAlive(netPid)) sendSignal("SIGKILL");
+  if (isAlive(pid) || isAlive(netPid) || isAlive(netAuxPid)) sendSignal("SIGKILL");
   killCgroup(runtime.cgroup);
-  if (runtime.netBackend === "pasta" || netPid) {
+  if (runtime.netBackend || runtime.netBackend === "veth" || netPid || netAuxPid) {
+    closeRelays(vethRelays.get(name));
+    vethRelays.delete(name);
+    if (runtime.netBackend === "veth") teardownVethHelper(name);
+    if (config) {
+      try {
+        unlinkSync(shortNetSocket(name, "slirp"));
+      } catch {
+        /* ignore */
+      }
+    }
     await stopDnsServer(name);
-    cleanupManagedFiles(name);
+    cleanupManagedFiles(name, config);
   }
   const next = readRuntime(name);
   if (next.cgroup) {
@@ -853,12 +1554,14 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     status: "exited",
     pid: undefined,
     netPid: undefined,
+    netAuxPid: undefined,
     netBackend: undefined,
     netProxyUrl: undefined,
     exitedAt: new Date().toISOString(),
     exitCode: null,
     cgroup: undefined,
   });
+  if (config) rotateBoxLogs(name, config);
   return { stopped: true };
 }
 
@@ -943,20 +1646,9 @@ async function execManagedBox(
     };
   }
   return await new Promise<ExecResult>((resolve) => {
-    let child: ChildProcess;
-    try {
-      child = spawn(prep.pasta, prep.pastaArgs, {
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, ...env },
-      });
-    } catch (error) {
-      void stopDnsServer(name).finally(() => {
-        cleanupManagedFiles(name, config);
-        resolve({ exitCode: null, stdout: "", stderr: String(error), timedOut: false });
-      });
-      return;
-    }
+    let child: ChildProcess | undefined;
+    let auxChild: ChildProcess | undefined;
+    let vethSetupDone = false;
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -966,21 +1658,77 @@ async function execManagedBox(
       if (finished) return;
       finished = true;
       if (timer) clearTimeout(timer);
-      await stopDnsServer(name);
-      cleanupManagedFiles(name, config);
-    };
-    timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        process.kill(-child.pid!, "SIGKILL");
-      } catch {
+      if (child?.pid) {
         try {
-          child.kill("SIGKILL");
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (auxChild?.pid) {
+        try {
+          process.kill(-auxChild.pid, "SIGKILL");
+        } catch {
+          try {
+            auxChild.kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (vethSetupDone && prep.veth) {
+        vethSetupDone = false;
+        try {
+          spawnSync(prep.veth.helper, prep.veth.teardownArgs, {
+            encoding: "utf8",
+            timeout: 10000,
+            env: { PATH: process.env.PATH || "/usr/bin:/bin" },
+          });
         } catch {
           /* ignore */
         }
       }
-    }, timeoutMs);
+      if (prep.slirp) {
+        try {
+          unlinkSync(prep.slirp.apiSock);
+        } catch {
+          /* ignore */
+        }
+      }
+      await stopDnsServer(name);
+      cleanupManagedFiles(name, config);
+    };
+    const fail = (message: string) => {
+      if (finished) return;
+      stderr += message;
+      void cleanup().then(() => resolve({ exitCode: null, stdout, stderr, timedOut }));
+    };
+    try {
+      if (prep.pasta) {
+        child = spawn(prep.pasta.bin, prep.pasta.args, {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, ...env },
+        });
+      } else {
+        child = spawn(prep.agentCommand[0], prep.agentCommand.slice(1), {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, ...env },
+        });
+      }
+    } catch (error) {
+      fail(String(error));
+      return;
+    }
+    if (!child.pid) {
+      fail("Failed to spawn network process");
+      return;
+    }
     child.stdout?.on("data", (d) => {
       stdout += String(d);
       if (stdout.length > 1024 * 1024) stdout = stdout.slice(-1024 * 1024);
@@ -989,12 +1737,81 @@ async function execManagedBox(
       stderr += String(d);
       if (stderr.length > 1024 * 1024) stderr = stderr.slice(-1024 * 1024);
     });
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (child?.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (auxChild?.pid) {
+        try {
+          auxChild.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+      }
+    }, timeoutMs);
     child.on("error", (err) => {
-      void cleanup().then(() => resolve({ exitCode: null, stdout, stderr: stderr + String(err), timedOut }));
+      if (finished) return;
+      stderr += String(err);
+      void cleanup().then(() => resolve({ exitCode: null, stdout, stderr, timedOut }));
     });
     child.on("close", (code) => {
       void cleanup().then(() => resolve({ exitCode: code, stdout, stderr, timedOut }));
     });
+    if (prep.slirp || prep.veth) {
+      void (async () => {
+        const supPid = child!.pid!;
+        if (prep.slirp) {
+          const slirpArgs = buildSlirpArgs(prep.identity, supPid, prep.slirp.apiSock);
+          auxChild = spawn(prep.slirp.bin, slirpArgs, {
+            detached: true,
+            stdio: ["ignore", "ignore", "ignore"],
+            env: { ...process.env, ...env },
+          });
+          if (!auxChild.pid) {
+            fail("Failed to spawn slirp4netns");
+            return;
+          }
+          const apiReady = await waitForPath(prep.slirp.apiSock, 5000, () => child!.exitCode === null);
+          if (finished) return;
+          if (!apiReady) {
+            fail("slirp4netns API socket did not appear");
+            return;
+          }
+          try {
+            await addSlirpPortForwards(prep.slirp.apiSock, config.network.ports, prep.identity.ip);
+          } catch (error) {
+            if (!finished) {
+              fail(`slirp4netns port forward failed: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+        } else if (prep.veth) {
+          const res = spawnSync(prep.veth.helper, prep.veth.setupArgs(supPid), {
+            encoding: "utf8",
+            timeout: 15000,
+            env: { PATH: process.env.PATH || "/usr/bin:/bin" },
+          });
+          if (finished) return;
+          if (res.error || res.status !== 0) {
+            fail(
+              `veth helper setup failed: ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
+            );
+            return;
+          }
+          vethSetupDone = true;
+        }
+      })().catch((error) => {
+        if (!finished) fail(String(error));
+      });
+    }
   });
 }
 
@@ -1223,35 +2040,71 @@ export async function runInBox(
   };
 }
 
+export function resetBoxDnsStats(name: string) {
+  const config = readConfig(name);
+  if (!config) throw new RpcError("NOT_FOUND", `Box "${name}" not found`);
+  const p = boxPaths(name, config.storagePath);
+  return resetDnsStats(name, path.join(p.root, "dns-stats.json"));
+}
+
 export function networkStatus(config: BoxConfig): NetworkStatus {
   const runtime = readRuntime(config.name);
+  const requested: NetworkBackend = config.network.backend ?? "auto";
+  const runningBackend =
+    runtime.status === "running" && runtime.netBackend ? (runtime.netBackend as ActiveNetworkBackend) : null;
+  const detected = config.network.mode === "managed" ? detectManagedBackendSafe(config.network) : null;
+  const backend = config.network.mode === "managed" ? (runningBackend ?? detected) : null;
+  const identityBackend: ActiveNetworkBackend = runningBackend ?? detected ?? "pasta";
+  let udpProxy: "socks5" | "none" = "none";
+  if (
+    config.network.proxy &&
+    (config.network.proxyMode === "transparent" || config.network.proxyMode === "both")
+  ) {
+    try {
+      if (parseProxyUrl(config.network.proxy).kind === "socks5") udpProxy = "socks5";
+    } catch {
+      /* invalid proxy is reported on start */
+    }
+  }
   const status: NetworkStatus = {
     name: config.name,
     mode: config.network.mode,
     running: runtime.status === "running",
-    backend: config.network.mode === "managed" ? "pasta" : null,
+    backend,
+    backendRequested: requested,
     proxyMode: config.network.proxyMode,
     proxy: config.network.proxy,
+    udpProxy,
     dns: config.network.dns,
     rules: config.network.rules,
     ports: config.network.ports,
   };
   if (config.network.mode === "managed") {
     try {
-      const identity = deriveNetworkIdentity(config.name, config.network);
+      const identity = deriveNetworkIdentity(config.name, config.network, identityBackend);
       status.identity = {
         ipWithPrefix: identity.ipWithPrefix,
         ip: identity.ip,
         gateway: identity.gateway,
         mac: identity.mac,
+        ...(identity.ipv6WithPrefix
+          ? { ipv6WithPrefix: identity.ipv6WithPrefix, ipv6: identity.ipv6, gateway6: identity.gateway6 }
+          : {}),
       };
     } catch {
       /* invalid config is reported on start */
     }
-    status.dnsStats = getDnsStats(config.name);
+    const p = boxPaths(config.name, config.storagePath);
+    status.dnsStats = getDnsStats(config.name, path.join(p.root, "dns-stats.json"));
     if (runtime.status === "running" && runtime.pid) {
       const parts: string[] = [];
-      for (const table of ["inet sandbox", "ip sandbox_nat"]) {
+      for (const table of [
+        "inet sandbox",
+        "ip sandbox_nat",
+        "ip6 sandbox_nat6",
+        "ip sandbox_udp",
+        "ip6 sandbox_udp6",
+      ]) {
         const res = spawnSync(
           "nsenter",
           ["-t", String(runtime.pid), "-U", "-n", "--preserve-credentials", "--", "nft", "list", "table", ...table.split(" ")],

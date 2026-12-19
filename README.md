@@ -2,7 +2,7 @@
 
 Linux-native process isolation manager with an OpenCode-style TUI.
 
-**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + no nested userns + cap drop, cgroup v2 limits, recovery/commit, snapshots, CLI and TUI.
+**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, snapshots, CLI and TUI.
 
 ## Architecture
 
@@ -33,19 +33,36 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
   Landlock support is used when enabled (ABI >= 4 for TCP port rules; built into modern kernels).
 - **Bun** 1.4.x (OpenTUI requires Bun >= 1.3.14).
 - **bubblewrap** (`bwrap`) 0.9+ with `--overlay` support (tested with 0.13).
-- **passt** (`pasta`) — rootless user-mode networking for managed per-box netns
+- **passt** (`pasta`) — preferred rootless user-mode networking backend for managed per-box netns
   (`network.mode = "managed"`, the default for `--net`); not needed for `host`/`isolated` modes.
+  The daemon can fall back to `slirp4netns` if `pasta` is missing.
 - **util-linux**: `nsenter` and `setpriv` (commands in an already running box).
+- **nftables** (`nft`) and kernel NFQUEUE (`nfnetlink_queue`, usually available) — managed firewall,
+  DNS redirect, transparent TCP redirect and UDP proxy queue.
 - **tar** (GNU tar) — snapshots create/restore.
 - **gcc** and libc headers — build the native helpers automatically on first use:
-  LD_PRELOAD audit/trace shim (`sandbox-audit.c`), `sandbox-launcher` (Landlock + RLIMIT)
-  and `sandbox-transproxy` (transparent proxy).
+  LD_PRELOAD audit/trace shim (`sandbox-audit.c`), `sandbox-launcher` (Landlock + RLIMIT),
+  `sandbox-transproxy` (transparent TCP/UDP proxy) and `sandbox-nethelper` (optional veth backend).
 - **cgroup v2** mounted at `/sys/fs/cgroup` with delegated controllers — optional, used for
   memory / PID / CPU limits. On systemd systems the user session normally provides `app.slice`;
   without cgroup v2 boxes still run, limits are skipped.
 
 ### Optional
 
+- **slirp4netns** — fallback managed-network backend (`network.backend = "slirp4netns"` or when
+  `pasta` is not installed). Guest IP is fixed at `10.0.2.100/24`, gateway `10.0.2.2`; IPv6 and
+  `staticIp` are not supported by this backend. TCP/UDP port forwarding uses its API socket.
+- **veth/bridge helper** — optional privileged backend (`network.backend = "veth"`) for real
+  veth pairs attached to a host bridge (`sandbox0`), with IPv4/IPv6 gateway, masquerade and
+  host port forwarding. Build `packages/daemon/native/sandbox-nethelper.c` and install it
+  root-owned setuid (or set `SANDBOX_NETHELPER` to a privileged wrapper):
+  ```sh
+  gcc -O2 -o packages/daemon/bin/sandbox-nethelper packages/daemon/native/sandbox-nethelper.c
+  sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-nethelper /usr/local/libexec/sandbox-nethelper
+  ```
+  The helper validates all arguments, only accepts `sandboxN` bridges and `sbx<hash>`/`sbxp<hash>`/
+  `sbxv<hash>` names derived from the box name, and refuses to touch namespaces of other users.
+  `SANDBOX_VETH_BRIDGE` overrides the bridge name (must match `sandbox[0-9]{0,2}`).
 - **Clipboard**: `wl-clipboard` (`wl-copy`) for Wayland or `xclip` for X11; without them the TUI
   falls back to OSC 52 or a clipboard file.
 - **Desktop integration** for GUI boxes: Wayland or X11 socket, PipeWire/PulseAudio,
@@ -71,7 +88,8 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
    sudo dnf install -y bubblewrap passt gcc glibc-devel util-linux tar wl-clipboard
    ```
 
-   `wl-clipboard` is optional; install `xclip` instead if you use X11.
+   `wl-clipboard` is optional; install `xclip` instead if you use X11. Install `slirp4netns`
+   as well if you want a fallback backend (`sudo pacman -S slirp4netns` / `sudo apt install slirp4netns`).
 
 2. Install Bun (if it is not installed yet):
    ```sh
@@ -92,6 +110,8 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
    ```sh
    bwrap --version
    pasta --version
+   slirp4netns --version   # optional fallback
+   nft --version
    nsenter --version
    setpriv --version
    gcc --version
@@ -150,10 +170,12 @@ recursively via `boxes.processes`). In all tabs:
 `Shift+↑`/`Shift+↓` scroll one line, `PgUp`/`PgDn` scroll by page, `Home`/`End` jump to
 top/bottom, mouse wheel scrolls the panel; `y` copies the active tab. In `files` / `net`:
 `g` toggles table ↔ graph, `Shift+C` commits changed files to host (`files` tab). `l` opens full logs.
-Edit/new forms include network mode / proxy mode, seccomp mode (`deny`/`allowlist`) and Landlock toggle;
-advanced Landlock paths/ports and cgroup limits are available via CLI flags
-(`--landlock-*`, `--process-memory`, `--memory-high`, `--swap-max`, `--cpu-weight`, `--io-weight`,
-`--io-max`, `--cpuset-cpus`, `--cpuset-mems`).
+Edit/new forms include network mode / net backend / proxy mode, seccomp mode (`deny`/`allowlist`),
+Landlock, `Mask secrets` and `Anti-fingerprint` toggles; advanced Landlock paths/ports, custom mask
+paths, per-part fingerprint toggles and cgroup limits are available via CLI flags
+(`--landlock-*`, `--mask-secrets`, `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id`,
+`--fp-passwd`, `--fp-mac`, `--fp-ip`, `--process-memory`, `--memory-high`, `--swap-max`,
+`--cpu-weight`, `--io-weight`, `--io-max`, `--cpuset-cpus`, `--cpuset-mems`).
 `net` table shows live connections + trace events; graph is app → endpoint boxes with labelled
 edges and shared endpoints. `files` table shows changes or trace activities; graph is provenance
 `process chain → file` (create/modify/delete/rename/read/exec, shared files, parent→child chain).
@@ -178,19 +200,47 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 - user, pid, ipc, uts, mount namespaces via `bwrap --unshare-all`; host `/run/user/<uid>` hidden
 - filesystem: host root read-only + overlayfs (`$HOME` by default) with persistent upperdir per box
 - network: `network.mode` = `isolated` (private netns, default when network is off),
-  `host` (shared host netns, legacy `--share-net`), or `managed` (rootless pasta netns, default
-  for `--net`). Managed mode adds an nftables filter with default-deny egress, ordered
-  allow/deny IP/CIDR/port/protocol rules with counters, incoming deny except published ports,
-  DNS allow/deny policy via a per-box resolver, static IP/MAC (`--static-ip`, `--static-mac`),
-  host→box port forwarding (`--ports 8080:80[/tcp|udp]`), and fail-closed proxy modes:
-  `env`, `transparent` (TCP redirected to an HTTP CONNECT / SOCKS5 proxy) or `both`.
+  `host` (shared host netns, legacy `--share-net`), or `managed` (per-box netns, default
+  for `--net`). Managed backend is selected by `network.backend` / `--net-backend`:
+  - `auto` (default) — `pasta` if installed, otherwise `slirp4netns`;
+  - `pasta` — rootless pasta netns with IPv4 + IPv6 addresses/gateways (e.g. `10.0.2.x/24`,
+    `fd00:2::x/64`), static IP/MAC and port forwards;
+  - `slirp4netns` — rootless fallback via `unshare` + `slirp4netns` API socket (IPv4 only,
+    fixed guest IP `10.0.2.100/24`, TCP/UDP port forwards via `add_hostfwd`);
+  - `veth` — optional privileged `sandbox-nethelper` creates a veth pair into the box netns
+    attached to bridge `sandbox0`, configures IPv4/IPv6 gateways, masquerade and a per-box nft
+    table; host port forwards are served by user-space TCP/UDP relays.
+  Managed mode adds an nftables filter with default-deny egress, ordered allow/deny
+  IP/CIDR/port/protocol rules with counters, incoming deny except published ports, DNS
+  allow/deny policy via a per-box resolver (IPv4 and IPv6 loopback), static IP/MAC
+  (`--static-ip`, `--static-mac`), host→box port forwarding (`--ports 8080:80[/tcp|udp]`),
+  and fail-closed proxy modes: `env`, `transparent` or `both`.
+  - `transparent`/`both`: TCP is redirected (IPv4 and IPv6) to `sandbox-transproxy`, which speaks
+    HTTP CONNECT or SOCKS5 and enforces ordered rules; IPv6 NDP is allowed so IPv6 proxy
+    endpoints and direct IPv6 rules work.
+  - UDP: with a `socks5://` proxy, outbound UDP (IPv4/IPv6) is queued via NFQUEUE and relayed
+    through SOCKS5 UDP ASSOCIATE, with replies injected from transparent source sockets.
+    HTTP proxies have no UDP support, so UDP stays blocked (fail-closed) with `http://` proxies.
+  - Proxy hostnames/loopback are rewritten to the netns gateway (IPv4 and IPv6 gateways);
+    proxy URLs in env mode use the rewritten address.
   CLI examples:
   ```sh
   bun run packages/cli/src/index.ts create web --net \
     --rules "allow 0.0.0.0/0 443 tcp" --dns-mode allow --dns-allow example.com \
     --ports 8080:80 --proxy socks5://127.0.0.1:9050 --proxy-mode transparent
-  bun run packages/cli/src/index.ts network web   # mode, identity, DNS stats, rules, nft counters
+  bun run packages/cli/src/index.ts create legacy --net --net-backend slirp4netns
+  bun run packages/cli/src/index.ts create routed --net --net-backend veth
+  bun run packages/cli/src/index.ts network web          # mode/backend, identity, proxy, DNS stats, nft
+  bun run packages/cli/src/index.ts network web --reset  # reset cached DNS statistics
   ```
+  DNS statistics are cached in memory, persisted to `<box>/dns-stats.json` (survive daemon
+  restarts), include `cacheHits`/`cacheMisses` from the TTL-aware DNS response cache (512 entries,
+  TTL capped at 1h, negative cache 30s), and can be reset via `sandbox network <name> --reset`
+  (RPC `boxes.resetDnsStats`).
+- logs: `log.txt`, `audit.log` and `trace.log` are rotated by size on box start/stop/exit
+  (`log.txt.1`, `audit.log.1`, ...); `daemon.log` is rotated when the daemon is (re)started.
+  Configure with `SANDBOX_LOG_MAX_MB` (default `10`) and `SANDBOX_LOG_KEEP` (default `3`;
+  `0` deletes instead of keeping generations).
 - GUI: per-box `gui` config (enabled by default) with independent `wayland`, `x11`, `audio`, `gpu`
   and `dbus` toggles (`true`/`false` in TUI create/edit forms and CLI `--wayland/--no-wayland`,
   `--x11/--no-x11`, `--audio/--no-audio`, `--gpu/--no-gpu`, `--dbus/--no-dbus`). Only selected
@@ -209,6 +259,25 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
   default denies `~/.ssh`, `~/.gnupg`, `~/.local/share/keyrings`), plus TCP network restriction
   (`network.enabled`, `connectPorts`, `bindPorts`; port `0` allows ephemeral binds) via ABI >= 4.
   Applied by `sandbox-launcher` inside the box and for `nsenter` commands.
+- privacy masking (`privacy.maskSecrets`, `privacy.maskPaths`, CLI `--mask-secrets`,
+  `--mask-paths ~/.aws,~/.kube`): default secret directories `~/.ssh`, `~/.gnupg`,
+  `~/.local/share/keyrings` and any extra paths are replaced inside the box with an empty
+  `tmpfs` (directories, mode 0700) or an empty read-only file (files; symlinks resolve to their
+  target). Host files are untouched; writes inside masked paths vanish. Host-mode D-Bus secret
+  service access is still possible (the filtering D-Bus proxy is a separate roadmap item).
+- anti-fingerprinting (`privacy.antiFingerprint`, `privacy.fingerprint.{machineId,passwd,mac,ip}`,
+  CLI `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` and `--no-*`):
+  - `machineId`: `/etc/machine-id` (and regular `/var/lib/dbus/machine-id`) replaced with a
+    deterministic 32-hex id derived from the box name (`sha256("sandbox-machine-id:" + name)`);
+  - `passwd`: minimal `/etc/passwd` (root, current user, nobody), `/etc/group` (root, current
+    primary/supplementary groups, nogroup), empty `/etc/shadow` + `/etc/gshadow`;
+  - `hostname`: `/etc/hostname` matches the box hostname whenever any fingerprint part is on
+    (in addition to the UTS hostname set by bwrap);
+  - `mac` / `ip`: managed network identity is already per-box derived or static (`staticMac`/
+    `staticIp`), and host `/sys/class/net` is hidden with an empty tmpfs so host interface
+    names/MACs are not enumerable via sysfs (netlink/`ip` still shows the sandbox interfaces).
+    In `network.mode = "host"` the kernel exposes the host netns, so MAC/IP cannot be changed;
+    use `managed` mode for real MAC/IP spoofing.
 - limits: cgroup v2 leaf per box under `app.slice` with `memory.max`, `memory.high`,
   `memory.swap.max`, `pids.max`, `cpu.max`, `cpu.weight`, `io.weight`, `io.max` (raw lines like
   `8:0 rbps=1048576 wbps=524288`), `cpuset.cpus` / `cpuset.mems`, plus per-process
@@ -222,7 +291,8 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 ## Storage
 
 - configs: `~/.config/sandbox/boxes/<name>.json`
-- state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,runtime.json,snapshots,seccomp.bpf}`
+- state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,audit.log,trace.log,dns-stats.json,netns.json,runtime.json,snapshots,seccomp.bpf,landlock.conf,machine-id,passwd,group,hostname,mask-empty}`
+  (rotated logs keep `.1`..`.N`; `slirp4netns` API sockets live under `/tmp/sandbox-net-<uid>/`)
   (shown as `data path` in TUI; override per box with `--data-dir <path>` / `Data dir` field; changing it
   while stopped moves the whole box directory to the new location)
 - socket: `$XDG_RUNTIME_DIR/sandbox/sandboxd.sock`

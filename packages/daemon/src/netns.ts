@@ -1,12 +1,21 @@
 import dns from "node:dns/promises";
 import { isIP } from "node:net";
-import type { NetworkConfig, NetworkDnsConfig, NetworkRule } from "@sandbox/shared";
+import type {
+  ActiveNetworkBackend,
+  NetworkBackend,
+  NetworkConfig,
+  NetworkDnsConfig,
+  NetworkRule,
+} from "@sandbox/shared";
 
 export interface NetworkIdentity {
   ipWithPrefix: string;
   ip: string;
   gateway: string;
   mac: string;
+  ipv6WithPrefix?: string;
+  ipv6?: string;
+  gateway6?: string;
 }
 
 export interface ParsedProxy {
@@ -21,7 +30,7 @@ export interface ParsedProxy {
 
 export interface ResolvedProxy {
   parsed: ParsedProxy;
-  /** IPv4 address the sandbox netns should use to reach the proxy */
+  /** IPv4/IPv6 address the sandbox netns should use to reach the proxy */
   connectHost: string;
   /** Proxy URL with host rewritten for the sandbox environment */
   envUrl: string;
@@ -40,6 +49,10 @@ function hashName(text: string): number {
     h = Math.imul(h, 16777619) >>> 0;
   }
   return h >>> 0;
+}
+
+export function boxHashHex(name: string): string {
+  return hashName(name).toString(16).padStart(8, "0");
 }
 
 function ipv4ToInt(ip: string): number {
@@ -65,6 +78,13 @@ function parseStaticIp(input: string): { ipWithPrefix: string; ip: string; prefi
   if (gw === addr) gw = (network + 2) >>> 0;
   if (gw === broadcast) throw new Error(`Static IP prefix /${prefix} is too small for a gateway`);
   return { ipWithPrefix: `${ip}/${prefix}`, ip, prefix, gateway: intToIpv4(gw) };
+}
+
+export function ipv4PrefixOf(cidr: string): number {
+  const slash = cidr.indexOf("/");
+  if (slash < 0) return 24;
+  const n = Number(cidr.slice(slash + 1));
+  return Number.isInteger(n) ? n : 24;
 }
 
 function validateMac(mac: string): string {
@@ -104,6 +124,10 @@ export function parseProxyUrl(input: string): ParsedProxy {
 }
 
 export function validateNetworkConfig(network: NetworkConfig): void {
+  if (network.backend !== undefined) {
+    const valid: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth"];
+    if (!valid.includes(network.backend)) throw new Error(`Invalid network backend: ${network.backend}`);
+  }
   if ((network.proxyMode === "transparent" || network.proxyMode === "both") && !network.proxy) {
     throw new Error(`network.proxyMode="${network.proxyMode}" requires network.proxy`);
   }
@@ -134,52 +158,98 @@ export function validateNetworkConfig(network: NetworkConfig): void {
   for (const server of network.dns.servers) parseDnsServer(server);
 }
 
-export function deriveNetworkIdentity(name: string, network: NetworkConfig): NetworkIdentity {
+export function deriveNetworkIdentity(
+  name: string,
+  network: NetworkConfig,
+  backend: ActiveNetworkBackend = "pasta",
+): NetworkIdentity {
   const h = hashName(name);
   const last = 3 + (h % 250);
   const defaultIp = `10.0.2.${last}/24`;
   const defaultGateway = "10.0.2.1";
   const defaultMac = `02:42:0a:00:02:${last.toString(16).padStart(2, "0")}`;
+  const mac = network.staticMac ? validateMac(network.staticMac) : defaultMac;
+  if (backend === "slirp4netns") {
+    if (network.staticIp) {
+      throw new Error("slirp4netns backend does not support staticIp (use pasta or veth)");
+    }
+    return {
+      ipWithPrefix: "10.0.2.100/24",
+      ip: "10.0.2.100",
+      gateway: "10.0.2.2",
+      mac,
+    };
+  }
+  const v6low = ((h % 0xfff0) + 0x10).toString(16);
+  const ipv6 = `fd00:2::${v6low}`;
+  const ipv6Fields = {
+    ipv6WithPrefix: `${ipv6}/64`,
+    ipv6,
+    gateway6: "fd00:2::1",
+  };
   if (network.staticIp) {
     const parsed = parseStaticIp(network.staticIp);
     return {
       ipWithPrefix: parsed.ipWithPrefix,
       ip: parsed.ip,
       gateway: parsed.gateway,
-      mac: network.staticMac ? validateMac(network.staticMac) : defaultMac,
+      mac,
+      ...ipv6Fields,
     };
   }
   return {
     ipWithPrefix: defaultIp,
     ip: defaultIp.split("/")[0],
     gateway: defaultGateway,
-    mac: network.staticMac ? validateMac(network.staticMac) : defaultMac,
+    mac,
+    ...ipv6Fields,
   };
 }
 
-export async function resolveProxyForNetns(network: NetworkConfig, identity: NetworkIdentity): Promise<ResolvedProxy | null> {
+export async function resolveProxyForNetns(
+  network: NetworkConfig,
+  identity: NetworkIdentity,
+  backend: ActiveNetworkBackend = "pasta",
+): Promise<ResolvedProxy | null> {
   if (!network.proxy || network.proxyMode === "off") return null;
   const parsed = parseProxyUrl(network.proxy);
   let connectHost = parsed.host;
-  if (connectHost === "localhost" || connectHost === "127.0.0.1" || connectHost === "::1") {
+  if (connectHost === "localhost" || connectHost === "127.0.0.1") {
     connectHost = identity.gateway;
+  } else if (connectHost === "::1") {
+    if (!identity.gateway6) {
+      throw new Error(`IPv6 loopback proxy requires an IPv6-capable backend (${backend} has no IPv6 gateway)`);
+    }
+    connectHost = identity.gateway6;
   } else if (isIP(connectHost) === 4) {
     // already IPv4
   } else if (isIP(connectHost) === 6) {
-    throw new Error("Managed network proxy must resolve to an IPv4 address");
+    if (backend === "slirp4netns") {
+      throw new Error("slirp4netns backend does not support IPv6 proxy addresses (use pasta or veth)");
+    }
   } else {
     try {
       const resolved = await dns.lookup(connectHost, { family: 4 });
       connectHost = resolved.address;
     } catch {
-      throw new Error(`Cannot resolve proxy host "${parsed.host}"`);
+      try {
+        const resolved6 = await dns.lookup(connectHost, { family: 6 });
+        if (backend === "slirp4netns") {
+          throw new Error("slirp4netns backend does not support IPv6 proxy addresses (use pasta or veth)");
+        }
+        connectHost = resolved6.address;
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("slirp4netns")) throw error;
+        throw new Error(`Cannot resolve proxy host "${parsed.host}"`);
+      }
     }
   }
   const auth = parsed.username
     ? `${encodeURIComponent(parsed.username)}${parsed.password ? `:${encodeURIComponent(parsed.password)}` : ""}@`
     : "";
   const scheme = parsed.scheme === "socks5h" ? "socks5h" : parsed.scheme;
-  const envUrl = `${scheme}://${auth}${connectHost}:${parsed.port}`;
+  const hostPart = connectHost.includes(":") ? `[${connectHost}]` : connectHost;
+  const envUrl = `${scheme}://${auth}${hostPart}:${parsed.port}`;
   return { parsed, connectHost, envUrl };
 }
 
@@ -260,15 +330,11 @@ function nftComment(text: string): string {
   return clean ? ` comment "${clean.slice(0, 100)}"` : "";
 }
 
-function nftRuleMatch(rule: NetworkRule, tcpNat = false): string[] {
+function nftFilterMatch(rule: NetworkRule): string[] {
   const parts: string[] = [];
   const cidr = parseRuleCidr(rule.cidr);
   if (cidr) parts.push(`${cidr.family === 6 ? "ip6" : "ip"} daddr ${cidr.cidr}`);
   const proto = rule.protocol ?? "any";
-  if (tcpNat) {
-    if (rule.port !== undefined) parts.push(`tcp dport ${parsePortSpec(rule.port)}`);
-    return parts;
-  }
   if (proto === "tcp") {
     if (rule.port !== undefined) parts.push(`tcp dport ${parsePortSpec(rule.port)}`);
     else parts.push("meta l4proto tcp");
@@ -283,14 +349,97 @@ function nftRuleMatch(rule: NetworkRule, tcpNat = false): string[] {
   return parts;
 }
 
+function nftNatMatch(rule: NetworkRule, family: 4 | 6, l4: "tcp" | "udp"): string[] | null {
+  const proto = rule.protocol ?? "any";
+  if (proto !== "any" && proto !== l4) return null;
+  const parts: string[] = [];
+  const cidr = parseRuleCidr(rule.cidr);
+  if (cidr) {
+    if (cidr.family !== family) return null;
+    parts.push(`${family === 6 ? "ip6" : "ip"} daddr ${cidr.cidr}`);
+  }
+  if (rule.port !== undefined) parts.push(`${l4} dport ${parsePortSpec(rule.port)}`);
+  return parts;
+}
+
 export const SANDBOX_DNS_PORT = 15353;
+export const SANDBOX_TRANS_TCP_PORT = 9040;
+
+export interface NftBuildOptions {
+  transparentPort?: number;
+  /** Queue outbound UDP to NFQUEUE 0 for SOCKS5 UDP ASSOCIATE */
+  udpQueue?: boolean;
+  ipv6?: boolean;
+}
+
+function buildNatTable(
+  family: 4 | 6,
+  network: NetworkConfig,
+  proxy: NftProxyInfo | null,
+  opts: NftBuildOptions,
+): string[] {
+  const lines: string[] = [];
+  const proxyFamily = proxy ? (isIP(proxy.connectHost) === 6 ? 6 : 4) : null;
+  const transparentPort = opts.transparentPort;
+  lines.push(family === 4 ? "table ip sandbox_nat {" : "table ip6 sandbox_nat6 {");
+  lines.push("  chain output {");
+  lines.push("    type nat hook output priority dstnat; policy accept;");
+  lines.push("    meta mark 0x3 return");
+  lines.push(`    udp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
+  lines.push(`    tcp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
+  const loopback = family === 4 ? "127.0.0.0/8" : "::1/128";
+  const addrKw = family === 4 ? "ip" : "ip6";
+  if (transparentPort && proxy) {
+    lines.push(`    ${addrKw} daddr ${loopback} return`);
+    if (proxyFamily === family) {
+      lines.push(`    ${addrKw} daddr ${proxy.connectHost} tcp dport ${proxy.port} return`);
+    }
+    for (const rule of network.rules) {
+      if (rule.action !== "allow") continue;
+      const match = nftNatMatch(rule, family, "tcp");
+      if (!match) continue;
+      lines.push(`    ${match.length > 0 ? `${match.join(" ")} ` : ""}return`);
+    }
+    lines.push(`    meta mark set 0x1 meta l4proto tcp redirect to :${transparentPort}`);
+  }
+  lines.push("  }");
+  lines.push("}");
+  return lines;
+}
+
+function buildUdpQueueTable(family: 4 | 6, network: NetworkConfig): string[] {
+  const lines: string[] = [];
+  const addrKw = family === 4 ? "ip" : "ip6";
+  const loopback = family === 4 ? "127.0.0.0/8" : "::1/128";
+  lines.push(family === 4 ? "table ip sandbox_udp {" : "table ip6 sandbox_udp6 {");
+  lines.push("  chain output {");
+  lines.push("    type filter hook output priority raw; policy accept;");
+  lines.push("    meta mark 0x3 return");
+  lines.push("    udp dport 53 return");
+  lines.push("    udp sport 15353 return");
+  lines.push(`    ${addrKw} daddr ${loopback} return`);
+  for (const rule of network.rules) {
+    if (rule.action !== "allow") continue;
+    const match = nftNatMatch(rule, family, "udp");
+    if (!match) continue;
+    lines.push(`    ${match.length > 0 ? `${match.join(" ")} ` : ""}return`);
+  }
+  lines.push("    meta l4proto udp queue num 0");
+  lines.push("  }");
+  lines.push("}");
+  return lines;
+}
 
 export function buildNftRuleset(
   network: NetworkConfig,
   identity: NetworkIdentity,
   proxy: NftProxyInfo | null,
-  transparentPort?: number,
+  opts: NftBuildOptions = {},
 ): string {
+  void identity;
+  const transparentPort = opts.transparentPort;
+  const udpQueue = opts.udpQueue ?? false;
+  const ipv6 = opts.ipv6 ?? false;
   const lines: string[] = [];
   lines.push("table inet sandbox {");
   lines.push("  chain input {");
@@ -298,6 +447,9 @@ export function buildNftRuleset(
   lines.push(`    type filter hook input priority filter; policy ${inputPolicy};`);
   lines.push('    iif "lo" accept');
   lines.push("    ct state established,related accept");
+  if (ipv6) {
+    lines.push(`    icmpv6 type { 133, 134, 135, 136 } counter accept${nftComment("ipv6 ndp")}`);
+  }
   if (network.incoming !== "allow") {
     for (const p of network.ports) {
       const proto = p.protocol === "udp" ? "udp" : "tcp";
@@ -312,15 +464,20 @@ export function buildNftRuleset(
   lines.push("    type filter hook output priority filter; policy drop;");
   lines.push('    oif "lo" accept');
   lines.push("    ct state established,related accept");
+  if (ipv6) {
+    lines.push(`    icmpv6 type { 133, 134, 135, 136 } counter accept${nftComment("ipv6 ndp")}`);
+  }
   if (proxy && network.proxyMode !== "off") {
+    const family = isIP(proxy.connectHost) === 6 ? "ip6" : "ip";
     lines.push(
-      `    ip daddr ${proxy.connectHost} tcp dport ${proxy.port} counter accept${nftComment("proxy endpoint")}`,
+      `    ${family} daddr ${proxy.connectHost} tcp dport ${proxy.port} counter accept${nftComment("proxy endpoint")}`,
     );
   }
   lines.push(`    meta mark 0x1 counter accept${nftComment("transparent proxy")}`);
   lines.push(`    meta mark 0x2 counter accept${nftComment("dns relay")}`);
+  lines.push(`    meta mark 0x3 counter accept${nftComment("proxy helper upstream")}`);
   for (const rule of network.rules) {
-    const match = nftRuleMatch(rule);
+    const match = nftFilterMatch(rule);
     const verdict = rule.action === "allow" ? "accept" : "drop";
     const prefix = match.length > 0 ? `${match.join(" ")} ` : "";
     lines.push(`    ${prefix}counter ${verdict}${nftComment(rule.comment ?? `${rule.action} rule`)}`);
@@ -332,26 +489,14 @@ export function buildNftRuleset(
   lines.push("    counter drop");
   lines.push("  }");
   lines.push("}");
-
-  lines.push("table ip sandbox_nat {");
-  lines.push("  chain output {");
-  lines.push("    type nat hook output priority dstnat; policy accept;");
-  lines.push(`    udp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
-  lines.push(`    tcp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
-  if (transparentPort && proxy) {
-    lines.push("    ip daddr 127.0.0.0/8 return");
-    lines.push(`    ip daddr ${proxy.connectHost} tcp dport ${proxy.port} return`);
-    for (const rule of network.rules) {
-      if (rule.action !== "allow") continue;
-      const proto = rule.protocol ?? "any";
-      if (proto === "udp" || proto === "icmp") continue;
-      const match = nftRuleMatch(rule, true);
-      lines.push(`    ${match.length > 0 ? `${match.join(" ")} ` : ""}return`);
-    }
-    lines.push(`    meta mark set 0x1 meta l4proto tcp redirect to :${transparentPort}`);
+  lines.push(...buildNatTable(4, network, proxy, { transparentPort }));
+  if (ipv6) {
+    lines.push(...buildNatTable(6, network, proxy, { transparentPort }));
   }
-  lines.push("  }");
-  lines.push("}");
+  if (udpQueue) {
+    lines.push(...buildUdpQueueTable(4, network));
+    if (ipv6) lines.push(...buildUdpQueueTable(6, network));
+  }
   return lines.join("\n") + "\n";
 }
 
@@ -359,6 +504,7 @@ export function buildPastaArgs(
   network: NetworkConfig,
   identity: NetworkIdentity,
   agentCommand: string[],
+  opts: { ipv6?: boolean } = {},
 ): string[] {
   const args: string[] = [
     "--config-net",
@@ -368,13 +514,18 @@ export function buildPastaArgs(
     identity.ipWithPrefix,
     "-g",
     identity.gateway,
+  ];
+  if (opts.ipv6 && identity.ipv6WithPrefix && identity.gateway6) {
+    args.push("-a", identity.ipv6WithPrefix, "-g", identity.gateway6);
+  }
+  args.push(
     "--ns-mac-addr",
     identity.mac,
     "--tcp-ports",
     "none",
     "--udp-ports",
     "none",
-  ];
+  );
   for (const p of network.ports) {
     const addr = p.hostAddress ?? "127.0.0.1";
     const formattedAddr = addr.includes(":") && !addr.startsWith("[") ? `[${addr}]` : addr;
@@ -382,6 +533,19 @@ export function buildPastaArgs(
   }
   args.push("--", ...agentCommand);
   return args;
+}
+
+export function buildSlirpArgs(identity: NetworkIdentity, agentPid: number, apiSocket: string): string[] {
+  return [
+    "--configure",
+    "--mtu=65520",
+    "--api-socket",
+    apiSocket,
+    "--macaddress",
+    identity.mac,
+    String(agentPid),
+    "tap0",
+  ];
 }
 
 export function resolvConfContent(): string {

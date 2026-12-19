@@ -6,6 +6,7 @@ import {
   normalizeBoxConfig,
   normalizeLimitsConfig,
   normalizeNetworkConfig,
+  normalizePrivacyConfig,
   normalizeSecurityConfig,
   type BoxConfig,
   type BoxInfo,
@@ -26,6 +27,15 @@ function validateSecurityConfig(sec: BoxConfig["security"]): void {
   if (sec.landlock.enabled && sec.landlock.network.enabled) {
     for (const port of sec.landlock.network.connectPorts) {
       if (port < 1 || port > 65535) throw new RpcError("INVALID_ARGUMENT", `Invalid Landlock connect port: ${port}`);
+    }
+  }
+}
+
+function validatePrivacyConfig(privacy: BoxConfig["privacy"]): void {
+  for (const item of privacy.maskPaths) {
+    const raw = item.trim();
+    if (!raw || raw === "/" || raw.includes("\n") || raw.includes("\0")) {
+      throw new RpcError("INVALID_ARGUMENT", `Invalid privacy mask path: ${item}`);
     }
   }
 }
@@ -117,6 +127,7 @@ export function createBox(input: CreateBoxInput): BoxConfig {
   try {
     validateNetworkConfig(config.network);
     validateSecurityConfig(config.security);
+    validatePrivacyConfig(config.privacy);
   } catch (error) {
     if (error instanceof RpcError) throw error;
     throw new RpcError("INVALID_ARGUMENT", error instanceof Error ? error.message : String(error));
@@ -194,6 +205,13 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
           : current.security.landlock,
       })
     : current.security;
+  const nextPrivacy = patch.privacy
+    ? normalizePrivacyConfig({
+        ...current.privacy,
+        ...patch.privacy,
+        fingerprint: { ...current.privacy.fingerprint, ...(patch.privacy.fingerprint ?? {}) },
+      })
+    : current.privacy;
   const next: BoxConfig = {
     ...current,
     ...restPatch,
@@ -203,6 +221,7 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     network: normalizeNetworkConfig({ ...current.network, ...(patch.network ?? {}) }),
     gui: { ...current.gui, ...(patch.gui ?? {}) },
     security: nextSecurity,
+    privacy: nextPrivacy,
     limits: patch.limits ? normalizeLimitsConfig(patch.limits) : current.limits,
     env: { ...current.env, ...(patch.env ?? {}) },
     createdAt: current.createdAt,
@@ -211,6 +230,7 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
   try {
     validateNetworkConfig(next.network);
     validateSecurityConfig(next.security);
+    validatePrivacyConfig(next.privacy);
   } catch (error) {
     if (error instanceof RpcError) throw error;
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));

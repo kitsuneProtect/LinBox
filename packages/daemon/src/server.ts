@@ -4,7 +4,18 @@ import { dirname } from "node:path";
 import type { BoxConfig, RpcRequest, RpcResponse } from "@sandbox/shared";
 import { socketPath } from "./paths";
 import { createBox, deleteBox, getBox, listBoxes, RpcError, updateBox } from "./store";
-import { clearLogs, execBox, execInRunningBox, networkStatus, readLogs, runInBox, spawnInBox, startBox, stopBox } from "./runtime";
+import {
+  clearLogs,
+  execBox,
+  execInRunningBox,
+  networkStatus,
+  readLogs,
+  resetBoxDnsStats,
+  runInBox,
+  spawnInBox,
+  startBox,
+  stopBox,
+} from "./runtime";
 import {
   commitChanges,
   createSnapshot,
@@ -16,6 +27,7 @@ import {
 import { listConnections } from "./network";
 import { listProcesses } from "./processes";
 import { clearTrace, fileGraph, readTrace, traceConnections } from "./audit";
+import { clearDnsStats } from "./dns";
 
 async function dispatch(method: string, params: any): Promise<unknown> {
   switch (method) {
@@ -39,6 +51,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
         }
       }
       deleteBox(params?.name, params?.purge !== false);
+      clearDnsStats(params.name);
       return { deleted: true };
     }
     case "boxes.start": {
@@ -84,6 +97,10 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     case "boxes.network": {
       const box = getBox(params?.name);
       return networkStatus(box.config);
+    }
+    case "boxes.resetDnsStats": {
+      getBox(params?.name);
+      return resetBoxDnsStats(params.name);
     }
     case "boxes.processes": {
       const box = getBox(params?.name);

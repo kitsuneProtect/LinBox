@@ -1,6 +1,8 @@
 export type FilesystemMode = "overlay" | "ephemeral" | "readonly";
 
 export type NetworkMode = "isolated" | "host" | "managed";
+export type NetworkBackend = "auto" | "pasta" | "slirp4netns" | "veth";
+export type ActiveNetworkBackend = "pasta" | "slirp4netns" | "veth";
 export type ProxyMode = "off" | "env" | "transparent" | "both";
 export type NetworkProtocol = "tcp" | "udp" | "icmp" | "any";
 export type NetworkRuleAction = "allow" | "deny";
@@ -51,6 +53,8 @@ export interface NetworkConfig {
   /** Legacy flag kept in sync with mode !== "isolated" */
   enabled: boolean;
   mode: NetworkMode;
+  /** Managed backend: auto prefers pasta, then slirp4netns; veth requires the privileged helper */
+  backend?: NetworkBackend;
   /** Optional proxy URL: http://[user:pass@]host:port or socks5://[user:pass@]host:port */
   proxy?: string;
   proxyMode: ProxyMode;
@@ -145,6 +149,36 @@ export interface LimitsConfig {
   cpusetMems?: string;
 }
 
+export interface FingerprintConfig {
+  /** Spoof /etc/machine-id (and /var/lib/dbus/machine-id) with a deterministic per-box id */
+  machineId: boolean;
+  /** Replace /etc/passwd, /etc/group (and /etc/hostname) with a minimal sandbox view */
+  passwd: boolean;
+  /** Spoof MAC address (managed network identity; host sysfs net view is hidden) */
+  mac: boolean;
+  /** Spoof IP addresses (managed network identity; host sysfs net view is hidden) */
+  ip: boolean;
+}
+
+export interface PrivacyConfig {
+  /** Mask default secret dirs (~/.ssh, ~/.gnupg, ~/.local/share/keyrings) with empty tmpfs */
+  maskSecrets: boolean;
+  /** Additional paths to mask with empty tmpfs (dirs) or an empty read-only file (files) */
+  maskPaths: string[];
+  /** Anti-fingerprinting master toggle */
+  antiFingerprint: boolean;
+  fingerprint: FingerprintConfig;
+}
+
+export interface PrivacyInput {
+  maskSecrets?: boolean;
+  maskPaths?: string[];
+  antiFingerprint?: boolean;
+  fingerprint?: Partial<FingerprintConfig>;
+}
+
+export const DEFAULT_SECRET_MASK_PATHS = ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"] as const;
+
 export interface BoxConfig {
   name: string;
   description: string;
@@ -158,6 +192,7 @@ export interface BoxConfig {
   network: NetworkConfig;
   gui: GuiConfig;
   security: SecurityConfig;
+  privacy: PrivacyConfig;
   limits: LimitsConfig;
   /** LD_PRELOAD audit shim for attributing file writes to processes (default true) */
   audit: boolean;
@@ -173,8 +208,10 @@ export type BoxStatus = "running" | "exited" | "stopped";
 export interface BoxRuntime {
   status: BoxStatus;
   pid?: number;
-  /** Host-side network supervisor PID (pasta) in managed network mode */
+  /** Host-side network supervisor PID (pasta, or the unshare/netns agent for slirp4netns/veth) */
   netPid?: number;
+  /** Auxiliary network process PID (slirp4netns) */
+  netAuxPid?: number;
   netBackend?: string;
   /** Proxy URL rewritten for the managed netns (gateway/resolved proxy IP) */
   netProxyUrl?: string;
@@ -190,18 +227,35 @@ export interface NetworkIdentityInfo {
   ip: string;
   gateway: string;
   mac: string;
+  ipv6WithPrefix?: string;
+  ipv6?: string;
+  gateway6?: string;
+}
+
+export interface DnsStats {
+  queries: number;
+  allowed: number;
+  denied: number;
+  failed: number;
+  cacheHits: number;
+  cacheMisses: number;
+  since: string;
+  updatedAt: string;
 }
 
 export interface NetworkStatus {
   name: string;
   mode: NetworkMode;
   running: boolean;
-  backend?: "pasta" | null;
+  backend?: ActiveNetworkBackend | null;
+  backendRequested?: NetworkBackend;
   identity?: NetworkIdentityInfo;
   proxyMode: ProxyMode;
   proxy?: string;
+  /** UDP proxying capability for transparent proxy modes (socks5 supports UDP ASSOCIATE) */
+  udpProxy?: "socks5" | "none";
   dns: NetworkDnsConfig;
-  dnsStats?: { queries: number; allowed: number; denied: number; failed: number };
+  dnsStats?: DnsStats;
   rules: NetworkRule[];
   ports: PortForward[];
   nft?: string;
@@ -231,6 +285,7 @@ export interface CreateBoxInput {
   overlayPaths?: string[];
   networkEnabled?: boolean;
   networkMode?: NetworkMode;
+  networkBackend?: NetworkBackend;
   proxy?: string;
   proxyMode?: ProxyMode;
   dns?: Partial<NetworkDnsConfig>;
@@ -241,6 +296,7 @@ export interface CreateBoxInput {
   incoming?: "deny" | "allow";
   gui?: Partial<GuiConfig>;
   security?: SecurityInput;
+  privacy?: PrivacyInput;
   limits?: LimitsConfig;
   audit?: boolean;
   trace?: boolean;
@@ -398,6 +454,9 @@ export function normalizeNetworkConfig(
   };
   const legacyMode: NetworkMode = raw.mode ?? (raw.enabled ? "host" : "isolated");
   const mode: NetworkMode = legacyMode === "host" || legacyMode === "managed" || legacyMode === "isolated" ? legacyMode : "isolated";
+  const backendRaw = raw.backend;
+  const backend: NetworkBackend =
+    backendRaw === "pasta" || backendRaw === "slirp4netns" || backendRaw === "veth" ? backendRaw : "auto";
   const proxyModeRaw = raw.proxyMode ?? (raw.proxy ? "env" : "off");
   const proxyMode: ProxyMode =
     proxyModeRaw === "off" || proxyModeRaw === "env" || proxyModeRaw === "transparent" || proxyModeRaw === "both"
@@ -425,6 +484,7 @@ export function normalizeNetworkConfig(
   return {
     enabled: mode !== "isolated",
     mode,
+    backend,
     proxy: raw.proxy?.trim() || undefined,
     proxyMode,
     dns: normalizeDnsConfig(raw.dns),
@@ -472,6 +532,27 @@ export function normalizeSecurityConfig(input?: SecurityInput | null): SecurityC
     disableUserns: raw.disableUserns ?? false,
     dropCaps: raw.dropCaps ?? true,
     landlock: normalizeLandlockConfig(raw.landlock),
+  };
+}
+
+export function normalizePrivacyConfig(input?: PrivacyInput | null): PrivacyConfig {
+  const raw = input ?? {};
+  const fpRaw = raw.fingerprint ?? {};
+  const anyFp = Object.values(fpRaw).some((v) => v === true);
+  const anti = raw.antiFingerprint ?? anyFp;
+  const bool = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
+  return {
+    maskSecrets: raw.maskSecrets ?? false,
+    maskPaths: (Array.isArray(raw.maskPaths) ? raw.maskPaths : [])
+      .map((s) => String(s).trim())
+      .filter(Boolean),
+    antiFingerprint: anti,
+    fingerprint: {
+      machineId: bool(fpRaw.machineId, anti),
+      passwd: bool(fpRaw.passwd, anti),
+      mac: bool(fpRaw.mac, anti),
+      ip: bool(fpRaw.ip, anti),
+    },
   };
 }
 
@@ -526,6 +607,7 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
     network: normalizeNetworkConfig({
       mode,
       enabled: mode !== "isolated",
+      backend: input.networkBackend,
       proxy: input.proxy,
       proxyMode: input.proxyMode,
       dns: input.dns,
@@ -544,6 +626,7 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
       dbus: input.gui?.dbus ?? true,
     },
     security: normalizeSecurityConfig(input.security),
+    privacy: normalizePrivacyConfig(input.privacy),
     limits: normalizeLimitsConfig(input.limits),
     audit: input.audit ?? true,
     trace: input.trace ?? false,
@@ -569,6 +652,7 @@ export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
     }),
     gui: { ...defaults.gui, ...(config.gui ?? {}) },
     security: normalizeSecurityConfig({ ...defaults.security, ...(config.security ?? {}) }),
+    privacy: normalizePrivacyConfig(config.privacy ?? defaults.privacy),
     limits: normalizeLimitsConfig({ ...defaults.limits, ...(config.limits ?? {}) }),
     env: { ...(config.env ?? {}) },
   };

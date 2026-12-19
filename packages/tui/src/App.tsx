@@ -13,6 +13,7 @@ import type {
   FilesystemMode,
   GuiConfig,
   LogsResult,
+  NetworkBackend,
   NetworkMode,
   ProcessNode,
   ProcessesResult,
@@ -30,6 +31,7 @@ const SIDEBAR_WIDTH = 40;
 
 const FS_MODES: FilesystemMode[] = ["overlay", "ephemeral", "readonly"];
 const NET_MODES: NetworkMode[] = ["isolated", "host", "managed"];
+const NET_BACKENDS: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth"];
 const PROXY_MODES: ProxyMode[] = ["off", "env", "transparent", "both"];
 const SECCOMP_MODES: SeccompMode[] = ["deny", "allowlist"];
 const FORM_FIELDS = [
@@ -40,6 +42,7 @@ const FORM_FIELDS = [
   "filesystem",
   "network",
   "netMode",
+  "netBackend",
   "proxy",
   "proxyMode",
   "wayland",
@@ -50,6 +53,8 @@ const FORM_FIELDS = [
   "security",
   "seccompMode",
   "landlock",
+  "maskSecrets",
+  "antiFingerprint",
   "audit",
   "trace",
 ] as const;
@@ -62,6 +67,7 @@ const EDIT_FIELDS = [
   "filesystem",
   "network",
   "netMode",
+  "netBackend",
   "proxy",
   "proxyMode",
   "wayland",
@@ -73,6 +79,8 @@ const EDIT_FIELDS = [
   "seccomp",
   "seccompMode",
   "landlock",
+  "maskSecrets",
+  "antiFingerprint",
   "audit",
   "trace",
   "memory",
@@ -90,6 +98,7 @@ const EDIT_TOGGLES = [
   "filesystem",
   "network",
   "netMode",
+  "netBackend",
   "proxyMode",
   "wayland",
   "x11",
@@ -100,10 +109,12 @@ const EDIT_TOGGLES = [
   "seccomp",
   "seccompMode",
   "landlock",
+  "maskSecrets",
+  "antiFingerprint",
   "audit",
   "trace",
 ] as const;
-const NEW_TOGGLES = ["filesystem", "network", "netMode", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "security", "seccompMode", "landlock", "audit", "trace"] as const;
+const NEW_TOGGLES = ["filesystem", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "security", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "audit", "trace"] as const;
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -161,6 +172,7 @@ export function App() {
   const [fMode, setFMode] = createSignal<FilesystemMode>("overlay");
   const [fNet, setFNet] = createSignal(false);
   const [fNetMode, setFNetMode] = createSignal<NetworkMode>("isolated");
+  const [fNetBackend, setFNetBackend] = createSignal<NetworkBackend>("auto");
   const [fProxy, setFProxy] = createSignal("");
   const [fProxyMode, setFProxyMode] = createSignal<ProxyMode>("off");
   const [fWayland, setFWayland] = createSignal(true);
@@ -171,6 +183,8 @@ export function App() {
   const [fStrict, setFStrict] = createSignal(false);
   const [fSeccompMode, setFSeccompMode] = createSignal<SeccompMode>("deny");
   const [fLandlock, setFLandlock] = createSignal(false);
+  const [fMaskSecrets, setFMaskSecrets] = createSignal(false);
+  const [fAntiFingerprint, setFAntiFingerprint] = createSignal(false);
   const [fAudit, setFAudit] = createSignal(true);
   const [fTrace, setFTrace] = createSignal(false);
 
@@ -183,6 +197,7 @@ export function App() {
   const [eMode, setEMode] = createSignal<FilesystemMode>("overlay");
   const [eNet, setENet] = createSignal(false);
   const [eNetMode, setENetMode] = createSignal<NetworkMode>("isolated");
+  const [eNetBackend, setENetBackend] = createSignal<NetworkBackend>("auto");
   const [eProxy, setEProxy] = createSignal("");
   const [eProxyMode, setEProxyMode] = createSignal<ProxyMode>("off");
   const [eWayland, setEWayland] = createSignal(true);
@@ -194,6 +209,8 @@ export function App() {
   const [eSeccomp, setESeccomp] = createSignal(true);
   const [eSeccompMode, setESeccompMode] = createSignal<SeccompMode>("deny");
   const [eLandlock, setELandlock] = createSignal(false);
+  const [eMaskSecrets, setEMaskSecrets] = createSignal(false);
+  const [eAntiFingerprint, setEAntiFingerprint] = createSignal(false);
   const [eAudit, setEAudit] = createSignal(true);
   const [eTrace, setETrace] = createSignal(false);
   const [eMem, setEMem] = createSignal("");
@@ -422,6 +439,7 @@ Esc clears the selection.
     setFMode("overlay");
     setFNet(false);
     setFNetMode("isolated");
+    setFNetBackend("auto");
     setFProxy("");
     setFProxyMode("off");
     setFWayland(true);
@@ -432,6 +450,8 @@ Esc clears the selection.
     setFStrict(false);
     setFSeccompMode("deny");
     setFLandlock(false);
+    setFMaskSecrets(false);
+    setFAntiFingerprint(false);
     setFAudit(true);
     setFTrace(false);
   }
@@ -453,6 +473,7 @@ Esc clears the selection.
           filesystemMode: fMode(),
           networkEnabled: fNetMode() !== "isolated",
           networkMode: fNetMode(),
+          networkBackend: fNetBackend(),
           proxy: fProxy().trim() || undefined,
           proxyMode: fProxy().trim() ? fProxyMode() : "off",
           gui: {
@@ -469,6 +490,16 @@ Esc clears the selection.
             disableUserns: fStrict(),
             dropCaps: true,
             landlock: { enabled: fLandlock() },
+          },
+          privacy: {
+            maskSecrets: fMaskSecrets(),
+            antiFingerprint: fAntiFingerprint(),
+            fingerprint: {
+              machineId: fAntiFingerprint(),
+              passwd: fAntiFingerprint(),
+              mac: fAntiFingerprint(),
+              ip: fAntiFingerprint(),
+            },
           },
           audit: fAudit(),
           trace: fTrace(),
@@ -501,6 +532,7 @@ Esc clears the selection.
     setEMode(c.filesystem.mode);
     setENet(c.network.enabled);
     setENetMode(c.network.mode);
+    setENetBackend(c.network.backend ?? "auto");
     setEProxy(c.network.proxy ?? "");
     setEProxyMode(c.network.proxyMode);
     setEWayland(c.gui.enabled && c.gui.wayland);
@@ -512,6 +544,8 @@ Esc clears the selection.
     setESeccomp(c.security.seccomp);
     setESeccompMode(c.security.seccompMode);
     setELandlock(c.security.landlock.enabled);
+    setEMaskSecrets(c.privacy.maskSecrets);
+    setEAntiFingerprint(c.privacy.antiFingerprint);
     setEAudit(c.audit ?? true);
     setETrace(c.trace ?? false);
     setEMem(c.limits.memoryMb ? String(c.limits.memoryMb) : "");
@@ -555,6 +589,7 @@ Esc clears the selection.
           ...box.config.network,
           enabled: eNetMode() !== "isolated",
           mode: eNetMode(),
+          backend: eNetBackend(),
           proxy: proxy || undefined,
           proxyMode: proxy ? eProxyMode() : "off",
         },
@@ -566,6 +601,15 @@ Esc clears the selection.
           disableUserns: eStrict(),
           dropCaps: true,
           landlock: { ...box.config.security.landlock, enabled: eLandlock() },
+        },
+        privacy: {
+          ...box.config.privacy,
+          maskSecrets: eMaskSecrets(),
+          antiFingerprint: eAntiFingerprint(),
+          fingerprint:
+            eAntiFingerprint() === box.config.privacy.antiFingerprint
+              ? { ...box.config.privacy.fingerprint }
+              : { machineId: eAntiFingerprint(), passwd: eAntiFingerprint(), mac: eAntiFingerprint(), ip: eAntiFingerprint() },
         },
         audit: eAudit(),
         trace: eTrace(),
@@ -937,6 +981,12 @@ Esc clears the selection.
             setENet(next !== "isolated");
             return;
           }
+          case "netBackend": {
+            const idx = NET_BACKENDS.indexOf(eNetBackend());
+            const delta = name === "left" ? -1 : 1;
+            setENetBackend(NET_BACKENDS[(idx + delta + NET_BACKENDS.length) % NET_BACKENDS.length]);
+            return;
+          }
           case "proxyMode": {
             const idx = PROXY_MODES.indexOf(eProxyMode());
             const delta = name === "left" ? -1 : 1;
@@ -972,6 +1022,12 @@ Esc clears the selection.
           }
           case "landlock":
             setELandlock(!eLandlock());
+            return;
+          case "maskSecrets":
+            setEMaskSecrets(!eMaskSecrets());
+            return;
+          case "antiFingerprint":
+            setEAntiFingerprint(!eAntiFingerprint());
             return;
           case "audit":
             setEAudit(!eAudit());
@@ -1038,6 +1094,12 @@ Esc clears the selection.
             setFNet(next !== "isolated");
             return;
           }
+          case "netBackend": {
+            const idx = NET_BACKENDS.indexOf(fNetBackend());
+            const delta = name === "left" ? -1 : 1;
+            setFNetBackend(NET_BACKENDS[(idx + delta + NET_BACKENDS.length) % NET_BACKENDS.length]);
+            return;
+          }
           case "proxyMode": {
             const idx = PROXY_MODES.indexOf(fProxyMode());
             const delta = name === "left" ? -1 : 1;
@@ -1070,6 +1132,12 @@ Esc clears the selection.
           }
           case "landlock":
             setFLandlock(!fLandlock());
+            return;
+          case "maskSecrets":
+            setFMaskSecrets(!fMaskSecrets());
+            return;
+          case "antiFingerprint":
+            setFAntiFingerprint(!fAntiFingerprint());
             return;
           case "audit":
             setFAudit(!fAudit());
@@ -1559,7 +1627,7 @@ Esc clears the selection.
                         }
                       >
                         {box().config.network.mode === "managed"
-                          ? "managed (pasta+nft)"
+                          ? `managed (${box().runtime.netBackend ?? "netns"}+nft)`
                           : box().config.network.mode === "host"
                             ? "host (shared netns)"
                             : "isolated (private)"}
@@ -1627,6 +1695,34 @@ Esc clears the selection.
                         )}
                       </text>
                     </box>
+                    <Show
+                      when={
+                        box().config.privacy.maskSecrets ||
+                        box().config.privacy.maskPaths.length > 0 ||
+                        box().config.privacy.fingerprint.machineId ||
+                        box().config.privacy.fingerprint.passwd ||
+                        box().config.privacy.fingerprint.mac ||
+                        box().config.privacy.fingerprint.ip
+                      }
+                    >
+                      <box flexDirection="row" gap={2}>
+                        <text fg={theme.dim}>privacy</text>
+                        <text fg={theme.muted}>
+                          {truncate(
+                            [
+                              box().config.privacy.maskSecrets || box().config.privacy.maskPaths.length > 0 ? "mask" : null,
+                              box().config.privacy.fingerprint.machineId ? "machine-id" : null,
+                              box().config.privacy.fingerprint.passwd ? "passwd" : null,
+                              box().config.privacy.fingerprint.mac ? "mac" : null,
+                              box().config.privacy.fingerprint.ip ? "ip" : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · "),
+                            27,
+                          )}
+                        </text>
+                      </box>
+                    </Show>
                     <Show
                       when={
                         box().config.limits.memoryMb ||
@@ -1965,7 +2061,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 29) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 32) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -2003,14 +2099,26 @@ Esc clears the selection.
               label="Net mode"
               value={eNetMode()}
               focused={eField() === "netMode"}
-              note={eNetMode() === "managed" ? "pasta + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
+              note={eNetMode() === "managed" ? "netns + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
+            />
+            <ChoiceRow
+              label="Net backend"
+              value={eNetBackend()}
+              focused={eField() === "netBackend"}
+              note={
+                eNetBackend() === "auto"
+                  ? "pasta → slirp4netns"
+                  : eNetBackend() === "veth"
+                    ? "privileged helper + bridge"
+                    : eNetBackend()
+              }
             />
             <FormTextRow label="Proxy" value={eProxy()} focused={eField() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
             <ChoiceRow
               label="Proxy mode"
               value={eProxyMode()}
               focused={eField() === "proxyMode"}
-              note={eProxyMode() === "transparent" || eProxyMode() === "both" ? "redirects TCP (managed)" : "env vars only"}
+              note={eProxyMode() === "transparent" || eProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
             />
             <ToggleRow label="Wayland" focused={eField() === "wayland"} on={eWayland()} onText="true" offText="false" note="wayland socket" />
             <ToggleRow label="X11" focused={eField() === "x11"} on={eX11()} onText="true" offText="false" note="weakens isolation" />
@@ -2040,6 +2148,22 @@ Esc clears the selection.
               offText="false"
               note="deny ~/.ssh, ~/.gnupg, keyrings"
             />
+            <ToggleRow
+              label="Mask secrets"
+              focused={eField() === "maskSecrets"}
+              on={eMaskSecrets()}
+              onText="true"
+              offText="false"
+              note="~/.ssh · ~/.gnupg · keyrings"
+            />
+            <ToggleRow
+              label="Anti-fingerprint"
+              focused={eField() === "antiFingerprint"}
+              on={eAntiFingerprint()}
+              onText="true"
+              offText="false"
+              note="machine-id · passwd · MAC/IP"
+            />
             <ToggleRow label="Audit" focused={eField() === "audit"} on={eAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
             <ToggleRow label="Trace" focused={eField() === "trace"} on={eTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />
             <FormTextRow label="Memory MB" value={eMem()} focused={eField() === "memory"} placeholder="unlimited" />
@@ -2059,7 +2183,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 25) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 28) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -2092,14 +2216,26 @@ Esc clears the selection.
               label="Net mode"
               value={fNetMode()}
               focused={field() === "netMode"}
-              note={fNetMode() === "managed" ? "pasta + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
+              note={fNetMode() === "managed" ? "netns + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
+            />
+            <ChoiceRow
+              label="Net backend"
+              value={fNetBackend()}
+              focused={field() === "netBackend"}
+              note={
+                fNetBackend() === "auto"
+                  ? "pasta → slirp4netns"
+                  : fNetBackend() === "veth"
+                    ? "privileged helper + bridge"
+                    : fNetBackend()
+              }
             />
             <FormTextRow label="Proxy" value={fProxy()} focused={field() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
             <ChoiceRow
               label="Proxy mode"
               value={fProxyMode()}
               focused={field() === "proxyMode"}
-              note={fProxyMode() === "transparent" || fProxyMode() === "both" ? "redirects TCP (managed)" : "env vars only"}
+              note={fProxyMode() === "transparent" || fProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
             />
             <ToggleRow label="Wayland" focused={field() === "wayland"} on={fWayland()} onText="true" offText="false" note="wayland socket" />
             <ToggleRow label="X11" focused={field() === "x11"} on={fX11()} onText="true" offText="false" note="weakens isolation" />
@@ -2127,6 +2263,22 @@ Esc clears the selection.
               onText="true"
               offText="false"
               note="deny ~/.ssh, ~/.gnupg, keyrings"
+            />
+            <ToggleRow
+              label="Mask secrets"
+              focused={field() === "maskSecrets"}
+              on={fMaskSecrets()}
+              onText="true"
+              offText="false"
+              note="~/.ssh · ~/.gnupg · keyrings"
+            />
+            <ToggleRow
+              label="Anti-fingerprint"
+              focused={field() === "antiFingerprint"}
+              on={fAntiFingerprint()}
+              onText="true"
+              offText="false"
+              note="machine-id · passwd · MAC/IP"
             />
             <ToggleRow label="Audit" focused={field() === "audit"} on={fAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
             <ToggleRow label="Trace" focused={field() === "trace"} on={fTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />

@@ -1,6 +1,7 @@
 /**
- * Runs inside the per-box user+network namespace created by pasta.
- * Applies nftables policy, starts DNS relay and optional transparent proxy,
+ * Runs inside the per-box user+network namespace created by pasta, slirp4netns
+ * (via unshare) or the veth helper. Waits for the interface to be ready,
+ * applies nftables policy, starts DNS relay and optional transparent proxy,
  * then spawns bwrap (sharing the managed netns) and waits for it.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -17,12 +18,24 @@ interface AgentConfig {
   pidFile?: string;
   nftRuleset: string;
   dns?: { socketPath: string; enabled: boolean };
+  networkSetup?: {
+    backend: "pasta" | "slirp4netns" | "veth";
+    iface?: string;
+    ipWithPrefix?: string;
+    gateway?: string;
+    mac?: string;
+    ipv6WithPrefix?: string;
+    gateway6?: string;
+  };
   transProxy?: {
     bin: string;
-    listenPort: number;
+    listenTcp: string[];
+    udpQueue?: number;
     proxyKind: "http" | "socks5";
     proxyHost: string;
     proxyPort: number;
+    hostV4?: string;
+    hostV6?: string;
     proxyUser?: string;
     proxyPass?: string;
     rules: Array<{ action: "allow" | "deny"; cidr?: string; port?: string; protocol?: string }>;
@@ -44,6 +57,64 @@ function readConfig(): AgentConfig {
 
 const config = readConfig();
 
+const sleepArray = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms: number): void {
+  Atomics.wait(sleepArray, 0, 0, ms);
+}
+
+function runIp(args: string[]): { status: number; output: string } {
+  const res = spawnSync("ip", args, { encoding: "utf8" });
+  return {
+    status: res.status ?? 1,
+    output: `${res.stdout ?? ""}${res.stderr ?? ""}${res.error ? String(res.error) : ""}`.trim(),
+  };
+}
+
+function waitUntil(predicate: () => boolean, timeoutMs = 10000): boolean {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    sleepSync(50);
+  }
+  return predicate();
+}
+
+// Loopback must be up for the DNS relay and transparent proxy listeners.
+runIp(["link", "set", "lo", "up"]);
+
+const setup = config.networkSetup;
+if (setup?.backend === "slirp4netns") {
+  const ok = waitUntil(() => {
+    const r = runIp(["-4", "-o", "addr", "show", "dev", "tap0"]);
+    return r.status === 0 && /\binet\s/.test(r.output);
+  }, 10000);
+  if (!ok) {
+    console.error("netns-agent: slirp4netns did not configure tap0 in time");
+    process.exit(1);
+  }
+} else if (setup?.backend === "veth") {
+  const iface = setup.iface || "eth0";
+  const ok = waitUntil(() => runIp(["link", "show", "dev", iface]).status === 0, 10000);
+  if (!ok) {
+    console.error(`netns-agent: veth interface ${iface} did not appear in time`);
+    process.exit(1);
+  }
+  const cmds: string[][] = [];
+  if (setup.mac) cmds.push(["link", "set", "dev", iface, "address", setup.mac]);
+  if (setup.ipWithPrefix) cmds.push(["addr", "add", setup.ipWithPrefix, "dev", iface]);
+  cmds.push(["link", "set", "dev", iface, "up"]);
+  if (setup.gateway) cmds.push(["route", "add", "default", "via", setup.gateway, "dev", iface]);
+  if (setup.ipv6WithPrefix) cmds.push(["-6", "addr", "add", setup.ipv6WithPrefix, "nodad", "dev", iface]);
+  if (setup.gateway6) cmds.push(["-6", "route", "add", "default", "via", setup.gateway6, "dev", iface]);
+  for (const cmd of cmds) {
+    const r = runIp(cmd);
+    if (r.status !== 0) {
+      console.error(`netns-agent: ip ${cmd.join(" ")} failed: ${r.output}`);
+      process.exit(1);
+    }
+  }
+}
+
 if (config.nftRuleset.trim()) {
   const res = spawnSync("nft", ["-f", "-"], {
     input: config.nftRuleset,
@@ -58,16 +129,19 @@ if (config.nftRuleset.trim()) {
 let proxyChild: ChildProcess | undefined;
 if (config.transProxy) {
   const tp = config.transProxy;
-  const args = [
-    "--listen",
-    `127.0.0.1:${tp.listenPort}`,
+  const args: string[] = [];
+  for (const l of tp.listenTcp ?? []) args.push("--listen", l);
+  if (tp.udpQueue !== undefined) args.push("--udp-queue", String(tp.udpQueue));
+  args.push(
     "--proxy-kind",
     tp.proxyKind,
     "--proxy-host",
     tp.proxyHost,
     "--proxy-port",
     String(tp.proxyPort),
-  ];
+  );
+  if (tp.hostV4) args.push("--host-v4", tp.hostV4);
+  if (tp.hostV6) args.push("--host-v6", tp.hostV6);
   if (tp.proxyUser) args.push("--proxy-user", tp.proxyUser);
   if (tp.proxyPass) args.push("--proxy-pass", tp.proxyPass);
   for (const rule of tp.rules) {
@@ -132,83 +206,98 @@ let udpServer: ReturnType<typeof createSocket> | undefined;
 let tcpServer: ReturnType<typeof createServer> | undefined;
 const stopFns: Array<() => void> = [];
 
+async function startUdpRelay(family: "udp4" | "udp6", address: string): Promise<void> {
+  const udp = createSocket(family);
+  udp.on("message", (msg, rinfo) => {
+    const query = Buffer.from(msg);
+    void relayQuery(query).then((response) => {
+      try {
+        udp.send(response ?? servfail(query), rinfo.port, rinfo.address);
+      } catch {
+        /* ignore */
+      }
+    });
+  });
+  udp.on("error", (err) => console.error(`netns-agent: dns ${family} error: ${String(err)}`));
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => reject(err);
+    udp.once("error", onError);
+    udp.bind(DNS_RELAY_PORT, address, () => {
+      udp.removeListener("error", onError);
+      resolve();
+    });
+  });
+  if (family === "udp4") udpServer = udp;
+  stopFns.push(() => {
+    try {
+      udp.close();
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+async function startTcpRelay(address: string): Promise<void> {
+  const tcp = createServer((socket) => {
+    let buffer = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 2) {
+        const len = buffer.readUInt16BE(0);
+        if (len === 0) {
+          socket.destroy();
+          return;
+        }
+        if (buffer.length < 2 + len) break;
+        const query = Buffer.from(buffer.subarray(2, 2 + len));
+        buffer = buffer.subarray(2 + len);
+        void relayQuery(query).then((response) => {
+          if (socket.destroyed) return;
+          const out = response ?? servfail(query);
+          const header = Buffer.alloc(2);
+          header.writeUInt16BE(out.length, 0);
+          socket.write(Buffer.concat([header, out]));
+        });
+      }
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => reject(err);
+    tcp.once("error", onError);
+    tcp.listen({ port: DNS_RELAY_PORT, host: address, ipv6Only: address.includes(":") }, () => {
+      tcp.removeListener("error", onError);
+      resolve();
+    });
+  });
+  tcpServer = tcp;
+  stopFns.push(() => {
+    try {
+      tcp.close();
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
 async function startDnsRelay(socketPath: string): Promise<void> {
   dnsSocketPath = socketPath;
-  try {
-    const udp = createSocket("udp4");
-    udpServer = udp;
-    udp.on("message", (msg, rinfo) => {
-      const query = Buffer.from(msg);
-      void relayQuery(query).then((response) => {
-        try {
-          udp.send(response ?? servfail(query), rinfo.port, rinfo.address);
-        } catch {
-          /* ignore */
-        }
-      });
-    });
-    udp.on("error", (err) => console.error(`netns-agent: dns udp error: ${String(err)}`));
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => reject(err);
-      udp.once("error", onError);
-      udp.bind(DNS_RELAY_PORT, "127.0.0.1", () => {
-        udp.removeListener("error", onError);
-        resolve();
-      });
-    });
-    stopFns.push(() => {
-      try {
-        udp.close();
-      } catch {
-        /* ignore */
-      }
-    });
-  } catch (err) {
-    console.error(`netns-agent: dns udp bind failed: ${String(err)}`);
+  for (const [family, address] of [
+    ["udp4", "127.0.0.1"],
+    ["udp6", "::1"],
+  ] as const) {
+    try {
+      await startUdpRelay(family, address);
+    } catch (err) {
+      if (family === "udp4") console.error(`netns-agent: dns ${family} bind failed: ${String(err)}`);
+    }
   }
-  try {
-    const tcp = createServer((socket) => {
-      let buffer = Buffer.alloc(0);
-      socket.on("data", (chunk: Buffer) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        while (buffer.length >= 2) {
-          const len = buffer.readUInt16BE(0);
-          if (len === 0) {
-            socket.destroy();
-            return;
-          }
-          if (buffer.length < 2 + len) break;
-          const query = Buffer.from(buffer.subarray(2, 2 + len));
-          buffer = buffer.subarray(2 + len);
-          void relayQuery(query).then((response) => {
-            if (socket.destroyed) return;
-            const out = response ?? servfail(query);
-            const header = Buffer.alloc(2);
-            header.writeUInt16BE(out.length, 0);
-            socket.write(Buffer.concat([header, out]));
-          });
-        }
-      });
-      socket.on("error", () => {});
-    });
-    tcpServer = tcp;
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => reject(err);
-      tcp.once("error", onError);
-      tcp.listen(DNS_RELAY_PORT, "127.0.0.1", () => {
-        tcp.removeListener("error", onError);
-        resolve();
-      });
-    });
-    stopFns.push(() => {
-      try {
-        tcp.close();
-      } catch {
-        /* ignore */
-      }
-    });
-  } catch (err) {
-    console.error(`netns-agent: dns tcp bind failed: ${String(err)}`);
+  for (const address of ["127.0.0.1", "::1"]) {
+    try {
+      await startTcpRelay(address);
+    } catch (err) {
+      if (address === "127.0.0.1") console.error(`netns-agent: dns tcp bind failed: ${String(err)}`);
+    }
   }
 }
 
