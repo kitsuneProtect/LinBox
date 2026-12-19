@@ -215,10 +215,13 @@ recursively via `boxes.processes`). In all tabs:
 `Shift+↑`/`Shift+↓` scroll one line, `PgUp`/`PgDn` scroll by page, `Home`/`End` jump to
 top/bottom, mouse wheel scrolls the panel; `y` copies the active tab. In `files` / `net`:
 `g` toggles table ↔ graph, `Shift+C` commits changed files to host (`files` tab). `l` opens full logs.
-Edit/new forms include network mode / net backend / proxy mode, seccomp mode (`deny`/`allowlist`),
-Landlock, `Mask secrets`, `Anti-fingerprint`, and individual desktop toggles `D-Bus filter`,
-`Nested WL`, `Clipboard` (`host`/`private`/`none`), `Pulse only`, `Protect` (preset + portal
-screenshot/input denies), plus `Seccomp` in the new form; advanced Landlock paths/ports, custom mask
+Edit/new forms are compact hierarchical menus: basic fields stay at the top, and related options
+are collapsed into expandable groups (`Network`, `Desktop`, `Protect`, `Hardening`, `Privacy`,
+`Audit`, `Limits` in edit) with live summaries; `Tab/↑↓` moves, `Enter`/`→` expands a group,
+`←` collapses it. `Protect` expands to `Portal deny` (preset + D-Bus portal screenshot/input
+denies), `D-Bus filter`, `Nested WL`, `Clipboard` (`host`/`private`/`none`) and `Pulse only`; the
+other groups contain network mode/backend/proxy, Wayland/X11/audio/GPU/D-Bus, seccomp/strict/
+Landlock, mask/fingerprint, audit/trace and memory/PIDs/CPU limits. Advanced Landlock paths/ports, custom mask
 paths, per-part fingerprint toggles and cgroup limits are available via CLI flags
 (`--landlock-*`, `--mask-secrets`, `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id`,
 `--fp-passwd`, `--fp-mac`, `--fp-ip`, `--process-memory`, `--memory-high`, `--swap-max`,

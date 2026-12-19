@@ -291,8 +291,8 @@ Screens:
   nested children), selected box details + preview panel tabs; `Tab` switches tabs, `g` toggles
   table/graph in files/net, `Shift+↑`/`Shift+↓`/`PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll
   the active tab, `Shift+C` commits files, `y` copies active tab
-- `n`: new sandbox form (name, description, command, data dir, RAM disk, encrypted container, filesystem mode, network mode, net backend, proxy mode, GUI toggles, individual desktop toggles `D-Bus filter` / `Nested WL` / `Clipboard` / `Pulse only` / `Protect` (preset), `Seccomp`, hardening, mask secrets, anti-fingerprint)
-- `e`: edit sandbox settings (network mode, net backend, proxy mode, GUI toggles, `D-Bus filter` / `Nested WL` / `Clipboard` / `Pulse only` / `Protect` (preset), hardening, mask secrets, anti-fingerprint, audit/trace, RAM disk, limits)
+- `n`: new sandbox form — compact hierarchical menu: basic fields (name, description, command, data dir, RAM disk, encrypt, filesystem) plus collapsed groups with summaries: `Network` (mode/backend/proxy), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, landlock), `Privacy` (mask secrets, anti-fingerprint), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
+- `e`: edit sandbox settings — same groups plus `Limits` (memory, PIDs, CPU) and hostname; all groups start collapsed with live summaries.
 - `t`: built-in PTY terminal (`terminal` view) for the selected running box. Uses `TerminalScreen`
   (`packages/tui/src/terminal.ts`): VT parser (CSI cursor/erase/insert/delete/scroll region/SGR
   colors 16/256/truecolor, alternate screen `?1049`, DSR replies, OSC title) rendering grouped

@@ -156,6 +156,91 @@ const EDIT_TOGGLES = [
 ] as const;
 const NEW_TOGGLES = ["ramDisk", "encrypt", "filesystem", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect", "security", "seccomp", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "audit", "trace"] as const;
 
+type GroupId = "network" | "gui" | "protect" | "hardening" | "privacy" | "audit" | "limits";
+type GroupKey = `group:${GroupId}`;
+type AllFormField = FormField | EditField;
+type FormNode = AllFormField | GroupKey;
+type FormRowId = AllFormField | GroupKey;
+interface VisibleFormRow {
+  id: FormRowId;
+  depth: number;
+}
+
+const GROUP_LABELS: Record<GroupId, string> = {
+  network: "Network",
+  gui: "Desktop",
+  protect: "Protect",
+  hardening: "Hardening",
+  privacy: "Privacy",
+  audit: "Audit",
+  limits: "Limits",
+};
+
+const GROUP_CHILDREN: Record<GroupId, FormNode[]> = {
+  network: ["network", "netMode", "netBackend", "proxy", "proxyMode"],
+  gui: ["wayland", "x11", "audio", "gpu", "dbus"],
+  protect: ["protect", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly"],
+  hardening: ["security", "seccomp", "seccompMode", "landlock"],
+  privacy: ["maskSecrets", "antiFingerprint"],
+  audit: ["audit", "trace"],
+  limits: ["memory", "pids", "cpu"],
+};
+
+const NEW_TREE: FormNode[] = [
+  "name",
+  "description",
+  "command",
+  "dataDir",
+  "ramDisk",
+  "encrypt",
+  "filesystem",
+  "group:network",
+  "group:gui",
+  "group:protect",
+  "group:hardening",
+  "group:privacy",
+  "group:audit",
+];
+
+const EDIT_TREE: FormNode[] = [
+  "description",
+  "command",
+  "hostname",
+  "dataDir",
+  "ramDisk",
+  "filesystem",
+  "group:network",
+  "group:gui",
+  "group:protect",
+  "group:hardening",
+  "group:privacy",
+  "group:audit",
+  "group:limits",
+];
+
+function isGroupKey(id: string): id is GroupKey {
+  return id.startsWith("group:");
+}
+
+function groupIdFromKey(key: GroupKey): GroupId {
+  return key.slice(6) as GroupId;
+}
+
+function visibleFormRows(tree: FormNode[], expanded: Set<GroupId>): VisibleFormRow[] {
+  const out: VisibleFormRow[] = [];
+  const walk = (nodes: FormNode[], depth: number) => {
+    for (const node of nodes) {
+      out.push({ id: node, depth });
+      if (isGroupKey(node)) {
+        const gid = groupIdFromKey(node);
+        if (expanded.has(gid)) walk(GROUP_CHILDREN[gid], depth + 1);
+      }
+    }
+  };
+  walk(tree, 0);
+  return out;
+}
+
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -250,7 +335,8 @@ export function App() {
   const [busy, setBusy] = createSignal(false);
 
   // new-box form
-  const [field, setField] = createSignal<FormField>("name");
+  const [field, setField] = createSignal<FormRowId>("name");
+  const [fExpanded, setFExpanded] = createSignal<Set<GroupId>>(new Set());
   const [fName, setFName] = createSignal("");
   const [fDesc, setFDesc] = createSignal("");
   const [fCommand, setFCommand] = createSignal("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
@@ -283,7 +369,8 @@ export function App() {
   const [fTrace, setFTrace] = createSignal(false);
 
   // edit-box form
-  const [eField, setEField] = createSignal<EditField>("description");
+  const [eField, setEField] = createSignal<FormRowId>("description");
+  const [eExpanded, setEExpanded] = createSignal<Set<GroupId>>(new Set());
   const [eDesc, setEDesc] = createSignal("");
   const [eCommand, setECommand] = createSignal("");
   const [eHostname, setEHostname] = createSignal("");
@@ -367,6 +454,104 @@ export function App() {
     if (!terminalScreen) return null;
     return terminalScreen.snapshot(theme.text, theme.bg, theme.accent);
   });
+
+  const newVisibleRows = createMemo(() => visibleFormRows(NEW_TREE, fExpanded()));
+  const editVisibleRows = createMemo(() => visibleFormRows(EDIT_TREE, eExpanded()));
+
+  function setFGroupOpen(gid: GroupId, open: boolean) {
+    setFExpanded((prev) => {
+      const next = new Set(prev);
+      if (open) next.add(gid);
+      else next.delete(gid);
+      return next;
+    });
+  }
+  function toggleFGroup(gid: GroupId) {
+    setFExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(gid)) next.delete(gid);
+      else next.add(gid);
+      return next;
+    });
+  }
+  function setEGroupOpen(gid: GroupId, open: boolean) {
+    setEExpanded((prev) => {
+      const next = new Set(prev);
+      if (open) next.add(gid);
+      else next.delete(gid);
+      return next;
+    });
+  }
+  function toggleEGroup(gid: GroupId) {
+    setEExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(gid)) next.delete(gid);
+      else next.add(gid);
+      return next;
+    });
+  }
+
+  function newGroupSummary(gid: GroupId): string {
+    switch (gid) {
+      case "network":
+        return `${fNetMode()}${fNetMode() !== "isolated" ? ` · ${fNetBackend()}` : ""}${fProxy().trim() ? ` · proxy:${fProxyMode()}` : ""}`;
+      case "gui": {
+        const list = [
+          fWayland() ? "wayland" : null,
+          fX11() ? "x11" : null,
+          fAudio() ? "audio" : null,
+          fGpu() ? "gpu" : null,
+          fDbus() ? "dbus" : null,
+        ].filter(Boolean);
+        return list.length ? list.join(" + ") : "off";
+      }
+      case "protect":
+        return `portal:${fProtect() ? "on" : "off"} nested:${fNestedWayland() ? "on" : "off"} clip:${fClipboard()} ${fPulseOnly() ? "pulse" : "full"} dbus:${fDbusFilter() ? "filter" : "full"}`;
+      case "hardening":
+        return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fLandlock() ? " · landlock" : ""} · ${fStrict() ? "strict" : "compat"}`;
+      case "privacy":
+        return [fMaskSecrets() ? "mask" : null, fAntiFingerprint() ? "fingerprint" : null].filter(Boolean).join(" · ") || "off";
+      case "audit":
+        return [fAudit() ? "audit" : null, fTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
+      case "limits":
+        return "";
+    }
+  }
+
+  function editGroupSummary(gid: GroupId): string {
+    switch (gid) {
+      case "network":
+        return `${eNetMode()}${eNetMode() !== "isolated" ? ` · ${eNetBackend()}` : ""}${eProxy().trim() ? ` · proxy:${eProxyMode()}` : ""}`;
+      case "gui": {
+        const list = [
+          eWayland() ? "wayland" : null,
+          eX11() ? "x11" : null,
+          eAudio() ? "audio" : null,
+          eGpu() ? "gpu" : null,
+          eDbus() ? "dbus" : null,
+        ].filter(Boolean);
+        return list.length ? list.join(" + ") : "off";
+      }
+      case "protect":
+        return `portal:${eProtect() ? "on" : "off"} nested:${eNestedWayland() ? "on" : "off"} clip:${eClipboard()} ${ePulseOnly() ? "pulse" : "full"} dbus:${eDbusFilter() ? "filter" : "full"}`;
+      case "hardening":
+        return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eLandlock() ? " · landlock" : ""} · ${eStrict() ? "strict" : "compat"}`;
+      case "privacy":
+        return [eMaskSecrets() ? "mask" : null, eAntiFingerprint() ? "fingerprint" : null].filter(Boolean).join(" · ") || "off";
+      case "audit":
+        return [eAudit() ? "audit" : null, eTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
+      case "limits":
+        return (
+          [
+            eMem().trim() ? `${eMem().trim()}MB` : null,
+            ePids().trim() ? `${ePids().trim()} pids` : null,
+            eCpu().trim() ? `${eCpu().trim()}% cpu` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ") || "unlimited"
+        );
+    }
+  }
 
   function askPassword(title: string, hint: string): Promise<string | null> {
     if (passwordResolver) passwordResolver(null);
@@ -683,6 +868,7 @@ Esc clears the selection.
 
   function resetForm() {
     setField("name");
+    setFExpanded(new Set<GroupId>());
     setFName("");
     setFDesc("");
     setFCommand("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
@@ -835,6 +1021,7 @@ Esc clears the selection.
     setEPids(c.limits.pidsMax ? String(c.limits.pidsMax) : "");
     setECpu(c.limits.cpuPercent ? String(c.limits.cpuPercent) : "");
     setEField("description");
+    setEExpanded(new Set<GroupId>());
     setView("edit");
   }
 
@@ -1411,9 +1598,11 @@ Esc clears the selection.
   }
 
   function cycleField(dir: 1 | -1) {
-    const idx = FORM_FIELDS.indexOf(field());
-    const next = (idx + dir + FORM_FIELDS.length) % FORM_FIELDS.length;
-    setField(FORM_FIELDS[next]);
+    const rows = newVisibleRows();
+    if (rows.length === 0) return;
+    const idx = rows.findIndex((r) => r.id === field());
+    const next = (idx < 0 ? 0 : idx + dir + rows.length) % rows.length;
+    setField(rows[next].id);
   }
 
   function currentEditTextField(): { get: () => string; set: (v: string) => void } | undefined {
@@ -1440,9 +1629,11 @@ Esc clears the selection.
   }
 
   function cycleEditField(dir: 1 | -1) {
-    const idx = EDIT_FIELDS.indexOf(eField());
-    const next = (idx + dir + EDIT_FIELDS.length) % EDIT_FIELDS.length;
-    setEField(EDIT_FIELDS[next]);
+    const rows = editVisibleRows();
+    if (rows.length === 0) return;
+    const idx = rows.findIndex((r) => r.id === eField());
+    const next = (idx < 0 ? 0 : idx + dir + rows.length) % rows.length;
+    setEField(rows[next].id);
   }
 
   usePaste((event) => {
@@ -1696,6 +1887,22 @@ Esc clears the selection.
         cycleEditField(-1);
         return;
       }
+      if (isGroupKey(eField())) {
+        const gid = groupIdFromKey(eField() as GroupKey);
+        if (name === "left") {
+          setEGroupOpen(gid, false);
+          return;
+        }
+        if (name === "right") {
+          setEGroupOpen(gid, true);
+          return;
+        }
+        if (name === "space" || name === "return" || name === "enter") {
+          toggleEGroup(gid);
+          return;
+        }
+        return;
+      }
       if (name === "left" || name === "right" || name === "space") {
         switch (eField()) {
           case "ramDisk":
@@ -1837,6 +2044,22 @@ Esc clears the selection.
       }
       if (name === "up") {
         cycleField(-1);
+        return;
+      }
+      if (isGroupKey(field())) {
+        const gid = groupIdFromKey(field() as GroupKey);
+        if (name === "left") {
+          setFGroupOpen(gid, false);
+          return;
+        }
+        if (name === "right") {
+          setFGroupOpen(gid, true);
+          return;
+        }
+        if (name === "space" || name === "return" || name === "enter") {
+          toggleFGroup(gid);
+          return;
+        }
         return;
       }
       if (name === "left" || name === "right" || name === "space") {
@@ -2251,6 +2474,318 @@ Esc clears the selection.
     const start = Math.max(0, Math.min(idx - Math.floor(h / 2), Math.max(0, list.length - h)));
     return { start, lines: list.slice(start, start + h) };
   };
+
+  function renderNewRow(row: VisibleFormRow) {
+    const indent = row.depth * 2;
+    if (isGroupKey(row.id)) {
+      const gid = groupIdFromKey(row.id);
+      return (
+        <GroupRow
+          label={GROUP_LABELS[gid]}
+          focused={field() === row.id}
+          expanded={fExpanded().has(gid)}
+          summary={newGroupSummary(gid)}
+          indent={indent}
+        />
+      );
+    }
+    switch (row.id) {
+      case "name":
+        return <FormTextRow indent={indent} label="Name" value={fName()} focused={field() === "name"} placeholder="my-sandbox" />;
+      case "description":
+        return <FormTextRow indent={indent} label="Description" value={fDesc()} focused={field() === "description"} placeholder="optional" />;
+      case "command":
+        return <FormTextRow indent={indent} label="Command" value={fCommand()} focused={field() === "command"} placeholder="default shell command" />;
+      case "dataDir":
+        return (
+          <FormTextRow
+            indent={indent}
+            label="Data dir"
+            value={fDataDir()}
+            focused={field() === "dataDir"}
+            placeholder="default (~/.local/share/sandbox/boxes/<name>)"
+          />
+        );
+      case "ramDisk":
+        return <ToggleRow indent={indent} label="RAM disk" focused={field() === "ramDisk"} on={fRamDisk()} note="tmpfs data path (/dev/shm)" />;
+      case "encrypt":
+        return <ToggleRow indent={indent} label="Encrypt" focused={field() === "encrypt"} on={fEncrypt()} note="encrypted container (asks password)" />;
+      case "filesystem":
+        return (
+          <box flexDirection="row" gap={1} paddingLeft={indent}>
+            <text fg={theme.dim}>{field() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
+            <text fg={field() === "filesystem" ? theme.accent : theme.text}>‹ {fMode()} ›</text>
+            <text fg={theme.dim}>
+              {fMode() === "overlay" ? "persistent copy-on-write" : fMode() === "ephemeral" ? "writes vanish" : "read-only host"}
+            </text>
+          </box>
+        );
+      case "network":
+        return <ToggleRow indent={indent} label="Network" focused={field() === "network"} on={fNet()} note="isolated netns when false" />;
+      case "netMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Net mode"
+            value={fNetMode()}
+            focused={field() === "netMode"}
+            note={fNetMode() === "managed" ? "netns + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
+          />
+        );
+      case "netBackend":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Net backend"
+            value={fNetBackend()}
+            focused={field() === "netBackend"}
+            note={fNetBackend() === "auto" ? "pasta → slirp4netns" : fNetBackend() === "veth" ? "privileged helper + bridge" : fNetBackend()}
+          />
+        );
+      case "proxy":
+        return <FormTextRow indent={indent} label="Proxy" value={fProxy()} focused={field() === "proxy"} placeholder="socks5://127.0.0.1:9050" />;
+      case "proxyMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Proxy mode"
+            value={fProxyMode()}
+            focused={field() === "proxyMode"}
+            note={fProxyMode() === "transparent" || fProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
+          />
+        );
+      case "wayland":
+        return <ToggleRow indent={indent} label="Wayland" focused={field() === "wayland"} on={fWayland()} note="wayland socket" />;
+      case "x11":
+        return <ToggleRow indent={indent} label="X11" focused={field() === "x11"} on={fX11()} note="weakens isolation" />;
+      case "audio":
+        return <ToggleRow indent={indent} label="Audio" focused={field() === "audio"} on={fAudio()} note="pipewire / pulse" />;
+      case "gpu":
+        return <ToggleRow indent={indent} label="GPU" focused={field() === "gpu"} on={fGpu()} note="/dev/dri/renderD*" />;
+      case "dbus":
+        return <ToggleRow indent={indent} label="D-Bus" focused={field() === "dbus"} on={fDbus()} note="session bus socket" />;
+      case "protect":
+        return (
+          <ToggleRow
+            indent={indent}
+            label="Portal deny"
+            focused={field() === "protect"}
+            on={fProtect()}
+            note="preset: nested · clip · pulse · dbus · X11 off"
+          />
+        );
+      case "dbusFilter":
+        return <ToggleRow indent={indent} label="D-Bus filter" focused={field() === "dbusFilter"} on={fDbusFilter()} note="allow-list proxy; blocks secrets" />;
+      case "nestedWayland":
+        return <ToggleRow indent={indent} label="Nested WL" focused={field() === "nestedWayland"} on={fNestedWayland()} note="private compositor; no screencopy/data-control" />;
+      case "clipboard":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Clipboard"
+            value={fClipboard()}
+            focused={field() === "clipboard"}
+            note={fClipboard() === "host" ? "shared with host" : fClipboard() === "private" ? "in-sandbox only" : "disabled"}
+          />
+        );
+      case "pulseOnly":
+        return <ToggleRow indent={indent} label="Pulse only" focused={field() === "pulseOnly"} on={fPulseOnly()} note="no PipeWire (PulseAudio only)" />;
+      case "security":
+        return (
+          <ToggleRow
+            indent={indent}
+            label="Strict"
+            focused={field() === "security"}
+            on={fStrict()}
+            onText="strict"
+            offText="compat"
+            note={fStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
+          />
+        );
+      case "seccomp":
+        return <ToggleRow indent={indent} label="Seccomp" focused={field() === "seccomp"} on={fSeccomp()} note="syscall filter" />;
+      case "seccompMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Seccomp mode"
+            value={fSeccompMode()}
+            focused={field() === "seccompMode"}
+            note={fSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
+          />
+        );
+      case "landlock":
+        return <ToggleRow indent={indent} label="Landlock" focused={field() === "landlock"} on={fLandlock()} note="deny ~/.ssh, ~/.gnupg, keyrings" />;
+      case "maskSecrets":
+        return <ToggleRow indent={indent} label="Mask secrets" focused={field() === "maskSecrets"} on={fMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
+      case "antiFingerprint":
+        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={field() === "antiFingerprint"} on={fAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
+      case "audit":
+        return <ToggleRow indent={indent} label="Audit" focused={field() === "audit"} on={fAudit()} note="write-only LD_PRELOAD shim" />;
+      case "trace":
+        return <ToggleRow indent={indent} label="Trace" focused={field() === "trace"} on={fTrace()} note="reads/sockets/dns/exec → files & net" />;
+      default:
+        return null;
+    }
+  }
+
+  function renderEditRow(row: VisibleFormRow) {
+    const indent = row.depth * 2;
+    if (isGroupKey(row.id)) {
+      const gid = groupIdFromKey(row.id);
+      return (
+        <GroupRow
+          label={GROUP_LABELS[gid]}
+          focused={eField() === row.id}
+          expanded={eExpanded().has(gid)}
+          summary={editGroupSummary(gid)}
+          indent={indent}
+        />
+      );
+    }
+    switch (row.id) {
+      case "description":
+        return <FormTextRow indent={indent} label="Description" value={eDesc()} focused={eField() === "description"} placeholder="optional" />;
+      case "command":
+        return <FormTextRow indent={indent} label="Command" value={eCommand()} focused={eField() === "command"} placeholder="default command" />;
+      case "hostname":
+        return <FormTextRow indent={indent} label="Hostname" value={eHostname()} focused={eField() === "hostname"} placeholder="box name" />;
+      case "dataDir":
+        return (
+          <FormTextRow
+            indent={indent}
+            label="Data dir"
+            value={eDataDir()}
+            focused={eField() === "dataDir"}
+            placeholder={selectedBox()?.paths.root ?? "default path"}
+          />
+        );
+      case "ramDisk":
+        return <ToggleRow indent={indent} label="RAM disk" focused={eField() === "ramDisk"} on={eRamDisk()} note="tmpfs data path (/dev/shm)" />;
+      case "filesystem":
+        return (
+          <box flexDirection="row" gap={1} paddingLeft={indent}>
+            <text fg={theme.dim}>{eField() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
+            <text fg={eField() === "filesystem" ? theme.accent : theme.text}>‹ {eMode()} ›</text>
+            <text fg={theme.dim}>
+              {eMode() === "overlay" ? "persistent copy-on-write" : eMode() === "ephemeral" ? "writes vanish" : "read-only host"}
+            </text>
+          </box>
+        );
+      case "network":
+        return <ToggleRow indent={indent} label="Network" focused={eField() === "network"} on={eNet()} note="isolated netns when false" />;
+      case "netMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Net mode"
+            value={eNetMode()}
+            focused={eField() === "netMode"}
+            note={eNetMode() === "managed" ? "netns + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
+          />
+        );
+      case "netBackend":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Net backend"
+            value={eNetBackend()}
+            focused={eField() === "netBackend"}
+            note={eNetBackend() === "auto" ? "pasta → slirp4netns" : eNetBackend() === "veth" ? "privileged helper + bridge" : eNetBackend()}
+          />
+        );
+      case "proxy":
+        return <FormTextRow indent={indent} label="Proxy" value={eProxy()} focused={eField() === "proxy"} placeholder="socks5://127.0.0.1:9050" />;
+      case "proxyMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Proxy mode"
+            value={eProxyMode()}
+            focused={eField() === "proxyMode"}
+            note={eProxyMode() === "transparent" || eProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
+          />
+        );
+      case "wayland":
+        return <ToggleRow indent={indent} label="Wayland" focused={eField() === "wayland"} on={eWayland()} note="wayland socket" />;
+      case "x11":
+        return <ToggleRow indent={indent} label="X11" focused={eField() === "x11"} on={eX11()} note="weakens isolation" />;
+      case "audio":
+        return <ToggleRow indent={indent} label="Audio" focused={eField() === "audio"} on={eAudio()} note="pipewire / pulse" />;
+      case "gpu":
+        return <ToggleRow indent={indent} label="GPU" focused={eField() === "gpu"} on={eGpu()} note="/dev/dri/renderD*" />;
+      case "dbus":
+        return <ToggleRow indent={indent} label="D-Bus" focused={eField() === "dbus"} on={eDbus()} note="session bus socket" />;
+      case "protect":
+        return (
+          <ToggleRow
+            indent={indent}
+            label="Portal deny"
+            focused={eField() === "protect"}
+            on={eProtect()}
+            note="preset: nested · clip · pulse · dbus · X11 off"
+          />
+        );
+      case "dbusFilter":
+        return <ToggleRow indent={indent} label="D-Bus filter" focused={eField() === "dbusFilter"} on={eDbusFilter()} note="allow-list proxy; blocks secrets" />;
+      case "nestedWayland":
+        return <ToggleRow indent={indent} label="Nested WL" focused={eField() === "nestedWayland"} on={eNestedWayland()} note="private compositor; no screencopy/data-control" />;
+      case "clipboard":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Clipboard"
+            value={eClipboard()}
+            focused={eField() === "clipboard"}
+            note={eClipboard() === "host" ? "shared with host" : eClipboard() === "private" ? "in-sandbox only" : "disabled"}
+          />
+        );
+      case "pulseOnly":
+        return <ToggleRow indent={indent} label="Pulse only" focused={eField() === "pulseOnly"} on={ePulseOnly()} note="no PipeWire (PulseAudio only)" />;
+      case "security":
+        return (
+          <ToggleRow
+            indent={indent}
+            label="Strict"
+            focused={eField() === "security"}
+            on={eStrict()}
+            onText="strict"
+            offText="compat"
+            note={eStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
+          />
+        );
+      case "seccomp":
+        return <ToggleRow indent={indent} label="Seccomp" focused={eField() === "seccomp"} on={eSeccomp()} note="syscall filter" />;
+      case "seccompMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Seccomp mode"
+            value={eSeccompMode()}
+            focused={eField() === "seccompMode"}
+            note={eSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
+          />
+        );
+      case "landlock":
+        return <ToggleRow indent={indent} label="Landlock" focused={eField() === "landlock"} on={eLandlock()} note="deny ~/.ssh, ~/.gnupg, keyrings" />;
+      case "maskSecrets":
+        return <ToggleRow indent={indent} label="Mask secrets" focused={eField() === "maskSecrets"} on={eMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
+      case "antiFingerprint":
+        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={eField() === "antiFingerprint"} on={eAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
+      case "audit":
+        return <ToggleRow indent={indent} label="Audit" focused={eField() === "audit"} on={eAudit()} note="write-only LD_PRELOAD shim" />;
+      case "trace":
+        return <ToggleRow indent={indent} label="Trace" focused={eField() === "trace"} on={eTrace()} note="reads/sockets/dns/exec → files & net" />;
+      case "memory":
+        return <FormTextRow indent={indent} label="Memory MB" value={eMem()} focused={eField() === "memory"} placeholder="unlimited" />;
+      case "pids":
+        return <FormTextRow indent={indent} label="PIDs max" value={ePids()} focused={eField() === "pids"} placeholder="unlimited" />;
+      case "cpu":
+        return <FormTextRow indent={indent} label="CPU %" value={eCpu()} focused={eField() === "cpu"} placeholder="unlimited" />;
+      default:
+        return null;
+    }
+  }
 
   let previewBodyEl: { height: number } | undefined;
   const syncPreviewRows = () => {
@@ -2960,7 +3495,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 36) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), editVisibleRows().length + 4)) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -2975,145 +3510,9 @@ Esc clears the selection.
           titleColor={theme.accent}
           gap={0}
         >
-          <text fg={theme.muted}>Tab/↑↓ move · ←→ toggle · Enter / Ctrl+S save · Esc cancel</text>
+          <text fg={theme.muted}>Tab/↑↓ move · Enter/→ group · ←→ toggle · Ctrl+S save · Esc</text>
           <box flexDirection="column" gap={0}>
-            <FormTextRow label="Description" value={eDesc()} focused={eField() === "description"} placeholder="optional" />
-            <FormTextRow label="Command" value={eCommand()} focused={eField() === "command"} placeholder="default command" />
-            <FormTextRow label="Hostname" value={eHostname()} focused={eField() === "hostname"} placeholder="box name" />
-            <FormTextRow
-              label="Data dir"
-              value={eDataDir()}
-              focused={eField() === "dataDir"}
-              placeholder={selectedBox()?.paths.root ?? "default path"}
-            />
-            <ToggleRow
-              label="RAM disk"
-              focused={eField() === "ramDisk"}
-              on={eRamDisk()}
-              onText="true"
-              offText="false"
-              note="tmpfs data path (/dev/shm)"
-            />
-            <box flexDirection="row" gap={1}>
-              <text fg={theme.dim}>{eField() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
-              <text fg={eField() === "filesystem" ? theme.accent : theme.text}>‹ {eMode()} ›</text>
-              <text fg={theme.dim}>
-                {eMode() === "overlay" ? "persistent copy-on-write" : eMode() === "ephemeral" ? "writes vanish" : "read-only host"}
-              </text>
-            </box>
-            <ToggleRow label="Network" focused={eField() === "network"} on={eNet()} onText="true" offText="false" note="isolated netns when false" />
-            <ChoiceRow
-              label="Net mode"
-              value={eNetMode()}
-              focused={eField() === "netMode"}
-              note={eNetMode() === "managed" ? "netns + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
-            />
-            <ChoiceRow
-              label="Net backend"
-              value={eNetBackend()}
-              focused={eField() === "netBackend"}
-              note={
-                eNetBackend() === "auto"
-                  ? "pasta → slirp4netns"
-                  : eNetBackend() === "veth"
-                    ? "privileged helper + bridge"
-                    : eNetBackend()
-              }
-            />
-            <FormTextRow label="Proxy" value={eProxy()} focused={eField() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
-            <ChoiceRow
-              label="Proxy mode"
-              value={eProxyMode()}
-              focused={eField() === "proxyMode"}
-              note={eProxyMode() === "transparent" || eProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
-            />
-            <ToggleRow label="Wayland" focused={eField() === "wayland"} on={eWayland()} onText="true" offText="false" note="wayland socket" />
-            <ToggleRow label="X11" focused={eField() === "x11"} on={eX11()} onText="true" offText="false" note="weakens isolation" />
-            <ToggleRow label="Audio" focused={eField() === "audio"} on={eAudio()} onText="true" offText="false" note="pipewire / pulse" />
-            <ToggleRow label="GPU" focused={eField() === "gpu"} on={eGpu()} onText="true" offText="false" note="/dev/dri/renderD*" />
-            <ToggleRow label="D-Bus" focused={eField() === "dbus"} on={eDbus()} onText="true" offText="false" note="session bus socket" />
-            <ToggleRow
-              label="D-Bus filter"
-              focused={eField() === "dbusFilter"}
-              on={eDbusFilter()}
-              onText="true"
-              offText="false"
-              note="allow-list proxy; secrets/keyring blocked"
-            />
-            <ToggleRow
-              label="Nested WL"
-              focused={eField() === "nestedWayland"}
-              on={eNestedWayland()}
-              onText="true"
-              offText="false"
-              note="private compositor; no screencopy/data-control"
-            />
-            <ChoiceRow
-              label="Clipboard"
-              value={eClipboard()}
-              focused={eField() === "clipboard"}
-              note={eClipboard() === "host" ? "shared with host" : eClipboard() === "private" ? "in-sandbox only" : "disabled"}
-            />
-            <ToggleRow
-              label="Pulse only"
-              focused={eField() === "pulseOnly"}
-              on={ePulseOnly()}
-              onText="true"
-              offText="false"
-              note="no PipeWire (audio via PulseAudio only)"
-            />
-            <ToggleRow
-              label="Protect"
-              focused={eField() === "protect"}
-              on={eProtect()}
-              onText="true"
-              offText="false"
-              note="preset: nested WL · private clip · pulse · D-Bus filter · X11 off"
-            />
-            <ToggleRow
-              label="Hardening"
-              focused={eField() === "security"}
-              on={eStrict()}
-              onText="strict"
-              offText="compat"
-              note={eStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
-            />
-            <ToggleRow label="Seccomp" focused={eField() === "seccomp"} on={eSeccomp()} onText="true" offText="false" note="syscall filter" />
-            <ChoiceRow
-              label="Seccomp mode"
-              value={eSeccompMode()}
-              focused={eField() === "seccompMode"}
-              note={eSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
-            />
-            <ToggleRow
-              label="Landlock"
-              focused={eField() === "landlock"}
-              on={eLandlock()}
-              onText="true"
-              offText="false"
-              note="deny ~/.ssh, ~/.gnupg, keyrings"
-            />
-            <ToggleRow
-              label="Mask secrets"
-              focused={eField() === "maskSecrets"}
-              on={eMaskSecrets()}
-              onText="true"
-              offText="false"
-              note="~/.ssh · ~/.gnupg · keyrings"
-            />
-            <ToggleRow
-              label="Anti-fingerprint"
-              focused={eField() === "antiFingerprint"}
-              on={eAntiFingerprint()}
-              onText="true"
-              offText="false"
-              note="machine-id · passwd · MAC/IP"
-            />
-            <ToggleRow label="Audit" focused={eField() === "audit"} on={eAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
-            <ToggleRow label="Trace" focused={eField() === "trace"} on={eTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />
-            <FormTextRow label="Memory MB" value={eMem()} focused={eField() === "memory"} placeholder="unlimited" />
-            <FormTextRow label="PIDs max" value={ePids()} focused={eField() === "pids"} placeholder="unlimited" />
-            <FormTextRow label="CPU %" value={eCpu()} focused={eField() === "cpu"} placeholder="unlimited" />
+            <For each={editVisibleRows()}>{(row) => renderEditRow(row)}</For>
           </box>
           <box flexDirection="row" gap={2} justifyContent="space-between">
             <text fg={theme.dim}>Apply on next start · data path moves when stopped</text>
@@ -3128,7 +3527,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 34) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), newVisibleRows().length + 4)) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -3143,145 +3542,9 @@ Esc clears the selection.
           titleColor={theme.accent}
           gap={0}
         >
-          <text fg={theme.muted}>Tab/↑↓ move · ←→ toggle · Enter create · Esc cancel</text>
+          <text fg={theme.muted}>Tab/↑↓ move · Enter/→ group · ←→ toggle · Enter create · Esc</text>
           <box flexDirection="column" gap={0}>
-            <FormTextRow label="Name" value={fName()} focused={field() === "name"} placeholder="my-sandbox" />
-            <FormTextRow label="Description" value={fDesc()} focused={field() === "description"} placeholder="optional" />
-            <FormTextRow label="Command" value={fCommand()} focused={field() === "command"} placeholder="default shell command" />
-            <FormTextRow label="Data dir" value={fDataDir()} focused={field() === "dataDir"} placeholder="default (~/.local/share/sandbox/boxes/<name>)" />
-            <ToggleRow
-              label="RAM disk"
-              focused={field() === "ramDisk"}
-              on={fRamDisk()}
-              onText="true"
-              offText="false"
-              note="tmpfs data path (/dev/shm)"
-            />
-            <ToggleRow
-              label="Encrypt"
-              focused={field() === "encrypt"}
-              on={fEncrypt()}
-              onText="true"
-              offText="false"
-              note="encrypted container (asks password)"
-            />
-            <box flexDirection="row" gap={1}>
-              <text fg={theme.dim}>{field() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
-              <text fg={field() === "filesystem" ? theme.accent : theme.text}>‹ {fMode()} ›</text>
-              <text fg={theme.dim}>
-                {fMode() === "overlay" ? "persistent copy-on-write" : fMode() === "ephemeral" ? "writes vanish" : "read-only host"}
-              </text>
-            </box>
-            <ToggleRow label="Network" focused={field() === "network"} on={fNet()} onText="true" offText="false" note="isolated netns when false" />
-            <ChoiceRow
-              label="Net mode"
-              value={fNetMode()}
-              focused={field() === "netMode"}
-              note={fNetMode() === "managed" ? "netns + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
-            />
-            <ChoiceRow
-              label="Net backend"
-              value={fNetBackend()}
-              focused={field() === "netBackend"}
-              note={
-                fNetBackend() === "auto"
-                  ? "pasta → slirp4netns"
-                  : fNetBackend() === "veth"
-                    ? "privileged helper + bridge"
-                    : fNetBackend()
-              }
-            />
-            <FormTextRow label="Proxy" value={fProxy()} focused={field() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
-            <ChoiceRow
-              label="Proxy mode"
-              value={fProxyMode()}
-              focused={field() === "proxyMode"}
-              note={fProxyMode() === "transparent" || fProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
-            />
-            <ToggleRow label="Wayland" focused={field() === "wayland"} on={fWayland()} onText="true" offText="false" note="wayland socket" />
-            <ToggleRow label="X11" focused={field() === "x11"} on={fX11()} onText="true" offText="false" note="weakens isolation" />
-            <ToggleRow label="Audio" focused={field() === "audio"} on={fAudio()} onText="true" offText="false" note="pipewire / pulse" />
-            <ToggleRow label="GPU" focused={field() === "gpu"} on={fGpu()} onText="true" offText="false" note="/dev/dri/renderD*" />
-            <ToggleRow label="D-Bus" focused={field() === "dbus"} on={fDbus()} onText="true" offText="false" note="session bus socket" />
-            <ToggleRow
-              label="D-Bus filter"
-              focused={field() === "dbusFilter"}
-              on={fDbusFilter()}
-              onText="true"
-              offText="false"
-              note="allow-list proxy; secrets/keyring blocked"
-            />
-            <ToggleRow
-              label="Nested WL"
-              focused={field() === "nestedWayland"}
-              on={fNestedWayland()}
-              onText="true"
-              offText="false"
-              note="private compositor; no screencopy/data-control"
-            />
-            <ChoiceRow
-              label="Clipboard"
-              value={fClipboard()}
-              focused={field() === "clipboard"}
-              note={fClipboard() === "host" ? "shared with host" : fClipboard() === "private" ? "in-sandbox only" : "disabled"}
-            />
-            <ToggleRow
-              label="Pulse only"
-              focused={field() === "pulseOnly"}
-              on={fPulseOnly()}
-              onText="true"
-              offText="false"
-              note="no PipeWire (audio via PulseAudio only)"
-            />
-            <ToggleRow
-              label="Protect"
-              focused={field() === "protect"}
-              on={fProtect()}
-              onText="true"
-              offText="false"
-              note="preset: nested WL · private clip · pulse · D-Bus filter · X11 off"
-            />
-            <ToggleRow
-              label="Hardening"
-              focused={field() === "security"}
-              on={fStrict()}
-              onText="strict"
-              offText="compat"
-              note={fStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
-            />
-            <ToggleRow label="Seccomp" focused={field() === "seccomp"} on={fSeccomp()} onText="true" offText="false" note="syscall filter" />
-            <ChoiceRow
-              label="Seccomp mode"
-              value={fSeccompMode()}
-              focused={field() === "seccompMode"}
-              note={fSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
-            />
-            <ToggleRow
-              label="Landlock"
-              focused={field() === "landlock"}
-              on={fLandlock()}
-              onText="true"
-              offText="false"
-              note="deny ~/.ssh, ~/.gnupg, keyrings"
-            />
-            <ToggleRow
-              label="Mask secrets"
-              focused={field() === "maskSecrets"}
-              on={fMaskSecrets()}
-              onText="true"
-              offText="false"
-              note="~/.ssh · ~/.gnupg · keyrings"
-            />
-            <ToggleRow
-              label="Anti-fingerprint"
-              focused={field() === "antiFingerprint"}
-              on={fAntiFingerprint()}
-              onText="true"
-              offText="false"
-              note="machine-id · passwd · MAC/IP"
-            />
-            <ToggleRow label="Audit" focused={field() === "audit"} on={fAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
-            <ToggleRow label="Trace" focused={field() === "trace"} on={fTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />
+            <For each={newVisibleRows()}>{(row) => renderNewRow(row)}</For>
           </box>
           <box flexDirection="row" gap={2} justifyContent="flex-end">
             <text fg={theme.dim}>Esc cancel</text>
@@ -3683,6 +3946,25 @@ Esc clears the selection.
   );
 }
 
+function GroupRow(props: {
+  label: string;
+  focused: boolean;
+  expanded: boolean;
+  summary: string;
+  indent?: number;
+}) {
+  return (
+    <box flexDirection="row" gap={1} paddingLeft={props.indent ?? 0}>
+      <text fg={props.focused ? theme.accent : theme.dim}>{props.focused ? "›" : " "}</text>
+      <text fg={theme.info}>{props.expanded ? "▾" : "▸"}</text>
+      <text fg={props.focused ? theme.accent : theme.text}>
+        <strong>{props.label.padEnd(12)}</strong>
+      </text>
+      <text fg={theme.dim}>{truncate(props.summary, 54)}</text>
+    </box>
+  );
+}
+
 function ToggleRow(props: {
   label: string;
   focused: boolean;
@@ -3690,9 +3972,10 @@ function ToggleRow(props: {
   onText?: string;
   offText?: string;
   note?: string;
+  indent?: number;
 }) {
   return (
-    <box flexDirection="row" gap={1}>
+    <box flexDirection="row" gap={1} paddingLeft={props.indent ?? 0}>
       <text fg={theme.dim}>
         {props.focused ? "▸" : " "} {props.label.padEnd(12)}
       </text>
@@ -3706,9 +3989,9 @@ function ToggleRow(props: {
   );
 }
 
-function ChoiceRow(props: { label: string; value: string; focused: boolean; note?: string }) {
+function ChoiceRow(props: { label: string; value: string; focused: boolean; note?: string; indent?: number }) {
   return (
-    <box flexDirection="row" gap={1}>
+    <box flexDirection="row" gap={1} paddingLeft={props.indent ?? 0}>
       <text fg={theme.dim}>
         {props.focused ? "▸" : " "} {props.label.padEnd(12)}
       </text>
@@ -3720,10 +4003,10 @@ function ChoiceRow(props: { label: string; value: string; focused: boolean; note
   );
 }
 
-function FormTextRow(props: { label: string; value: string; focused: boolean; placeholder?: string }) {
+function FormTextRow(props: { label: string; value: string; focused: boolean; placeholder?: string; indent?: number }) {
   const isPlaceholder = () => props.value.length === 0;
   return (
-    <box flexDirection="row" gap={1}>
+    <box flexDirection="row" gap={1} paddingLeft={props.indent ?? 0}>
       <text fg={theme.dim}>
         {props.focused ? "▸" : " "} {props.label.padEnd(12)}
       </text>
