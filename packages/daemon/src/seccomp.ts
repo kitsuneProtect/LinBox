@@ -229,10 +229,44 @@ function assemble(insns: Insn[]): Uint8Array {
 /** Syscalls blocked only in strict mode (disableUserns). Chromium's namespace sandbox needs them. */
 const STRICT_ONLY = ["ptrace", "chroot", "unshare"] as const;
 
-let cached: { strict: boolean; filter: Uint8Array } | null = null;
+// Allow-list for untrusted code (default action: EPERM). Numbers generated from Linux headers
+// (x86_64 asm/unistd_64.h and asm-generic/unistd.h); dangerous/admin syscalls are excluded.
+const ALLOW_X86_64_NRS = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+  30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+  58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+  86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 102, 104, 105, 106, 107, 108, 109, 110, 111, 112,
+  113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 135,
+  137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 157, 158, 160, 162, 186,
+  187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 211, 213, 214,
+  215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 228, 229, 230, 231, 232, 233, 234, 235, 236, 240,
+  241, 242, 243, 244, 245, 247, 251, 252, 253, 254, 255, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267,
+  268, 269, 270, 271, 273, 274, 275, 276, 277, 278, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291,
+  292, 293, 294, 295, 296, 297, 299, 302, 306, 307, 309, 314, 315, 316, 317, 318, 319, 322, 324, 325, 326, 327,
+  328, 329, 330, 331, 332, 333, 334, 335, 336, 424, 434, 435, 436, 437, 439, 441, 444, 445, 446, 449, 451, 452,
+  453, 454, 455, 456, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471,
+] as const;
 
-export function buildSeccompFilter(strict = false): Uint8Array {
-  if (cached && cached.strict === strict) return cached.filter;
+const ALLOW_AARCH64_NRS = [
+  5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+  35, 36, 37, 38, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68,
+  69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 90, 91, 92, 93, 94, 95, 96, 98,
+  99, 100, 101, 102, 103, 107, 108, 109, 110, 111, 113, 114, 115, 118, 119, 120, 121, 122, 123, 124, 125, 126,
+  127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 143, 144, 145, 146, 147, 148, 149,
+  150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 163, 164, 165, 166, 167, 168, 169, 172, 173, 174, 175,
+  176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197,
+  198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 220, 221, 222,
+  223, 226, 227, 228, 229, 230, 231, 232, 233, 234, 240, 242, 243, 244, 260, 261, 267, 269, 274, 275, 276, 277,
+  278, 279, 281, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 403, 404, 405, 406, 407, 408, 409, 410,
+  411, 412, 413, 414, 416, 417, 418, 419, 420, 421, 422, 423, 424, 434, 435, 436, 437, 439, 441, 444, 445, 446,
+  449, 451, 452, 453, 454, 455, 456, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472,
+] as const;
+
+let cached: { key: string; filter: Uint8Array } | null = null;
+
+export function buildSeccompFilter(strict = false, allowlist = false): Uint8Array {
+  const key = `${strict ? 1 : 0}:${allowlist ? 1 : 0}:${process.arch}`;
+  if (cached && cached.key === key) return cached.filter;
   const arch = process.arch;
   const isArm = arch === "arm64";
   const auditArch = isArm ? AUDIT_ARCH_AARCH64 : AUDIT_ARCH_X86_64;
@@ -246,6 +280,17 @@ export function buildSeccompFilter(strict = false): Uint8Array {
   insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
   // Load seccomp_data.nr.
   insns.push({ code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+
+  if (allowlist) {
+    const allowed = isArm ? ALLOW_AARCH64_NRS : ALLOW_X86_64_NRS;
+    for (const nr of allowed) {
+      insns.push({ code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 1, k: nr });
+      insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    }
+    insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | EPERM });
+    cached = { key, filter: assemble(insns) };
+    return cached.filter;
+  }
 
   const denied = new Set<number>();
   for (const name of names) {
@@ -264,11 +309,14 @@ export function buildSeccompFilter(strict = false): Uint8Array {
   }
   insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
 
-  cached = { strict, filter: assemble(insns) };
+  cached = { key, filter: assemble(insns) };
   return cached.filter;
 }
 
-export function seccompSyscallCount(strict = false): number {
+export function seccompSyscallCount(strict = false, allowlist = false): number {
+  if (allowlist) {
+    return process.arch === "arm64" ? ALLOW_AARCH64_NRS.length : ALLOW_X86_64_NRS.length;
+  }
   const base = process.arch === "arm64" ? DENY_AARCH64 : DENY_X86_64;
   return base.length + (strict ? STRICT_ONLY.length : 0);
 }

@@ -29,13 +29,17 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
 
 ### Required
 
-- **Linux** with unprivileged user namespaces and overlayfs in user namespaces (kernel 5.11+).
+- **Linux** with unprivileged user namespaces and overlayfs in user namespaces (kernel 5.11+);
+  Landlock support is used when enabled (ABI >= 4 for TCP port rules; built into modern kernels).
 - **Bun** 1.4.x (OpenTUI requires Bun >= 1.3.14).
 - **bubblewrap** (`bwrap`) 0.9+ with `--overlay` support (tested with 0.13).
+- **passt** (`pasta`) — rootless user-mode networking for managed per-box netns
+  (`network.mode = "managed"`, the default for `--net`); not needed for `host`/`isolated` modes.
 - **util-linux**: `nsenter` and `setpriv` (commands in an already running box).
 - **tar** (GNU tar) — snapshots create/restore.
-- **gcc** and libc headers — build the LD_PRELOAD audit/trace shim from
-  `packages/daemon/native/sandbox-audit.c`; it is compiled automatically on first use.
+- **gcc** and libc headers — build the native helpers automatically on first use:
+  LD_PRELOAD audit/trace shim (`sandbox-audit.c`), `sandbox-launcher` (Landlock + RLIMIT)
+  and `sandbox-transproxy` (transparent proxy).
 - **cgroup v2** mounted at `/sys/fs/cgroup` with delegated controllers — optional, used for
   memory / PID / CPU limits. On systemd systems the user session normally provides `app.slice`;
   without cgroup v2 boxes still run, limits are skipped.
@@ -53,18 +57,18 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
 
    Arch Linux:
    ```sh
-   sudo pacman -S --needed bubblewrap gcc util-linux tar wl-clipboard
+   sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard
    ```
 
    Debian / Ubuntu:
    ```sh
    sudo apt update
-   sudo apt install -y bubblewrap gcc libc6-dev util-linux tar wl-clipboard
+   sudo apt install -y bubblewrap passt gcc libc6-dev util-linux tar wl-clipboard
    ```
 
    Fedora:
    ```sh
-   sudo dnf install -y bubblewrap gcc glibc-devel util-linux tar wl-clipboard
+   sudo dnf install -y bubblewrap passt gcc glibc-devel util-linux tar wl-clipboard
    ```
 
    `wl-clipboard` is optional; install `xclip` instead if you use X11.
@@ -87,6 +91,7 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
 4. Verify the environment:
    ```sh
    bwrap --version
+   pasta --version
    nsenter --version
    setpriv --version
    gcc --version
@@ -145,6 +150,10 @@ recursively via `boxes.processes`). In all tabs:
 `Shift+↑`/`Shift+↓` scroll one line, `PgUp`/`PgDn` scroll by page, `Home`/`End` jump to
 top/bottom, mouse wheel scrolls the panel; `y` copies the active tab. In `files` / `net`:
 `g` toggles table ↔ graph, `Shift+C` commits changed files to host (`files` tab). `l` opens full logs.
+Edit/new forms include network mode / proxy mode, seccomp mode (`deny`/`allowlist`) and Landlock toggle;
+advanced Landlock paths/ports and cgroup limits are available via CLI flags
+(`--landlock-*`, `--process-memory`, `--memory-high`, `--swap-max`, `--cpu-weight`, `--io-weight`,
+`--io-max`, `--cpuset-cpus`, `--cpuset-mems`).
 `net` table shows live connections + trace events; graph is app → endpoint boxes with labelled
 edges and shared endpoints. `files` table shows changes or trace activities; graph is provenance
 `process chain → file` (create/modify/delete/rename/read/exec, shared files, parent→child chain).
@@ -168,20 +177,43 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 
 - user, pid, ipc, uts, mount namespaces via `bwrap --unshare-all`; host `/run/user/<uid>` hidden
 - filesystem: host root read-only + overlayfs (`$HOME` by default) with persistent upperdir per box
-- network: isolated netns by default; opt-in `--share-net`
+- network: `network.mode` = `isolated` (private netns, default when network is off),
+  `host` (shared host netns, legacy `--share-net`), or `managed` (rootless pasta netns, default
+  for `--net`). Managed mode adds an nftables filter with default-deny egress, ordered
+  allow/deny IP/CIDR/port/protocol rules with counters, incoming deny except published ports,
+  DNS allow/deny policy via a per-box resolver, static IP/MAC (`--static-ip`, `--static-mac`),
+  host→box port forwarding (`--ports 8080:80[/tcp|udp]`), and fail-closed proxy modes:
+  `env`, `transparent` (TCP redirected to an HTTP CONNECT / SOCKS5 proxy) or `both`.
+  CLI examples:
+  ```sh
+  bun run packages/cli/src/index.ts create web --net \
+    --rules "allow 0.0.0.0/0 443 tcp" --dns-mode allow --dns-allow example.com \
+    --ports 8080:80 --proxy socks5://127.0.0.1:9050 --proxy-mode transparent
+  bun run packages/cli/src/index.ts network web   # mode, identity, DNS stats, rules, nft counters
+  ```
 - GUI: per-box `gui` config (enabled by default) with independent `wayland`, `x11`, `audio`, `gpu`
   and `dbus` toggles (`true`/`false` in TUI create/edit forms and CLI `--wayland/--no-wayland`,
   `--x11/--no-x11`, `--audio/--no-audio`, `--gpu/--no-gpu`, `--dbus/--no-dbus`). Only selected
   sockets are bound: Wayland socket, `/tmp/.X11-unix`, PipeWire/Pulse, `/dev/dri/renderD*`,
   session D-Bus socket. X11 breaks isolation between X clients and the session bus is shared with
   the host — disable them for untrusted apps.
-- hardening: seccomp-bpf deny-list (bpf, perf_event_open, mount, setns, io_uring, keyctl, ...),
+- hardening: seccomp-bpf filter with two modes — `seccompMode: "deny"` (default deny-list:
+  bpf, perf_event_open, mount, setns, io_uring, keyctl, ...) and `seccompMode: "allowlist"`
+  (only explicitly allowed syscalls, everything else returns EPERM; for untrusted code);
   `--cap-drop ALL`, `no_new_privs`. Default is **compat** (`disableUserns: false`): `unshare`,
-  `chroot` and `ptrace` stay allowed because Chromium/Electron's own namespace sandbox needs them.
-  `--strict` / `disableUserns: true` adds `--disable-userns` and blocks `unshare`/`chroot`/`ptrace`
-  (stronger isolation, but Chromium-based browsers will refuse to start).
-- limits: cgroup v2 leaf per box under `app.slice` with `memory.max`, `pids.max`, `cpu.max`
-  (`--memory MB --pids N --cpu PERCENT`), whole process tree moved into the cgroup
+  `chroot` and `ptrace` stay allowed in deny-list mode because Chromium/Electron's own namespace
+  sandbox needs them. `--strict` / `disableUserns: true` adds `--disable-userns` and blocks
+  `unshare`/`chroot`/`ptrace` (stronger isolation, but Chromium-based browsers will refuse to start).
+- Landlock (`security.landlock`, `--landlock`): per-path allow-list (`mode: "allowlist"`,
+  `allow` paths, `access: read|write|full`) or deny-list (`mode: "denylist"`, `deny` paths;
+  default denies `~/.ssh`, `~/.gnupg`, `~/.local/share/keyrings`), plus TCP network restriction
+  (`network.enabled`, `connectPorts`, `bindPorts`; port `0` allows ephemeral binds) via ABI >= 4.
+  Applied by `sandbox-launcher` inside the box and for `nsenter` commands.
+- limits: cgroup v2 leaf per box under `app.slice` with `memory.max`, `memory.high`,
+  `memory.swap.max`, `pids.max`, `cpu.max`, `cpu.weight`, `io.weight`, `io.max` (raw lines like
+  `8:0 rbps=1048576 wbps=524288`), `cpuset.cpus` / `cpuset.mems`, plus per-process
+  `RLIMIT_AS` (`--process-memory MB`) applied by `sandbox-launcher`; whole process tree moved
+  into the cgroup and killed via `cgroup.kill`.
 - hostname per box, clean environment, proxy env vars, `/tmp` tmpfs, Sandbox state hidden from the box
 - per-box command, logs, start/stop, exit status, delete/purge
 - recovery: `changes` lists added/modified/deleted files from upperdir; `commit` copies them to host

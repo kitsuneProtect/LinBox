@@ -13,8 +13,11 @@ import type {
   FilesystemMode,
   GuiConfig,
   LogsResult,
+  NetworkMode,
   ProcessNode,
   ProcessesResult,
+  ProxyMode,
+  SeccompMode,
 } from "@sandbox/shared";
 import { theme, statusColor, statusDot } from "./theme";
 import { copyToClipboard } from "./clipboard";
@@ -26,6 +29,9 @@ const PREVIEW_TABS: PreviewTab[] = ["log", "files", "net"];
 const SIDEBAR_WIDTH = 40;
 
 const FS_MODES: FilesystemMode[] = ["overlay", "ephemeral", "readonly"];
+const NET_MODES: NetworkMode[] = ["isolated", "host", "managed"];
+const PROXY_MODES: ProxyMode[] = ["off", "env", "transparent", "both"];
+const SECCOMP_MODES: SeccompMode[] = ["deny", "allowlist"];
 const FORM_FIELDS = [
   "name",
   "description",
@@ -33,13 +39,17 @@ const FORM_FIELDS = [
   "dataDir",
   "filesystem",
   "network",
+  "netMode",
   "proxy",
+  "proxyMode",
   "wayland",
   "x11",
   "audio",
   "gpu",
   "dbus",
   "security",
+  "seccompMode",
+  "landlock",
   "audit",
   "trace",
 ] as const;
@@ -51,7 +61,9 @@ const EDIT_FIELDS = [
   "dataDir",
   "filesystem",
   "network",
+  "netMode",
   "proxy",
+  "proxyMode",
   "wayland",
   "x11",
   "audio",
@@ -59,6 +71,8 @@ const EDIT_FIELDS = [
   "dbus",
   "security",
   "seccomp",
+  "seccompMode",
+  "landlock",
   "audit",
   "trace",
   "memory",
@@ -75,6 +89,8 @@ function truncate(s: string, max: number): string {
 const EDIT_TOGGLES = [
   "filesystem",
   "network",
+  "netMode",
+  "proxyMode",
   "wayland",
   "x11",
   "audio",
@@ -82,10 +98,12 @@ const EDIT_TOGGLES = [
   "dbus",
   "security",
   "seccomp",
+  "seccompMode",
+  "landlock",
   "audit",
   "trace",
 ] as const;
-const NEW_TOGGLES = ["filesystem", "network", "wayland", "x11", "audio", "gpu", "dbus", "security", "audit", "trace"] as const;
+const NEW_TOGGLES = ["filesystem", "network", "netMode", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "security", "seccompMode", "landlock", "audit", "trace"] as const;
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -142,13 +160,17 @@ export function App() {
   const [fDataDir, setFDataDir] = createSignal("");
   const [fMode, setFMode] = createSignal<FilesystemMode>("overlay");
   const [fNet, setFNet] = createSignal(false);
+  const [fNetMode, setFNetMode] = createSignal<NetworkMode>("isolated");
   const [fProxy, setFProxy] = createSignal("");
+  const [fProxyMode, setFProxyMode] = createSignal<ProxyMode>("off");
   const [fWayland, setFWayland] = createSignal(true);
   const [fX11, setFX11] = createSignal(true);
   const [fAudio, setFAudio] = createSignal(true);
   const [fGpu, setFGpu] = createSignal(true);
   const [fDbus, setFDbus] = createSignal(true);
   const [fStrict, setFStrict] = createSignal(false);
+  const [fSeccompMode, setFSeccompMode] = createSignal<SeccompMode>("deny");
+  const [fLandlock, setFLandlock] = createSignal(false);
   const [fAudit, setFAudit] = createSignal(true);
   const [fTrace, setFTrace] = createSignal(false);
 
@@ -160,7 +182,9 @@ export function App() {
   const [eDataDir, setEDataDir] = createSignal("");
   const [eMode, setEMode] = createSignal<FilesystemMode>("overlay");
   const [eNet, setENet] = createSignal(false);
+  const [eNetMode, setENetMode] = createSignal<NetworkMode>("isolated");
   const [eProxy, setEProxy] = createSignal("");
+  const [eProxyMode, setEProxyMode] = createSignal<ProxyMode>("off");
   const [eWayland, setEWayland] = createSignal(true);
   const [eX11, setEX11] = createSignal(true);
   const [eAudio, setEAudio] = createSignal(true);
@@ -168,6 +192,8 @@ export function App() {
   const [eDbus, setEDbus] = createSignal(true);
   const [eStrict, setEStrict] = createSignal(false);
   const [eSeccomp, setESeccomp] = createSignal(true);
+  const [eSeccompMode, setESeccompMode] = createSignal<SeccompMode>("deny");
+  const [eLandlock, setELandlock] = createSignal(false);
   const [eAudit, setEAudit] = createSignal(true);
   const [eTrace, setETrace] = createSignal(false);
   const [eMem, setEMem] = createSignal("");
@@ -395,13 +421,17 @@ Esc clears the selection.
     setFDataDir("");
     setFMode("overlay");
     setFNet(false);
+    setFNetMode("isolated");
     setFProxy("");
+    setFProxyMode("off");
     setFWayland(true);
     setFX11(true);
     setFAudio(true);
     setFGpu(true);
     setFDbus(true);
     setFStrict(false);
+    setFSeccompMode("deny");
+    setFLandlock(false);
     setFAudit(true);
     setFTrace(false);
   }
@@ -421,8 +451,10 @@ Esc clears the selection.
           command: fCommand().trim() || undefined,
           storagePath: fDataDir().trim() || undefined,
           filesystemMode: fMode(),
-          networkEnabled: fNet(),
+          networkEnabled: fNetMode() !== "isolated",
+          networkMode: fNetMode(),
           proxy: fProxy().trim() || undefined,
+          proxyMode: fProxy().trim() ? fProxyMode() : "off",
           gui: {
             enabled: fWayland() || fX11() || fAudio() || fGpu() || fDbus(),
             wayland: fWayland(),
@@ -431,7 +463,13 @@ Esc clears the selection.
             gpu: fGpu(),
             dbus: fDbus(),
           },
-          security: { seccomp: true, disableUserns: fStrict(), dropCaps: true },
+          security: {
+            seccomp: true,
+            seccompMode: fSeccompMode(),
+            disableUserns: fStrict(),
+            dropCaps: true,
+            landlock: { enabled: fLandlock() },
+          },
           audit: fAudit(),
           trace: fTrace(),
         },
@@ -462,7 +500,9 @@ Esc clears the selection.
     setEDataDir(c.storagePath ?? "");
     setEMode(c.filesystem.mode);
     setENet(c.network.enabled);
+    setENetMode(c.network.mode);
     setEProxy(c.network.proxy ?? "");
+    setEProxyMode(c.network.proxyMode);
     setEWayland(c.gui.enabled && c.gui.wayland);
     setEX11(c.gui.enabled && c.gui.x11);
     setEAudio(c.gui.enabled && c.gui.audio);
@@ -470,6 +510,8 @@ Esc clears the selection.
     setEDbus(c.gui.enabled && c.gui.dbus);
     setEStrict(c.security.disableUserns);
     setESeccomp(c.security.seccomp);
+    setESeccompMode(c.security.seccompMode);
+    setELandlock(c.security.landlock.enabled);
     setEAudit(c.audit ?? true);
     setETrace(c.trace ?? false);
     setEMem(c.limits.memoryMb ? String(c.limits.memoryMb) : "");
@@ -502,15 +544,29 @@ Esc clears the selection.
         gpu: eGpu(),
         dbus: eDbus(),
       };
+      const proxy = eProxy().trim();
       const patch = {
         description: eDesc().trim(),
         command: eCommand().trim() || box.config.command,
         hostname: eHostname().trim() || box.config.name,
         storagePath: eDataDir().trim() || undefined,
         filesystem: { ...box.config.filesystem, mode: eMode() },
-        network: { ...box.config.network, enabled: eNet(), proxy: eProxy().trim() },
+        network: {
+          ...box.config.network,
+          enabled: eNetMode() !== "isolated",
+          mode: eNetMode(),
+          proxy: proxy || undefined,
+          proxyMode: proxy ? eProxyMode() : "off",
+        },
         gui,
-        security: { ...box.config.security, seccomp: eSeccomp(), disableUserns: eStrict(), dropCaps: true },
+        security: {
+          ...box.config.security,
+          seccomp: eSeccomp(),
+          seccompMode: eSeccompMode(),
+          disableUserns: eStrict(),
+          dropCaps: true,
+          landlock: { ...box.config.security.landlock, enabled: eLandlock() },
+        },
         audit: eAudit(),
         trace: eTrace(),
         limits: { memoryMb, pidsMax, cpuPercent },
@@ -865,8 +921,28 @@ Esc clears the selection.
             return;
           }
           case "network":
-            setENet(!eNet());
+            if (eNetMode() === "isolated") {
+              setENetMode("managed");
+              setENet(true);
+            } else {
+              setENetMode("isolated");
+              setENet(false);
+            }
             return;
+          case "netMode": {
+            const idx = NET_MODES.indexOf(eNetMode());
+            const delta = name === "left" ? -1 : 1;
+            const next = NET_MODES[(idx + delta + NET_MODES.length) % NET_MODES.length];
+            setENetMode(next);
+            setENet(next !== "isolated");
+            return;
+          }
+          case "proxyMode": {
+            const idx = PROXY_MODES.indexOf(eProxyMode());
+            const delta = name === "left" ? -1 : 1;
+            setEProxyMode(PROXY_MODES[(idx + delta + PROXY_MODES.length) % PROXY_MODES.length]);
+            return;
+          }
           case "wayland":
             setEWayland(!eWayland());
             return;
@@ -887,6 +963,15 @@ Esc clears the selection.
             return;
           case "seccomp":
             setESeccomp(!eSeccomp());
+            return;
+          case "seccompMode": {
+            const idx = SECCOMP_MODES.indexOf(eSeccompMode());
+            const delta = name === "left" ? -1 : 1;
+            setESeccompMode(SECCOMP_MODES[(idx + delta + SECCOMP_MODES.length) % SECCOMP_MODES.length]);
+            return;
+          }
+          case "landlock":
+            setELandlock(!eLandlock());
             return;
           case "audit":
             setEAudit(!eAudit());
@@ -937,8 +1022,28 @@ Esc clears the selection.
             return;
           }
           case "network":
-            setFNet(!fNet());
+            if (fNetMode() === "isolated") {
+              setFNetMode("managed");
+              setFNet(true);
+            } else {
+              setFNetMode("isolated");
+              setFNet(false);
+            }
             return;
+          case "netMode": {
+            const idx = NET_MODES.indexOf(fNetMode());
+            const delta = name === "left" ? -1 : 1;
+            const next = NET_MODES[(idx + delta + NET_MODES.length) % NET_MODES.length];
+            setFNetMode(next);
+            setFNet(next !== "isolated");
+            return;
+          }
+          case "proxyMode": {
+            const idx = PROXY_MODES.indexOf(fProxyMode());
+            const delta = name === "left" ? -1 : 1;
+            setFProxyMode(PROXY_MODES[(idx + delta + PROXY_MODES.length) % PROXY_MODES.length]);
+            return;
+          }
           case "wayland":
             setFWayland(!fWayland());
             return;
@@ -956,6 +1061,15 @@ Esc clears the selection.
             return;
           case "security":
             setFStrict(!fStrict());
+            return;
+          case "seccompMode": {
+            const idx = SECCOMP_MODES.indexOf(fSeccompMode());
+            const delta = name === "left" ? -1 : 1;
+            setFSeccompMode(SECCOMP_MODES[(idx + delta + SECCOMP_MODES.length) % SECCOMP_MODES.length]);
+            return;
+          }
+          case "landlock":
+            setFLandlock(!fLandlock());
             return;
           case "audit":
             setFAudit(!fAudit());
@@ -1435,18 +1549,43 @@ Esc clears the selection.
                     </box>
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>network</text>
-                      <text fg={box().config.network.enabled ? theme.success : theme.warning}>
-                        {box().config.network.enabled ? "enabled (host netns shared)" : "disabled (isolated netns)"}
+                      <text
+                        fg={
+                          box().config.network.mode === "isolated"
+                            ? theme.warning
+                            : box().config.network.mode === "managed"
+                              ? theme.success
+                              : theme.info
+                        }
+                      >
+                        {box().config.network.mode === "managed"
+                          ? "managed (pasta+nft)"
+                          : box().config.network.mode === "host"
+                            ? "host (shared netns)"
+                            : "isolated (private)"}
                       </text>
                     </box>
+                    <Show when={box().config.network.mode === "managed"}>
+                      <box flexDirection="row" gap={2}>
+                        <text fg={theme.dim}>net policy</text>
+                        <text fg={theme.muted}>
+                          {truncate(
+                            `dns ${box().config.network.dns.enabled ? box().config.network.dns.mode : "off"} · ${box().config.network.rules.length}r · ${box().config.network.ports.length}p`,
+                            24,
+                          )}
+                        </text>
+                      </box>
+                    </Show>
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>hostname</text>
-                      <text fg={theme.text}>{box().config.hostname ?? box().config.name}</text>
+                      <text fg={theme.text}>{truncate(box().config.hostname ?? box().config.name, 28)}</text>
                     </box>
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>proxy</text>
                       <text fg={box().config.network.proxy ? theme.text : theme.dim}>
-                        {box().config.network.proxy || "none"}
+                        {box().config.network.proxy
+                          ? truncate(`${box().config.network.proxy} (${box().config.network.proxyMode})`, 27)
+                          : "none"}
                       </text>
                     </box>
                     <box flexDirection="row" gap={2}>
@@ -1472,13 +1611,53 @@ Esc clears the selection.
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>security</text>
                       <text fg={theme.muted}>
-                        {box().config.security.seccomp ? "seccomp" : "no-seccomp"}
-                        {box().config.security.disableUserns ? " + no-userns" : ""}
-                        {box().config.limits.memoryMb ? ` · ${box().config.limits.memoryMb}MB` : ""}
-                        {box().config.limits.pidsMax ? ` · ${box().config.limits.pidsMax} pids` : ""}
-                        {box().config.limits.cpuPercent ? ` · ${box().config.limits.cpuPercent}% cpu` : ""}
+                        {truncate(
+                          [
+                            box().config.security.seccomp
+                              ? box().config.security.seccompMode === "allowlist"
+                                ? "seccomp:allowlist"
+                                : "seccomp:deny"
+                              : "no-seccomp",
+                            box().config.security.landlock.enabled ? "landlock" : null,
+                            box().config.security.disableUserns ? "no-userns" : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" + "),
+                          27,
+                        )}
                       </text>
                     </box>
+                    <Show
+                      when={
+                        box().config.limits.memoryMb ||
+                        box().config.limits.processMemoryMb ||
+                        box().config.limits.pidsMax ||
+                        box().config.limits.cpuPercent ||
+                        box().config.limits.cpusetCpus ||
+                        box().config.limits.ioMax ||
+                        box().config.limits.cpuWeight ||
+                        box().config.limits.ioWeight
+                      }
+                    >
+                      <box flexDirection="row" gap={2}>
+                        <text fg={theme.dim}>limits</text>
+                        <text fg={theme.muted}>
+                          {truncate(
+                            [
+                              box().config.limits.memoryMb ? `${box().config.limits.memoryMb}MB` : null,
+                              box().config.limits.processMemoryMb ? `${box().config.limits.processMemoryMb}MB/proc` : null,
+                              box().config.limits.pidsMax ? `${box().config.limits.pidsMax} pids` : null,
+                              box().config.limits.cpuPercent ? `${box().config.limits.cpuPercent}% cpu` : null,
+                              box().config.limits.cpusetCpus ? `cpus ${box().config.limits.cpusetCpus}` : null,
+                              box().config.limits.ioMax ? "io.max" : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · "),
+                            27,
+                          )}
+                        </text>
+                      </box>
+                    </Show>
                   </box>
 
                   <box
@@ -1786,7 +1965,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 22) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 29) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -1820,7 +1999,19 @@ Esc clears the selection.
               </text>
             </box>
             <ToggleRow label="Network" focused={eField() === "network"} on={eNet()} onText="true" offText="false" note="isolated netns when false" />
+            <ChoiceRow
+              label="Net mode"
+              value={eNetMode()}
+              focused={eField() === "netMode"}
+              note={eNetMode() === "managed" ? "pasta + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
+            />
             <FormTextRow label="Proxy" value={eProxy()} focused={eField() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
+            <ChoiceRow
+              label="Proxy mode"
+              value={eProxyMode()}
+              focused={eField() === "proxyMode"}
+              note={eProxyMode() === "transparent" || eProxyMode() === "both" ? "redirects TCP (managed)" : "env vars only"}
+            />
             <ToggleRow label="Wayland" focused={eField() === "wayland"} on={eWayland()} onText="true" offText="false" note="wayland socket" />
             <ToggleRow label="X11" focused={eField() === "x11"} on={eX11()} onText="true" offText="false" note="weakens isolation" />
             <ToggleRow label="Audio" focused={eField() === "audio"} on={eAudio()} onText="true" offText="false" note="pipewire / pulse" />
@@ -1834,7 +2025,21 @@ Esc clears the selection.
               offText="compat"
               note={eStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
             />
-            <ToggleRow label="Seccomp" focused={eField() === "seccomp"} on={eSeccomp()} onText="true" offText="false" note="syscall deny-list" />
+            <ToggleRow label="Seccomp" focused={eField() === "seccomp"} on={eSeccomp()} onText="true" offText="false" note="syscall filter" />
+            <ChoiceRow
+              label="Seccomp mode"
+              value={eSeccompMode()}
+              focused={eField() === "seccompMode"}
+              note={eSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
+            />
+            <ToggleRow
+              label="Landlock"
+              focused={eField() === "landlock"}
+              on={eLandlock()}
+              onText="true"
+              offText="false"
+              note="deny ~/.ssh, ~/.gnupg, keyrings"
+            />
             <ToggleRow label="Audit" focused={eField() === "audit"} on={eAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
             <ToggleRow label="Trace" focused={eField() === "trace"} on={eTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />
             <FormTextRow label="Memory MB" value={eMem()} focused={eField() === "memory"} placeholder="unlimited" />
@@ -1854,7 +2059,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 22) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 25) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -1883,7 +2088,19 @@ Esc clears the selection.
               </text>
             </box>
             <ToggleRow label="Network" focused={field() === "network"} on={fNet()} onText="true" offText="false" note="isolated netns when false" />
+            <ChoiceRow
+              label="Net mode"
+              value={fNetMode()}
+              focused={field() === "netMode"}
+              note={fNetMode() === "managed" ? "pasta + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
+            />
             <FormTextRow label="Proxy" value={fProxy()} focused={field() === "proxy"} placeholder="socks5://127.0.0.1:9050" />
+            <ChoiceRow
+              label="Proxy mode"
+              value={fProxyMode()}
+              focused={field() === "proxyMode"}
+              note={fProxyMode() === "transparent" || fProxyMode() === "both" ? "redirects TCP (managed)" : "env vars only"}
+            />
             <ToggleRow label="Wayland" focused={field() === "wayland"} on={fWayland()} onText="true" offText="false" note="wayland socket" />
             <ToggleRow label="X11" focused={field() === "x11"} on={fX11()} onText="true" offText="false" note="weakens isolation" />
             <ToggleRow label="Audio" focused={field() === "audio"} on={fAudio()} onText="true" offText="false" note="pipewire / pulse" />
@@ -1896,6 +2113,20 @@ Esc clears the selection.
               onText="strict"
               offText="compat"
               note={fStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
+            />
+            <ChoiceRow
+              label="Seccomp mode"
+              value={fSeccompMode()}
+              focused={field() === "seccompMode"}
+              note={fSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
+            />
+            <ToggleRow
+              label="Landlock"
+              focused={field() === "landlock"}
+              on={fLandlock()}
+              onText="true"
+              offText="false"
+              note="deny ~/.ssh, ~/.gnupg, keyrings"
             />
             <ToggleRow label="Audit" focused={field() === "audit"} on={fAudit()} onText="true" offText="false" note="write-only LD_PRELOAD shim" />
             <ToggleRow label="Trace" focused={field() === "trace"} on={fTrace()} onText="true" offText="false" note="reads/sockets/dns/exec → files & net" />
@@ -2073,6 +2304,20 @@ function ToggleRow(props: {
       <text fg={props.focused ? theme.accent : props.on ? theme.success : theme.warning}>
         {props.on ? (props.onText ?? "true") : (props.offText ?? "false")}
       </text>
+      <Show when={props.note}>
+        <text fg={theme.dim}>{props.note}</text>
+      </Show>
+    </box>
+  );
+}
+
+function ChoiceRow(props: { label: string; value: string; focused: boolean; note?: string }) {
+  return (
+    <box flexDirection="row" gap={1}>
+      <text fg={theme.dim}>
+        {props.focused ? "▸" : " "} {props.label.padEnd(12)}
+      </text>
+      <text fg={props.focused ? theme.accent : theme.text}>‹ {props.value} ›</text>
       <Show when={props.note}>
         <text fg={theme.dim}>{props.note}</text>
       </Show>

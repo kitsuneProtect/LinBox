@@ -111,7 +111,9 @@ nohup.out
 AGENTS.md
 docs/AGENTS.md
 docs/Final.txt
+docs/PLAN.md
 Final.txt
+PLAN.md
 
 # Скомпилированный LD_PRELOAD шим (собирается автоматически из native/sandbox-audit.c)
 packages/daemon/bin/

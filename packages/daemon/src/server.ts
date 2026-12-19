@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import type { BoxConfig, RpcRequest, RpcResponse } from "@sandbox/shared";
 import { socketPath } from "./paths";
 import { createBox, deleteBox, getBox, listBoxes, RpcError, updateBox } from "./store";
-import { clearLogs, execBox, execInRunningBox, readLogs, runInBox, spawnInBox, startBox, stopBox } from "./runtime";
+import { clearLogs, execBox, execInRunningBox, networkStatus, readLogs, runInBox, spawnInBox, startBox, stopBox } from "./runtime";
 import {
   commitChanges,
   createSnapshot,
@@ -29,9 +29,18 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       return createBox(params?.input);
     case "boxes.update":
       return updateBox(params?.name, (params?.patch ?? {}) as Partial<BoxConfig>);
-    case "boxes.delete":
+    case "boxes.delete": {
+      const box = getBox(params?.name);
+      if (box.runtime.status === "running" && box.runtime.pid) {
+        try {
+          await stopBox(params.name);
+        } catch {
+          /* best effort */
+        }
+      }
       deleteBox(params?.name, params?.purge !== false);
       return { deleted: true };
+    }
     case "boxes.start": {
       const box = getBox(params?.name);
       return startBox(params.name, box.config, params?.command);
@@ -71,6 +80,10 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       const box = getBox(params?.name);
       const live = await listConnections(box.config);
       return { ...live, traced: traceConnections(box.config) };
+    }
+    case "boxes.network": {
+      const box = getBox(params?.name);
+      return networkStatus(box.config);
     }
     case "boxes.processes": {
       const box = getBox(params?.name);

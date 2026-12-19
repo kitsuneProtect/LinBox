@@ -1,9 +1,37 @@
 export type FilesystemMode = "overlay" | "ephemeral" | "readonly";
 
+export type NetworkMode = "isolated" | "host" | "managed";
+export type ProxyMode = "off" | "env" | "transparent" | "both";
+export type NetworkProtocol = "tcp" | "udp" | "icmp" | "any";
+export type NetworkRuleAction = "allow" | "deny";
+
 export interface PortForward {
   host: number;
   guest: number;
   protocol?: "tcp" | "udp";
+  /** Host bind address (default 127.0.0.1) */
+  hostAddress?: string;
+}
+
+export interface NetworkDnsConfig {
+  enabled: boolean;
+  /** any: allow all except deny; allow: allow-list only (deny overrides); deny: deny-list */
+  mode: "any" | "allow" | "deny";
+  /** Domain patterns: "example.com" (also subdomains), "*.example.com", "*" */
+  allow: string[];
+  deny: string[];
+  /** Upstream DNS servers (IP or IP:port); empty = host /etc/resolv.conf */
+  servers: string[];
+}
+
+export interface NetworkRule {
+  action: NetworkRuleAction;
+  /** IPv4/IPv6 address or CIDR; empty / "*" / "any" = any destination */
+  cidr?: string;
+  /** Port or range "443", "8000-8100"; ignored for icmp */
+  port?: number | string;
+  protocol?: NetworkProtocol;
+  comment?: string;
 }
 
 export interface FilesystemConfig {
@@ -20,11 +48,22 @@ export interface FilesystemConfig {
 }
 
 export interface NetworkConfig {
+  /** Legacy flag kept in sync with mode !== "isolated" */
   enabled: boolean;
-  /** Optional proxy URL propagated to common env variables (SOCKS5/HTTP) */
+  mode: NetworkMode;
+  /** Optional proxy URL: http://[user:pass@]host:port or socks5://[user:pass@]host:port */
   proxy?: string;
+  proxyMode: ProxyMode;
+  dns: NetworkDnsConfig;
+  rules: NetworkRule[];
   /** Reserved for the netns port publisher */
   ports: PortForward[];
+  /** Static IPv4 address with prefix (e.g. 10.0.2.15/24); default derived from box name */
+  staticIp?: string;
+  /** Static MAC address (e.g. 02:42:0a:00:02:0f); default derived from box name */
+  staticMac?: string;
+  /** Incoming connections policy in managed mode (default deny except published ports) */
+  incoming: "deny" | "allow";
 }
 
 export interface GuiConfig {
@@ -39,19 +78,71 @@ export interface GuiConfig {
   dbus: boolean;
 }
 
+export type SeccompMode = "deny" | "allowlist";
+export type LandlockMode = "allowlist" | "denylist";
+export type LandlockAccess = "read" | "write" | "full";
+
+export interface LandlockNetworkConfig {
+  enabled: boolean;
+  /** Allowed TCP connect destination ports; empty = deny all TCP connect */
+  connectPorts: number[];
+  /** Allowed TCP bind ports (0 = ephemeral port); empty = deny all TCP bind */
+  bindPorts: number[];
+}
+
+export interface LandlockConfig {
+  enabled: boolean;
+  mode: LandlockMode;
+  /** Paths granted access in allowlist mode */
+  allow: string[];
+  /** Paths denied in denylist mode (default: ~/.ssh, ~/.gnupg, ~/.local/share/keyrings) */
+  deny: string[];
+  /** Access granted to allow paths in allowlist mode */
+  access: LandlockAccess;
+  network: LandlockNetworkConfig;
+}
+
 export interface SecurityConfig {
-  /** Install a seccomp-bpf deny-list filter (ptrace, bpf, mount, io_uring, ...) */
+  /** Install a seccomp-bpf filter */
   seccomp: boolean;
+  /** deny: block-list of dangerous syscalls; allowlist: only explicitly allowed syscalls */
+  seccompMode: SeccompMode;
   /** Disable creation of nested user namespaces inside the sandbox */
   disableUserns: boolean;
   /** Drop all capabilities inside the sandbox */
   dropCaps: boolean;
+  /** Landlock filesystem/network restriction (per-path allow/deny, TCP port policy) */
+  landlock: LandlockConfig;
+}
+
+export interface SecurityInput {
+  seccomp?: boolean;
+  seccompMode?: SeccompMode;
+  disableUserns?: boolean;
+  dropCaps?: boolean;
+  landlock?: Partial<Omit<LandlockConfig, "network">> & { network?: Partial<LandlockNetworkConfig> };
 }
 
 export interface LimitsConfig {
   memoryMb?: number;
   pidsMax?: number;
   cpuPercent?: number;
+  /** Per-process RLIMIT_AS in MiB (box command and nsenter-spawned commands) */
+  processMemoryMb?: number;
+  /** cgroup v2 memory.high in MiB */
+  memoryHighMb?: number;
+  /** cgroup v2 memory.swap.max in MiB (0 disables swap) */
+  memorySwapMaxMb?: number;
+  /** cgroup v2 cpu.weight (1..10000) */
+  cpuWeight?: number;
+  /** cgroup v2 io.weight (1..10000) */
+  ioWeight?: number;
+  /** cgroup v2 io.max raw lines, separated by ';' or newlines, e.g. "8:0 rbps=1048576 wbps=524288" */
+  ioMax?: string;
+  /** cgroup v2 cpuset.cpus, e.g. "0-3" */
+  cpusetCpus?: string;
+  /** cgroup v2 cpuset.mems, e.g. "0" */
+  cpusetMems?: string;
 }
 
 export interface BoxConfig {
@@ -82,11 +173,38 @@ export type BoxStatus = "running" | "exited" | "stopped";
 export interface BoxRuntime {
   status: BoxStatus;
   pid?: number;
+  /** Host-side network supervisor PID (pasta) in managed network mode */
+  netPid?: number;
+  netBackend?: string;
+  /** Proxy URL rewritten for the managed netns (gateway/resolved proxy IP) */
+  netProxyUrl?: string;
   startedAt?: string;
   exitedAt?: string;
   exitCode?: number | null;
   command?: string;
   cgroup?: string;
+}
+
+export interface NetworkIdentityInfo {
+  ipWithPrefix: string;
+  ip: string;
+  gateway: string;
+  mac: string;
+}
+
+export interface NetworkStatus {
+  name: string;
+  mode: NetworkMode;
+  running: boolean;
+  backend?: "pasta" | null;
+  identity?: NetworkIdentityInfo;
+  proxyMode: ProxyMode;
+  proxy?: string;
+  dns: NetworkDnsConfig;
+  dnsStats?: { queries: number; allowed: number; denied: number; failed: number };
+  rules: NetworkRule[];
+  ports: PortForward[];
+  nft?: string;
 }
 
 export interface BoxPaths {
@@ -112,9 +230,17 @@ export interface CreateBoxInput {
   filesystemMode?: FilesystemMode;
   overlayPaths?: string[];
   networkEnabled?: boolean;
+  networkMode?: NetworkMode;
   proxy?: string;
+  proxyMode?: ProxyMode;
+  dns?: Partial<NetworkDnsConfig>;
+  rules?: NetworkRule[];
+  ports?: PortForward[];
+  staticIp?: string;
+  staticMac?: string;
+  incoming?: "deny" | "allow";
   gui?: Partial<GuiConfig>;
-  security?: Partial<SecurityConfig>;
+  security?: SecurityInput;
   limits?: LimitsConfig;
   audit?: boolean;
   trace?: boolean;
@@ -249,8 +375,140 @@ export function defaultCommand(): string {
   return "/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'";
 }
 
+export function normalizeDnsConfig(input?: Partial<NetworkDnsConfig> | null): NetworkDnsConfig {
+  const allow = (input?.allow ?? []).map((s) => String(s).trim()).filter(Boolean);
+  const deny = (input?.deny ?? []).map((s) => String(s).trim()).filter(Boolean);
+  const servers = (input?.servers ?? []).map((s) => String(s).trim()).filter(Boolean);
+  const mode = input?.mode ?? (allow.length > 0 ? "allow" : "any");
+  return {
+    enabled: input?.enabled ?? true,
+    mode: mode === "allow" || mode === "deny" || mode === "any" ? mode : "any",
+    allow,
+    deny,
+    servers,
+  };
+}
+
+export function normalizeNetworkConfig(
+  input?: (Partial<Omit<NetworkConfig, "dns">> & { dns?: Partial<NetworkDnsConfig> | null }) | null,
+): NetworkConfig {
+  const raw = (input ?? {}) as Partial<Omit<NetworkConfig, "dns">> & {
+    enabled?: boolean;
+    dns?: Partial<NetworkDnsConfig> | null;
+  };
+  const legacyMode: NetworkMode = raw.mode ?? (raw.enabled ? "host" : "isolated");
+  const mode: NetworkMode = legacyMode === "host" || legacyMode === "managed" || legacyMode === "isolated" ? legacyMode : "isolated";
+  const proxyModeRaw = raw.proxyMode ?? (raw.proxy ? "env" : "off");
+  const proxyMode: ProxyMode =
+    proxyModeRaw === "off" || proxyModeRaw === "env" || proxyModeRaw === "transparent" || proxyModeRaw === "both"
+      ? proxyModeRaw
+      : raw.proxy
+        ? "env"
+        : "off";
+  const rules = (Array.isArray(raw.rules) ? raw.rules : [])
+    .filter((r): r is NetworkRule => Boolean(r) && (r.action === "allow" || r.action === "deny"))
+    .map((r) => ({
+      action: r.action,
+      cidr: r.cidr?.trim() || undefined,
+      port: r.port === "" || r.port === undefined || r.port === null ? undefined : r.port,
+      protocol: r.protocol ?? "any",
+      comment: r.comment?.trim() || undefined,
+    }));
+  const ports: PortForward[] = (Array.isArray(raw.ports) ? raw.ports : [])
+    .map((p) => ({
+      host: Number(p.host),
+      guest: Number(p.guest),
+      protocol: (p.protocol === "udp" ? "udp" : "tcp") as "tcp" | "udp",
+      hostAddress: p.hostAddress?.trim() || undefined,
+    }))
+    .filter((p) => Number.isInteger(p.host) && p.host > 0 && p.host <= 65535 && Number.isInteger(p.guest) && p.guest > 0 && p.guest <= 65535);
+  return {
+    enabled: mode !== "isolated",
+    mode,
+    proxy: raw.proxy?.trim() || undefined,
+    proxyMode,
+    dns: normalizeDnsConfig(raw.dns),
+    rules,
+    ports,
+    staticIp: raw.staticIp?.trim() || undefined,
+    staticMac: raw.staticMac?.trim() || undefined,
+    incoming: raw.incoming === "allow" ? "allow" : "deny",
+  };
+}
+
+export function normalizeLandlockConfig(
+  input?: (Partial<Omit<LandlockConfig, "network">> & { network?: Partial<LandlockNetworkConfig> }) | null,
+): LandlockConfig {
+  const raw = input ?? {};
+  const network = raw.network ?? {};
+  const portList = (values: unknown): number[] => {
+    if (!Array.isArray(values)) return [];
+    return [...new Set(values.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n <= 65535))].sort(
+      (a, b) => a - b,
+    );
+  };
+  return {
+    enabled: raw.enabled ?? false,
+    mode: raw.mode === "allowlist" ? "allowlist" : "denylist",
+    allow: (raw.allow ?? []).map((s) => String(s).trim()).filter(Boolean),
+    deny:
+      raw.deny !== undefined
+        ? (raw.deny ?? []).map((s) => String(s).trim()).filter(Boolean)
+        : ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"],
+    access: raw.access === "read" || raw.access === "write" || raw.access === "full" ? raw.access : "full",
+    network: {
+      enabled: network.enabled ?? false,
+      connectPorts: portList(network.connectPorts),
+      bindPorts: portList(network.bindPorts),
+    },
+  };
+}
+
+export function normalizeSecurityConfig(input?: SecurityInput | null): SecurityConfig {
+  const raw = input ?? {};
+  return {
+    seccomp: raw.seccomp ?? true,
+    seccompMode: raw.seccompMode === "allowlist" ? "allowlist" : "deny",
+    disableUserns: raw.disableUserns ?? false,
+    dropCaps: raw.dropCaps ?? true,
+    landlock: normalizeLandlockConfig(raw.landlock),
+  };
+}
+
+export function normalizeLimitsConfig(input?: LimitsConfig | null): LimitsConfig {
+  const raw = input ?? {};
+  const pos = (v: unknown): number | undefined => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
+  const nonNeg = (v: unknown): number | undefined => {
+    if (v === undefined || v === null || v === "") return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
+  const weight = (v: unknown): number | undefined => {
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 1 && n <= 10000 ? n : undefined;
+  };
+  const out: LimitsConfig = {
+    memoryMb: pos(raw.memoryMb),
+    pidsMax: pos(raw.pidsMax),
+    cpuPercent: pos(raw.cpuPercent),
+    processMemoryMb: pos(raw.processMemoryMb),
+    memoryHighMb: pos(raw.memoryHighMb),
+    memorySwapMaxMb: nonNeg(raw.memorySwapMaxMb),
+    cpuWeight: weight(raw.cpuWeight),
+    ioWeight: weight(raw.ioWeight),
+    ioMax: raw.ioMax?.trim() || undefined,
+    cpusetCpus: raw.cpusetCpus?.trim() || undefined,
+    cpusetMems: raw.cpusetMems?.trim() || undefined,
+  };
+  return out;
+}
+
 export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
   const now = new Date().toISOString();
+  const mode: NetworkMode = input.networkMode ?? (input.networkEnabled ? "managed" : "isolated");
   return {
     name: input.name,
     description: input.description ?? "",
@@ -265,11 +523,18 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
       roPaths: [],
       tmpfs: [],
     },
-    network: {
-      enabled: input.networkEnabled ?? false,
+    network: normalizeNetworkConfig({
+      mode,
+      enabled: mode !== "isolated",
       proxy: input.proxy,
-      ports: [],
-    },
+      proxyMode: input.proxyMode,
+      dns: input.dns,
+      rules: input.rules,
+      ports: input.ports,
+      staticIp: input.staticIp,
+      staticMac: input.staticMac,
+      incoming: input.incoming,
+    }),
     gui: {
       enabled: input.gui?.enabled ?? true,
       wayland: input.gui?.wayland ?? true,
@@ -278,16 +543,8 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
       gpu: input.gui?.gpu ?? true,
       dbus: input.gui?.dbus ?? true,
     },
-    security: {
-      seccomp: input.security?.seccomp ?? true,
-      disableUserns: input.security?.disableUserns ?? false,
-      dropCaps: input.security?.dropCaps ?? true,
-    },
-    limits: {
-      memoryMb: input.limits?.memoryMb,
-      pidsMax: input.limits?.pidsMax,
-      cpuPercent: input.limits?.cpuPercent,
-    },
+    security: normalizeSecurityConfig(input.security),
+    limits: normalizeLimitsConfig(input.limits),
     audit: input.audit ?? true,
     trace: input.trace ?? false,
     env: input.env ?? {},
@@ -299,14 +556,20 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
 /** Fill in fields missing from older config files on disk. */
 export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
   const defaults = createDefaultBoxConfig({ name: config.name });
+  const rawNet = (config.network ?? {}) as Partial<NetworkConfig> & { enabled?: boolean };
+  const legacyNetMode: NetworkMode = rawNet.mode ?? (rawNet.enabled ? "host" : "isolated");
   return {
     ...defaults,
     ...config,
     filesystem: { ...defaults.filesystem, ...(config.filesystem ?? {}) },
-    network: { ...defaults.network, ...(config.network ?? {}) },
+    network: normalizeNetworkConfig({
+      ...defaults.network,
+      ...rawNet,
+      mode: legacyNetMode,
+    }),
     gui: { ...defaults.gui, ...(config.gui ?? {}) },
-    security: { ...defaults.security, ...(config.security ?? {}) },
-    limits: { ...defaults.limits, ...(config.limits ?? {}) },
+    security: normalizeSecurityConfig({ ...defaults.security, ...(config.security ?? {}) }),
+    limits: normalizeLimitsConfig({ ...defaults.limits, ...(config.limits ?? {}) }),
     env: { ...(config.env ?? {}) },
   };
 }

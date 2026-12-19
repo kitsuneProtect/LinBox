@@ -10,14 +10,25 @@ import {
   appendFileSync,
   statSync,
   readdirSync,
+  unlinkSync,
+  chmodSync,
 } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import type { BoxConfig, ExecResult, LogsResult } from "@sandbox/shared";
+import type { BoxConfig, ExecResult, LogsResult, NetworkStatus } from "@sandbox/shared";
 import { boxPaths, dataDir } from "./paths";
 import { readConfig, readRuntime, writeRuntime, RpcError } from "./store";
 import { buildSeccompFilter } from "./seccomp";
 import { joinCgroup, joinCgroupTree, killCgroup, removeCgroup, setupCgroup } from "./cgroup";
+import { startDnsServer, stopDnsServer, getDnsStats } from "./dns";
+import {
+  buildNftRuleset,
+  buildPastaArgs,
+  deriveNetworkIdentity,
+  resolvConfContent,
+  resolveProxyForNetns,
+  validateNetworkConfig,
+} from "./netns";
 
 const children = new Map<string, ChildProcess>();
 
@@ -134,6 +145,129 @@ export function ensureAuditLib(): string | null {
   }
 }
 
+export function ensureTransProxyBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-transproxy.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-transproxy", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+export function ensureLauncherBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-launcher.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-launcher", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+function expandLandlockPath(input: string): string {
+  const raw = input.trim();
+  if (raw === "~") return homePath();
+  if (raw.startsWith("~/")) return path.join(homePath(), raw.slice(2));
+  if (path.isAbsolute(raw)) return raw;
+  return path.join(homePath(), raw);
+}
+
+function ensureLandlockConfig(name: string, config: BoxConfig): string {
+  const p = boxPaths(name, config.storagePath);
+  ensureDir(p.root);
+  const file = path.join(p.root, "landlock.conf");
+  const ll = config.security.landlock;
+  const lines: string[] = [];
+  lines.push(`mode ${ll.mode}`);
+  lines.push(`access ${ll.access}`);
+  for (const item of ll.allow) {
+    const expanded = expandLandlockPath(item);
+    if (expanded && !expanded.includes("\n")) lines.push(`allow ${expanded}`);
+  }
+  for (const item of ll.deny) {
+    const expanded = expandLandlockPath(item);
+    if (expanded && !expanded.includes("\n")) lines.push(`deny ${expanded}`);
+  }
+  lines.push(`net_restrict ${ll.network.enabled ? 1 : 0}`);
+  if (ll.network.enabled) {
+    for (const port of ll.network.connectPorts) lines.push(`net_connect ${port}`);
+    for (const port of ll.network.bindPorts) lines.push(`net_bind ${port}`);
+  }
+  writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return file;
+}
+
+function needsLauncher(config: BoxConfig): boolean {
+  return Boolean(config.security.landlock.enabled || (config.limits.processMemoryMb && config.limits.processMemoryMb > 0));
+}
+
+function launcherArgs(config: BoxConfig): string[] {
+  if (!needsLauncher(config)) return [];
+  const out = ["/tmp/.sandbox-launcher"];
+  if (config.limits.processMemoryMb && config.limits.processMemoryMb > 0) {
+    out.push("--mem-mb", String(Math.floor(config.limits.processMemoryMb)));
+  }
+  if (config.security.landlock.enabled) out.push("--landlock", "/tmp/.sandbox-landlock.conf");
+  out.push("--");
+  return out;
+}
+
+function findPasta(): string | null {
+  const override = process.env.SANDBOX_PASTA;
+  if (override && existsSync(override)) return override;
+  for (const candidate of ["/usr/bin/pasta", "/usr/local/bin/pasta"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  try {
+    return Bun.which("pasta") || null;
+  } catch {
+    return null;
+  }
+}
+
+function managedPaths(name: string, config: BoxConfig) {
+  const p = boxPaths(name, config.storagePath);
+  return {
+    root: p.root,
+    netnsJson: path.join(p.root, "netns.json"),
+    pidFile: path.join(p.root, "netns.pid"),
+    dnsSock: path.join(p.root, "dns.sock"),
+    resolv: path.join(p.root, "resolv.conf"),
+  };
+}
+
+function cleanupManagedFiles(name: string, config?: BoxConfig): void {
+  const storagePath = config?.storagePath ?? readConfig(name)?.storagePath;
+  const p = boxPaths(name, storagePath);
+  for (const file of ["netns.json", "netns.pid", "dns.sock", "resolv.conf"]) {
+    try {
+      unlinkSync(path.join(p.root, file));
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function auditLogPath(name: string, config: BoxConfig): string {
   const p = boxPaths(name, config.storagePath);
   ensureDir(p.root);
@@ -159,7 +293,7 @@ function auditPrefix(config: BoxConfig): string[] {
   return out;
 }
 
-function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo()): Record<string, string> {
+function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnvUrl?: string): Record<string, string> {
   const env: Record<string, string> = {
     HOME: homePath(),
     USER: userName(),
@@ -179,8 +313,9 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo()): Record<
     if (config.gui.dbus && gui.dbus) env.DBUS_SESSION_BUS_ADDRESS = gui.dbus.address;
   }
   Object.assign(env, config.env);
-  if (config.network.proxy) {
-    const proxy = config.network.proxy;
+  const proxyMode = config.network.proxyMode;
+  if (config.network.proxy && (proxyMode === "env" || proxyMode === "both")) {
+    const proxy = proxyEnvUrl ?? config.network.proxy;
     for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
       env[key] = proxy;
     }
@@ -192,7 +327,7 @@ function ensureSeccompFile(name: string, config: BoxConfig): string {
   const p = boxPaths(name, config.storagePath);
   ensureDir(p.root);
   const file = path.join(p.root, "seccomp.bpf");
-  const bytes = buildSeccompFilter(config.security.disableUserns);
+  const bytes = buildSeccompFilter(config.security.disableUserns, config.security.seccompMode === "allowlist");
   let current: Uint8Array | null = null;
   try {
     current = readFileSync(file);
@@ -205,17 +340,23 @@ function ensureSeccompFile(name: string, config: BoxConfig): string {
   return file;
 }
 
-function buildBwrapArgs(config: BoxConfig, commandOverride?: string, seccompFd?: number): string[] {
+function buildBwrapArgs(
+  config: BoxConfig,
+  commandOverride?: string,
+  seccompFd?: number,
+  opts?: { proxyEnvUrl?: string },
+): string[] {
   const name = config.name;
   const p = boxPaths(name, config.storagePath);
   ensureDir(p.root);
   ensureDir(p.upper);
   ensureDir(p.work);
   const gui = getGuiHostInfo();
+  const netMode = config.network.mode;
 
   const args: string[] = ["--unshare-all", "--unshare-user", "--hostname", config.hostname || name, "--clearenv"];
 
-  if (config.network.enabled) {
+  if (netMode === "host" || netMode === "managed") {
     args.push("--share-net");
   }
 
@@ -228,6 +369,14 @@ function buildBwrapArgs(config: BoxConfig, commandOverride?: string, seccompFd?:
 
   // Read-only host root first, then selective writable overlays.
   args.push("--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp");
+
+  if (netMode === "managed") {
+    const resolv = path.join(p.root, "resolv.conf");
+    writeFileSync(resolv, resolvConfContent());
+    args.push("--ro-bind", resolv, "/etc/resolv.conf");
+    // Prevent glibc's systemd-resolved NSS module from bypassing the box DNS policy.
+    if (existsSync("/run/systemd/resolve")) args.push("--tmpfs", "/run/systemd/resolve");
+  }
 
   // Never expose the host runtime directory wholesale; bind only explicitly allowed sockets below.
   if (gui.runtimeDir) {
@@ -321,7 +470,17 @@ function buildBwrapArgs(config: BoxConfig, commandOverride?: string, seccompFd?:
     }
   }
 
-  for (const [key, value] of Object.entries(boxEnv(config, gui))) {
+  if (needsLauncher(config)) {
+    const launcher = ensureLauncherBin();
+    if (!launcher) throw new RpcError("LAUNCHER_FAILED", "Failed to build sandbox-launcher helper (gcc is required)");
+    args.push("--ro-bind", launcher, "/tmp/.sandbox-launcher");
+    if (config.security.landlock.enabled) {
+      const conf = ensureLandlockConfig(name, config);
+      args.push("--ro-bind", conf, "/tmp/.sandbox-landlock.conf");
+    }
+  }
+
+  for (const [key, value] of Object.entries(boxEnv(config, gui, opts?.proxyEnvUrl))) {
     args.push("--setenv", key, value);
   }
   if (shimLib) {
@@ -342,14 +501,251 @@ function buildBwrapArgs(config: BoxConfig, commandOverride?: string, seccompFd?:
   args.push("--chdir", config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath());
 
   const command = commandOverride ?? config.command;
-  args.push("--", "/bin/sh", "-c", command);
+  args.push("--", ...launcherArgs(config), "/bin/sh", "-c", command);
   return args;
 }
 
-export function startBox(name: string, config: BoxConfig, commandOverride?: string) {
+interface PreparedManagedNetwork {
+  pasta: string;
+  pastaArgs: string[];
+  agentConfigPath: string;
+  pidFile: string;
+  dnsSock: string;
+  identity: ReturnType<typeof deriveNetworkIdentity>;
+  proxyEnvUrl?: string;
+}
+
+async function prepareManagedNetwork(
+  name: string,
+  config: BoxConfig,
+  commandOverride: string | undefined,
+  forExec: boolean,
+): Promise<PreparedManagedNetwork> {
+  try {
+    validateNetworkConfig(config.network);
+  } catch (error) {
+    throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
+  }
+  const pasta = findPasta();
+  if (!pasta) {
+    throw new RpcError("NETWORK_BACKEND_MISSING", "Managed network mode requires pasta (install the passt package)");
+  }
+  const p = boxPaths(name, config.storagePath);
+  ensureDir(p.root);
+  const paths = managedPaths(name, config);
+  const identity = deriveNetworkIdentity(name, config.network);
+  let resolvedProxy;
+  try {
+    resolvedProxy = await resolveProxyForNetns(config.network, identity);
+  } catch (error) {
+    throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
+  }
+  const transparent = Boolean(
+    resolvedProxy && (config.network.proxyMode === "transparent" || config.network.proxyMode === "both"),
+  );
+  const transPort = transparent ? 9040 : undefined;
+  const proxyInfo = resolvedProxy
+    ? { connectHost: resolvedProxy.connectHost, port: resolvedProxy.parsed.port, kind: resolvedProxy.parsed.kind }
+    : null;
+  let nftRuleset: string;
+  try {
+    nftRuleset = buildNftRuleset(config.network, identity, proxyInfo, transPort);
+  } catch (error) {
+    throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
+  }
+  writeFileSync(paths.resolv, resolvConfContent());
+  const bwrapArgs = buildBwrapArgs(config, commandOverride, config.security.seccomp ? 3 : undefined, {
+    proxyEnvUrl: resolvedProxy?.envUrl,
+  });
+  let transProxyBin: string | null = null;
+  if (transparent) {
+    transProxyBin = ensureTransProxyBin();
+    if (!transProxyBin) {
+      throw new RpcError("NETWORK_HELPER", "Failed to build sandbox-transproxy helper (gcc is required)");
+    }
+  }
+  try {
+    await startDnsServer(name, config.network.dns, paths.dnsSock);
+  } catch (error) {
+    throw new RpcError("NETWORK_START_FAILED", `Failed to start DNS relay: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const agentScript = fileURLToPath(new URL("./netns-agent.ts", import.meta.url));
+  const agentCommand = [process.execPath, "run", agentScript, "--config", paths.netnsJson];
+  const pastaArgs = buildPastaArgs(config.network, identity, agentCommand);
+  const agentConfig = {
+    bwrapBin: "bwrap",
+    bwrapArgs,
+    seccompFile: config.security.seccomp ? ensureSeccompFile(name, config) : undefined,
+    pidFile: forExec ? undefined : paths.pidFile,
+    nftRuleset,
+    dns: { socketPath: paths.dnsSock, enabled: config.network.dns.enabled },
+    transProxy:
+      transparent && resolvedProxy && transProxyBin && transPort
+        ? {
+            bin: transProxyBin,
+            listenPort: transPort,
+            proxyKind: resolvedProxy.parsed.kind,
+            proxyHost: resolvedProxy.connectHost,
+            proxyPort: resolvedProxy.parsed.port,
+            proxyUser: resolvedProxy.parsed.username,
+            proxyPass: resolvedProxy.parsed.password,
+            rules: config.network.rules.map((r) => ({
+              action: r.action,
+              cidr: r.cidr,
+              port: r.port === undefined ? undefined : String(r.port),
+              protocol: r.protocol ?? "any",
+            })),
+          }
+        : undefined,
+  };
+  writeFileSync(paths.netnsJson, JSON.stringify(agentConfig, null, 2), { mode: 0o600 });
+  try {
+    chmodSync(paths.netnsJson, 0o600);
+  } catch {
+    /* ignore */
+  }
+  try {
+    unlinkSync(paths.pidFile);
+  } catch {
+    /* ignore */
+  }
+  return {
+    pasta,
+    pastaArgs,
+    agentConfigPath: paths.netnsJson,
+    pidFile: paths.pidFile,
+    dnsSock: paths.dnsSock,
+    identity,
+    proxyEnvUrl: resolvedProxy?.envUrl,
+  };
+}
+
+async function startManagedBox(name: string, config: BoxConfig, commandOverride?: string) {
+  const p = boxPaths(name, config.storagePath);
+  ensureDir(p.root);
+  const startedAt = new Date().toISOString();
+  const command = commandOverride ?? config.command;
+  appendFileSync(p.log, `\n=== ${startedAt} start: ${command} ===\n`);
+  let prep: PreparedManagedNetwork;
+  try {
+    prep = await prepareManagedNetwork(name, config, commandOverride, false);
+  } catch (error) {
+    cleanupManagedFiles(name, config);
+    throw error;
+  }
+  const logFd = openSync(p.log, "a");
+  let child: ChildProcess;
+  try {
+    child = spawn(prep.pasta, prep.pastaArgs, {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: { ...process.env },
+    });
+  } finally {
+    closeSync(logFd);
+  }
+  if (!child.pid) {
+    await stopDnsServer(name);
+    cleanupManagedFiles(name, config);
+    throw new RpcError("SPAWN_FAILED", "Failed to spawn pasta");
+  }
+  let exited = false;
+  let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  let ready = false;
+  let finalized = false;
+  const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (finalized) return;
+    finalized = true;
+    children.delete(name);
+    const prev = readRuntime(name);
+    if (prev.netPid === child.pid || prev.pid === bwrapPid) {
+      killCgroup(prev.cgroup);
+      if (prev.cgroup) {
+        const cg = prev.cgroup;
+        setTimeout(() => removeCgroup(cg), 200);
+      }
+      void stopDnsServer(name);
+      cleanupManagedFiles(name, config);
+      writeRuntime(name, {
+        ...prev,
+        status: "exited",
+        pid: undefined,
+        netPid: undefined,
+        netBackend: undefined,
+        netProxyUrl: undefined,
+        exitedAt: prev.exitedAt ?? new Date().toISOString(),
+        exitCode: prev.exitCode ?? code ?? (signal ? 128 : null),
+        cgroup: undefined,
+      });
+    }
+  };
+  child.on("exit", (code, signal) => {
+    exited = true;
+    exitInfo = { code, signal };
+    if (ready) finalize(code, signal);
+  });
+  let bwrapPid: number | undefined;
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    if (existsSync(prep.pidFile)) {
+      const n = Number(readFileSync(prep.pidFile, "utf8").trim());
+      if (Number.isFinite(n) && n > 0) {
+        bwrapPid = n;
+        break;
+      }
+    }
+    if (exited) break;
+    await Bun.sleep(25);
+  }
+  if (!bwrapPid) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+    await stopDnsServer(name);
+    cleanupManagedFiles(name, config);
+    let tail = "";
+    try {
+      tail = readFileSync(p.log, "utf8").split("\n").slice(-10).join("\n");
+    } catch {
+      /* ignore */
+    }
+    throw new RpcError("NETWORK_START_FAILED", `Managed network failed to start${tail ? `:\n${tail}` : ""}`);
+  }
+  const cgroup = setupCgroup(name, bwrapPid, config.limits);
+  children.set(name, child);
+  writeRuntime(name, {
+    status: "running",
+    pid: bwrapPid,
+    netPid: child.pid,
+    netBackend: "pasta",
+    netProxyUrl: prep.proxyEnvUrl,
+    startedAt,
+    command,
+    cgroup,
+  });
+  ready = true;
+  const pendingExit = exitInfo as { code: number | null; signal: NodeJS.Signals | null } | null;
+  if (pendingExit) finalize(pendingExit.code, pendingExit.signal);
+  child.on("error", (err) => {
+    appendFileSync(p.log, `network spawn error: ${String(err)}\n`);
+  });
+  child.unref();
+  return { pid: bwrapPid, startedAt, command };
+}
+
+export async function startBox(name: string, config: BoxConfig, commandOverride?: string) {
   const current = readRuntime(name);
   if (current.status === "running" && current.pid) {
     throw new RpcError("ALREADY_RUNNING", `Box "${name}" is already running (pid ${current.pid})`);
+  }
+  if (config.network.mode === "managed") {
+    return startManagedBox(name, config, commandOverride);
   }
   const p = boxPaths(name, config.storagePath);
   ensureDir(p.root);
@@ -406,37 +802,63 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     throw new RpcError("NOT_RUNNING", `Box "${name}" is not running`);
   }
   const pid = runtime.pid;
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
+  const netPid = runtime.netPid;
+  const groupPid = netPid ?? pid;
+  const sendSignal = (sig: NodeJS.Signals) => {
     try {
-      process.kill(pid, "SIGTERM");
+      process.kill(-groupPid, sig);
     } catch {
-      /* already gone */
+      try {
+        process.kill(groupPid, sig);
+      } catch {
+        /* already gone */
+      }
     }
-  }
+    if (pid !== groupPid) {
+      try {
+        process.kill(pid, sig);
+      } catch {
+        /* already gone */
+      }
+    }
+  };
+  sendSignal("SIGTERM");
+  const isAlive = (p?: number) => {
+    if (!p) return false;
+    try {
+      process.kill(p, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      break;
-    }
+    if (!isAlive(pid) && !isAlive(netPid)) break;
     await Bun.sleep(100);
   }
-  try {
-    process.kill(pid, 0);
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    /* gone */
-  }
+  if (isAlive(pid) || isAlive(netPid)) sendSignal("SIGKILL");
   killCgroup(runtime.cgroup);
+  if (runtime.netBackend === "pasta" || netPid) {
+    await stopDnsServer(name);
+    cleanupManagedFiles(name);
+  }
   const next = readRuntime(name);
   if (next.cgroup) {
     await Bun.sleep(150);
     removeCgroup(next.cgroup);
   }
-  writeRuntime(name, { ...next, status: "exited", exitedAt: new Date().toISOString(), exitCode: null, cgroup: undefined });
+  writeRuntime(name, {
+    ...next,
+    status: "exited",
+    pid: undefined,
+    netPid: undefined,
+    netBackend: undefined,
+    netProxyUrl: undefined,
+    exitedAt: new Date().toISOString(),
+    exitCode: null,
+    cgroup: undefined,
+  });
   return { stopped: true };
 }
 
@@ -501,12 +923,90 @@ function runCollect(
   });
 }
 
+async function execManagedBox(
+  config: BoxConfig,
+  command: string,
+  timeoutMs: number,
+  env: Record<string, string>,
+): Promise<ExecResult> {
+  const name = config.name;
+  let prep: PreparedManagedNetwork;
+  try {
+    prep = await prepareManagedNetwork(name, config, command, true);
+  } catch (error) {
+    cleanupManagedFiles(name, config);
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: error instanceof Error ? error.message : String(error),
+      timedOut: false,
+    };
+  }
+  return await new Promise<ExecResult>((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(prep.pasta, prep.pastaArgs, {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...env },
+      });
+    } catch (error) {
+      void stopDnsServer(name).finally(() => {
+        cleanupManagedFiles(name, config);
+        resolve({ exitCode: null, stdout: "", stderr: String(error), timedOut: false });
+      });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = async () => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      await stopDnsServer(name);
+      cleanupManagedFiles(name, config);
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+      }
+    }, timeoutMs);
+    child.stdout?.on("data", (d) => {
+      stdout += String(d);
+      if (stdout.length > 1024 * 1024) stdout = stdout.slice(-1024 * 1024);
+    });
+    child.stderr?.on("data", (d) => {
+      stderr += String(d);
+      if (stderr.length > 1024 * 1024) stderr = stderr.slice(-1024 * 1024);
+    });
+    child.on("error", (err) => {
+      void cleanup().then(() => resolve({ exitCode: null, stdout, stderr: stderr + String(err), timedOut }));
+    });
+    child.on("close", (code) => {
+      void cleanup().then(() => resolve({ exitCode: code, stdout, stderr, timedOut }));
+    });
+  });
+}
+
 export async function execBox(
   config: BoxConfig,
   command: string,
   timeoutMs = 30000,
   env: Record<string, string> = {},
 ): Promise<ExecResult> {
+  if (config.network.mode === "managed") {
+    return execManagedBox(config, command, timeoutMs, env);
+  }
   const seccompFd = config.security.seccomp ? openSync(ensureSeccompFile(config.name, config), "r") : undefined;
   const args = buildBwrapArgs(config, command, seccompFd !== undefined ? 3 : undefined);
   try {
@@ -561,6 +1061,19 @@ export function findDescendantPid(rootPid: number): number | null {
   return fallback;
 }
 
+function sandboxInnerCommand(config: BoxConfig, command: string): string[] {
+  const commandPart = [...launcherArgs(config), ...auditPrefix(config), "/bin/sh", "-c", command];
+  if (!config.security.seccomp) return commandPart;
+  return [
+    existsSync("/usr/bin/setpriv") ? "/usr/bin/setpriv" : "setpriv",
+    "--no-new-privs",
+    "--seccomp-filter",
+    "/tmp/.sandbox-seccomp.bpf",
+    "--",
+    ...commandPart,
+  ];
+}
+
 /**
  * Run a command inside an already running sandbox by joining its namespaces
  * (mount, uts, ipc, net, pid, user) via nsenter.
@@ -582,19 +1095,7 @@ export async function execInRunningBox(
     };
   }
   const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath();
-  const inner: string[] = config.security.seccomp
-    ? [
-        existsSync("/usr/bin/setpriv") ? "/usr/bin/setpriv" : "setpriv",
-        "--no-new-privs",
-        "--seccomp-filter",
-        "/tmp/.sandbox-seccomp.bpf",
-        "--",
-        ...auditPrefix(config),
-        "/bin/sh",
-        "-c",
-        command,
-      ]
-    : [...auditPrefix(config), "/bin/sh", "-c", command];
+  const inner = sandboxInnerCommand(config, command);
   const args = [
     "-t",
     String(target),
@@ -602,14 +1103,14 @@ export async function execInRunningBox(
     "-m",
     "-u",
     "-i",
-    ...(config.network.enabled ? [] : ["-n"]),
+    ...(config.network.mode === "host" ? [] : ["-n"]),
     "-p",
     "--preserve-credentials",
     `--wd=${cwd}`,
     "--",
     ...inner,
   ];
-  return runCollect("nsenter", args, boxEnv(config), timeoutMs, [], cgroupDir);
+  return runCollect("nsenter", args, boxEnv(config, undefined, readRuntime(config.name).netProxyUrl), timeoutMs, [], cgroupDir);
 }
 
 export interface SpawnInBoxResult {
@@ -623,10 +1124,10 @@ export interface SpawnInBoxResult {
  * with that command when stopped). Output goes to the box log and the call
  * returns immediately, so long-running GUI apps are not killed by a timeout.
  */
-export function spawnInBox(name: string, config: BoxConfig, command: string): SpawnInBoxResult {
+export async function spawnInBox(name: string, config: BoxConfig, command: string): Promise<SpawnInBoxResult> {
   const runtime = readRuntime(name);
   if (runtime.status !== "running" || !runtime.pid) {
-    const started = startBox(name, config, command);
+    const started = await startBox(name, config, command);
     return { mode: "started", pid: started.pid, startedAt: started.startedAt };
   }
   const target = findDescendantPid(runtime.pid);
@@ -636,19 +1137,7 @@ export function spawnInBox(name: string, config: BoxConfig, command: string): Sp
   const startedAt = new Date().toISOString();
   appendFileSync(p.log, `\n=== ${startedAt} exec: ${command} ===\n`);
   const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath();
-  const inner: string[] = config.security.seccomp
-    ? [
-        existsSync("/usr/bin/setpriv") ? "/usr/bin/setpriv" : "setpriv",
-        "--no-new-privs",
-        "--seccomp-filter",
-        "/tmp/.sandbox-seccomp.bpf",
-        "--",
-        ...auditPrefix(config),
-        "/bin/sh",
-        "-c",
-        command,
-      ]
-    : [...auditPrefix(config), "/bin/sh", "-c", command];
+  const inner = sandboxInnerCommand(config, command);
   const args = [
     "-t",
     String(target),
@@ -656,7 +1145,7 @@ export function spawnInBox(name: string, config: BoxConfig, command: string): Sp
     "-m",
     "-u",
     "-i",
-    ...(config.network.enabled ? [] : ["-n"]),
+    ...(config.network.mode === "host" ? [] : ["-n"]),
     "-p",
     "--preserve-credentials",
     `--wd=${cwd}`,
@@ -669,7 +1158,7 @@ export function spawnInBox(name: string, config: BoxConfig, command: string): Sp
     child = spawn("nsenter", args, {
       detached: true,
       stdio: ["ignore", logFd, logFd],
-      env: boxEnv(config),
+      env: boxEnv(config, undefined, runtime.netProxyUrl),
     });
   } finally {
     closeSync(logFd);
@@ -722,7 +1211,7 @@ export async function runInBox(
     );
     return { mode: "executed", ...res };
   }
-  const started = startBox(name, config, command);
+  const started = await startBox(name, config, command);
   return {
     mode: "started",
     pid: started.pid,
@@ -732,6 +1221,49 @@ export async function runInBox(
     stderr: "",
     timedOut: false,
   };
+}
+
+export function networkStatus(config: BoxConfig): NetworkStatus {
+  const runtime = readRuntime(config.name);
+  const status: NetworkStatus = {
+    name: config.name,
+    mode: config.network.mode,
+    running: runtime.status === "running",
+    backend: config.network.mode === "managed" ? "pasta" : null,
+    proxyMode: config.network.proxyMode,
+    proxy: config.network.proxy,
+    dns: config.network.dns,
+    rules: config.network.rules,
+    ports: config.network.ports,
+  };
+  if (config.network.mode === "managed") {
+    try {
+      const identity = deriveNetworkIdentity(config.name, config.network);
+      status.identity = {
+        ipWithPrefix: identity.ipWithPrefix,
+        ip: identity.ip,
+        gateway: identity.gateway,
+        mac: identity.mac,
+      };
+    } catch {
+      /* invalid config is reported on start */
+    }
+    status.dnsStats = getDnsStats(config.name);
+    if (runtime.status === "running" && runtime.pid) {
+      const parts: string[] = [];
+      for (const table of ["inet sandbox", "ip sandbox_nat"]) {
+        const res = spawnSync(
+          "nsenter",
+          ["-t", String(runtime.pid), "-U", "-n", "--preserve-credentials", "--", "nft", "list", "table", ...table.split(" ")],
+          { encoding: "utf8", timeout: 2000 },
+        );
+        if (res.status === 0 && res.stdout) parts.push(res.stdout.trimEnd());
+        else if (res.stderr && parts.length === 0) parts.push(res.stderr.trim());
+      }
+      if (parts.length > 0) status.nft = parts.join("\n\n") + "\n";
+    }
+  }
+  return status;
 }
 
 export function upperSize(name: string): number {

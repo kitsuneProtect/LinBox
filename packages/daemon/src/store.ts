@@ -4,15 +4,30 @@ import {
   createDefaultBoxConfig,
   isValidBoxName,
   normalizeBoxConfig,
+  normalizeLimitsConfig,
+  normalizeNetworkConfig,
+  normalizeSecurityConfig,
   type BoxConfig,
   type BoxInfo,
   type BoxRuntime,
   type CreateBoxInput,
 } from "@sandbox/shared";
 import { boxConfigPath, boxPaths, boxesConfigDir, boxesDataDir, resolveStoragePath } from "./paths";
+import { validateNetworkConfig } from "./netns";
 
 function ensureDir(dir: string) {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+}
+
+function validateSecurityConfig(sec: BoxConfig["security"]): void {
+  if (sec.landlock.enabled && sec.landlock.mode === "allowlist" && sec.landlock.allow.length === 0) {
+    throw new RpcError("INVALID_ARGUMENT", "Landlock allowlist mode requires at least one allow path");
+  }
+  if (sec.landlock.enabled && sec.landlock.network.enabled) {
+    for (const port of sec.landlock.network.connectPorts) {
+      if (port < 1 || port > 65535) throw new RpcError("INVALID_ARGUMENT", `Invalid Landlock connect port: ${port}`);
+    }
+  }
 }
 
 function forceRemoveTree(root: string): void {
@@ -100,6 +115,13 @@ export function createBox(input: CreateBoxInput): BoxConfig {
   }
   const config = createDefaultBoxConfig(input);
   try {
+    validateNetworkConfig(config.network);
+    validateSecurityConfig(config.security);
+  } catch (error) {
+    if (error instanceof RpcError) throw error;
+    throw new RpcError("INVALID_ARGUMENT", error instanceof Error ? error.message : String(error));
+  }
+  try {
     config.storagePath = resolveStoragePath(config.storagePath);
   } catch (error) {
     throw new RpcError("INVALID_PATH", error instanceof Error ? error.message : String(error));
@@ -156,26 +178,43 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     }
   }
   const { storagePath: _ignoredStoragePath, ...restPatch } = patch;
+  const nextSecurity = patch.security
+    ? normalizeSecurityConfig({
+        ...current.security,
+        ...patch.security,
+        landlock: patch.security.landlock
+          ? {
+              ...current.security.landlock,
+              ...patch.security.landlock,
+              network: {
+                ...current.security.landlock.network,
+                ...(patch.security.landlock.network ?? {}),
+              },
+            }
+          : current.security.landlock,
+      })
+    : current.security;
   const next: BoxConfig = {
     ...current,
     ...restPatch,
     storagePath: nextStorage,
     name: current.name,
     filesystem: { ...current.filesystem, ...(patch.filesystem ?? {}) },
-    network: { ...current.network, ...(patch.network ?? {}) },
+    network: normalizeNetworkConfig({ ...current.network, ...(patch.network ?? {}) }),
     gui: { ...current.gui, ...(patch.gui ?? {}) },
-    security: { ...current.security, ...(patch.security ?? {}) },
-    limits: patch.limits
-      ? {
-          memoryMb: patch.limits.memoryMb,
-          pidsMax: patch.limits.pidsMax,
-          cpuPercent: patch.limits.cpuPercent,
-        }
-      : current.limits,
+    security: nextSecurity,
+    limits: patch.limits ? normalizeLimitsConfig(patch.limits) : current.limits,
     env: { ...current.env, ...(patch.env ?? {}) },
     createdAt: current.createdAt,
     updatedAt: new Date().toISOString(),
   };
+  try {
+    validateNetworkConfig(next.network);
+    validateSecurityConfig(next.security);
+  } catch (error) {
+    if (error instanceof RpcError) throw error;
+    throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
+  }
   writeConfig(next);
   return next;
 }
@@ -185,8 +224,18 @@ export function deleteBox(name: string, purge = true): void {
   if (!config) throw new RpcError("NOT_FOUND", `Box "${name}" not found`);
   const runtime = readRuntime(name);
   if (runtime.status === "running" && runtime.pid) {
+    const target = runtime.netPid ?? runtime.pid;
     try {
-      process.kill(-runtime.pid, "SIGTERM");
+      process.kill(-target, "SIGTERM");
+    } catch {
+      try {
+        process.kill(target, "SIGTERM");
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      process.kill(runtime.pid, "SIGTERM");
     } catch {
       /* ignore */
     }

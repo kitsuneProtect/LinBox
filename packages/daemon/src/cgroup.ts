@@ -44,7 +44,15 @@ export function hasLimits(limits: LimitsConfig | undefined): boolean {
   return Boolean(
     (limits.memoryMb && limits.memoryMb > 0) ||
       (limits.pidsMax && limits.pidsMax > 0) ||
-      (limits.cpuPercent && limits.cpuPercent > 0),
+      (limits.cpuPercent && limits.cpuPercent > 0) ||
+      (limits.processMemoryMb && limits.processMemoryMb > 0) ||
+      (limits.memoryHighMb && limits.memoryHighMb > 0) ||
+      limits.memorySwapMaxMb !== undefined ||
+      limits.cpuWeight ||
+      limits.ioWeight ||
+      limits.ioMax ||
+      limits.cpusetCpus ||
+      limits.cpusetMems,
   );
 }
 
@@ -88,15 +96,16 @@ export function setupCgroup(name: string, rootPid: number, limits?: LimitsConfig
   const base = findCgroupBase();
   if (!base) return undefined;
   // Make sure the controllers we need are delegated to children of the base.
-  try {
-    const subtree = path.join(base, "cgroup.subtree_control");
-    const current = existsSync(subtree) ? readFileSync(subtree, "utf8") : "";
-    const wanted = ["cpu", "memory", "pids"].filter((c) => !current.split(/\s+/).includes(c));
-    if (wanted.length > 0) {
-      writeFileSync(subtree, wanted.map((c) => `+${c}`).join(" "));
+  const subtree = path.join(base, "cgroup.subtree_control");
+  for (const controller of ["cpuset", "cpu", "memory", "pids", "io"]) {
+    try {
+      const current = existsSync(subtree) ? readFileSync(subtree, "utf8") : "";
+      if (!current.split(/\s+/).includes(controller)) {
+        writeFileSync(subtree, `+${controller}`);
+      }
+    } catch {
+      /* some controllers may not be delegated; continue best-effort */
     }
-  } catch {
-    /* some controllers may not be delegated; continue best-effort */
   }
   const safeName = name.replace(/[^a-zA-Z0-9._-]/g, "_");
   const dir = path.join(base, `sandbox-${safeName}-${rootPid}`);
@@ -116,27 +125,71 @@ export function setupCgroup(name: string, rootPid: number, limits?: LimitsConfig
     }
   }
   if (limits) {
-    try {
-      if (limits.memoryMb && limits.memoryMb > 0) {
-        writeFileSync(path.join(dir, "memory.max"), `${Math.floor(limits.memoryMb * 1024 * 1024)}\n`);
+    const writeLimit = (file: string, value: string) => {
+      try {
+        writeFileSync(path.join(dir, file), value);
+      } catch {
+        /* controller may be unavailable */
       }
-    } catch {
-      /* controller may be unavailable */
+    };
+    if (limits.memoryMb && limits.memoryMb > 0) {
+      writeLimit("memory.max", `${Math.floor(limits.memoryMb * 1024 * 1024)}\n`);
     }
-    try {
-      if (limits.pidsMax && limits.pidsMax > 0) {
-        writeFileSync(path.join(dir, "pids.max"), `${Math.floor(limits.pidsMax)}\n`);
-      }
-    } catch {
-      /* ignore */
+    if (limits.memoryHighMb && limits.memoryHighMb > 0) {
+      writeLimit("memory.high", `${Math.floor(limits.memoryHighMb * 1024 * 1024)}\n`);
     }
-    try {
-      if (limits.cpuPercent && limits.cpuPercent > 0) {
-        const quota = Math.max(1000, Math.floor(limits.cpuPercent * 1000));
-        writeFileSync(path.join(dir, "cpu.max"), `${quota} 100000\n`);
+    if (limits.memorySwapMaxMb !== undefined) {
+      writeLimit("memory.swap.max", `${Math.floor(limits.memorySwapMaxMb * 1024 * 1024)}\n`);
+    }
+    if (limits.pidsMax && limits.pidsMax > 0) {
+      writeLimit("pids.max", `${Math.floor(limits.pidsMax)}\n`);
+    }
+    if (limits.cpuPercent && limits.cpuPercent > 0) {
+      const quota = Math.max(1000, Math.floor(limits.cpuPercent * 1000));
+      writeLimit("cpu.max", `${quota} 100000\n`);
+    }
+    if (limits.cpuWeight && limits.cpuWeight > 0) {
+      writeLimit("cpu.weight", `${Math.floor(limits.cpuWeight)}\n`);
+    }
+    if (limits.ioWeight && limits.ioWeight > 0) {
+      writeLimit("io.weight", `${Math.floor(limits.ioWeight)}\n`);
+    }
+    if (limits.ioMax?.trim()) {
+      for (const rawLine of limits.ioMax.split(/[;\n]+/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        writeLimit("io.max", `${line}\n`);
       }
-    } catch {
-      /* ignore */
+    }
+    const cpus = limits.cpusetCpus?.trim();
+    const mems = limits.cpusetMems?.trim();
+    if (cpus || mems) {
+      let effectiveCpus = cpus;
+      let effectiveMems = mems;
+      if (!effectiveMems) {
+        try {
+          effectiveMems = readFileSync(path.join(base, "cpuset.mems.effective"), "utf8").trim();
+        } catch {
+          try {
+            effectiveMems = readFileSync(path.join(base, "cpuset.mems"), "utf8").trim();
+          } catch {
+            effectiveMems = undefined;
+          }
+        }
+      }
+      if (!effectiveCpus) {
+        try {
+          effectiveCpus = readFileSync(path.join(base, "cpuset.cpus.effective"), "utf8").trim();
+        } catch {
+          try {
+            effectiveCpus = readFileSync(path.join(base, "cpuset.cpus"), "utf8").trim();
+          } catch {
+            effectiveCpus = undefined;
+          }
+        }
+      }
+      if (effectiveCpus) writeLimit("cpuset.cpus", `${effectiveCpus}\n`);
+      if (effectiveMems) writeLimit("cpuset.mems", `${effectiveMems}\n`);
     }
   }
   return dir;

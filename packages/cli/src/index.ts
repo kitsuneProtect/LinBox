@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { fileURLToPath } from "node:url";
 import { ensureDaemon, rpcCall } from "@sandbox/client";
+import { normalizeSecurityConfig } from "@sandbox/shared";
 import type {
   BoxInfo,
   ChangesResult,
@@ -10,6 +11,12 @@ import type {
   ExecResult,
   GuiConfig,
   LogsResult,
+  NetworkConfig,
+  NetworkMode,
+  NetworkRule,
+  NetworkStatus,
+  PortForward,
+  ProxyMode,
   SecurityConfig,
   SnapshotInfo,
 } from "@sandbox/shared";
@@ -19,21 +26,41 @@ function usage(): never {
 
 Usage:
   sandbox list
-  sandbox create <name> [--command <cmd>] [--data-dir <path>] [--net] [--proxy <url>] [--ephemeral] [--readonly]
+  sandbox create <name> [--command <cmd>] [--data-dir <path>] [--net] [--net-mode isolated|host|managed]
+                 [--proxy <url>] [--proxy-mode off|env|transparent|both] [--ephemeral] [--readonly]
+                 [--dns-mode any|allow|deny] [--dns-allow a.com,b.com] [--dns-deny c.com] [--dns-servers 1.1.1.1]
+                 [--rules "allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8"] [--ports "8080:80,5353:53/udp"]
+                 [--static-ip 10.0.2.15/24] [--static-mac 02:42:0a:00:02:0f] [--incoming deny|allow]
                  [--no-gui] [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--wayland-only] [--strict] [--no-seccomp]
-                 [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--pids N] [--cpu PERCENT]
+                 [--seccomp-mode deny|allowlist] [--landlock|--no-landlock]
+                 [--landlock-mode allowlist|denylist] [--landlock-allow /usr,/etc]
+                 [--landlock-deny ~/.ssh,~/.gnupg] [--landlock-access read|write|full]
+                 [--landlock-net|--no-landlock-net] [--landlock-connect-ports 443,80] [--landlock-bind-ports 8080]
+                 [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
+                 [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
+                 [--io-max "8:0 rbps=1048576 wbps=524288"] [--cpuset-cpus 0-3] [--cpuset-mems 0]
   sandbox info <name>
   sandbox update <name> [--description <text>] [--command <cmd>] [--hostname <name>] [--data-dir <path>]
-                 [--net|--no-net] [--proxy <url>] [--overlay|--ephemeral|--readonly]
-                 [--strict|--compat] [--seccomp|--no-seccomp] [--no-gui] [--wayland-only]
+                 [--net|--no-net] [--net-mode isolated|host|managed] [--proxy <url>]
+                 [--proxy-mode off|env|transparent|both] [--dns-mode any|allow|deny]
+                 [--dns-allow a.com,b.com] [--dns-deny c.com] [--dns-servers 1.1.1.1]
+                 [--rules "allow 0.0.0.0/0 443 tcp"] [--ports "8080:80"] [--static-ip ...] [--static-mac ...]
+                 [--incoming deny|allow] [--overlay|--ephemeral|--readonly]
+                 [--strict|--compat] [--seccomp|--no-seccomp] [--seccomp-mode deny|allowlist]
+                 [--landlock|--no-landlock] [--landlock-mode allowlist|denylist] [--landlock-allow ...]
+                 [--landlock-deny ...] [--landlock-access read|write|full] [--landlock-net|--no-landlock-net]
+                 [--landlock-connect-ports ...] [--landlock-bind-ports ...] [--no-gui] [--wayland-only]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--audit|--no-audit] [--trace|--no-trace]
-                 [--memory MB] [--pids N] [--cpu PERCENT]
+                 [--memory MB] [--memory-high MB] [--swap-max MB] [--process-memory MB] [--pids N]
+                 [--cpu PERCENT] [--cpu-weight N] [--io-weight N] [--io-max ...]
+                 [--cpuset-cpus ...] [--cpuset-mems ...]
   sandbox start <name> [--command <cmd>]
   sandbox stop <name>
   sandbox logs <name> [--lines N] [--clear]
   sandbox exec <name> -- <command...>
+  sandbox network <name>
   sandbox changes <name>
   sandbox commit <name>
   sandbox connections <name>
@@ -73,6 +100,206 @@ function parseFlags(args: string[]) {
   return { positional, flags };
 }
 
+function splitList(value: string | boolean | undefined): string[] {
+  if (typeof value !== "string") return [];
+  return value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseNetworkMode(value: string | boolean | undefined): NetworkMode | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value === "isolated" || value === "host" || value === "managed") return value;
+  throw new Error(`Invalid --net-mode: ${value} (use isolated|host|managed)`);
+}
+
+function parseProxyMode(value: string | boolean | undefined): ProxyMode | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value === "off" || value === "env" || value === "transparent" || value === "both") return value;
+  throw new Error(`Invalid --proxy-mode: ${value} (use off|env|transparent|both)`);
+}
+
+function parseRulesSpec(value: string | boolean | undefined): NetworkRule[] | undefined {
+  if (typeof value !== "string") return undefined;
+  const rules: NetworkRule[] = [];
+  for (const raw of value.split(";")) {
+    const spec = raw.trim();
+    if (!spec) continue;
+    const parts = spec.split(/\s+/);
+    const action = parts[0];
+    if (action !== "allow" && action !== "deny") throw new Error(`Invalid rule "${spec}": expected allow|deny ...`);
+    if (parts.length < 2) throw new Error(`Invalid rule "${spec}": expected action CIDR [PORT] [PROTO]`);
+    const cidr = parts[1] === "*" || parts[1] === "any" ? undefined : parts[1];
+    const portRaw = parts[2] && parts[2] !== "*" ? parts[2] : undefined;
+    const protoRaw = parts[3] ?? "any";
+    if (!["tcp", "udp", "icmp", "any"].includes(protoRaw)) {
+      throw new Error(`Invalid rule protocol "${protoRaw}" in "${spec}"`);
+    }
+    rules.push({
+      action,
+      cidr,
+      port: portRaw,
+      protocol: protoRaw as NetworkRule["protocol"],
+    });
+  }
+  return rules;
+}
+
+function parsePortsSpec(value: string | boolean | undefined): PortForward[] | undefined {
+  if (typeof value !== "string") return undefined;
+  const ports: PortForward[] = [];
+  for (const raw of value.split(",")) {
+    let spec = raw.trim();
+    if (!spec) continue;
+    let protocol: "tcp" | "udp" = "tcp";
+    const slash = spec.lastIndexOf("/");
+    if (slash >= 0) {
+      const p = spec.slice(slash + 1).toLowerCase();
+      if (p !== "tcp" && p !== "udp") throw new Error(`Invalid port protocol in "${raw}"`);
+      protocol = p;
+      spec = spec.slice(0, slash);
+    }
+    let hostAddress: string | undefined;
+    const at = spec.lastIndexOf("@");
+    if (at >= 0) {
+      hostAddress = spec.slice(0, at);
+      spec = spec.slice(at + 1);
+    }
+    const m = /^(\d+):(\d+)$/.exec(spec);
+    if (!m) throw new Error(`Invalid port forward "${raw}" (use host:guest[/tcp|udp], optional addr@host:guest)`);
+    ports.push({ host: Number(m[1]), guest: Number(m[2]), protocol, hostAddress });
+  }
+  return ports;
+}
+
+function applyNetworkFlags(net: NetworkConfig, flags: Record<string, string | boolean>): NetworkConfig {
+  const next: NetworkConfig = {
+    ...net,
+    dns: { ...net.dns, allow: [...net.dns.allow], deny: [...net.dns.deny], servers: [...net.dns.servers] },
+    rules: net.rules.map((r) => ({ ...r })),
+    ports: net.ports.map((p) => ({ ...p })),
+  };
+  const mode = parseNetworkMode(flags["--net-mode"]);
+  if (mode) next.mode = mode;
+  if (flags["--net"] && !mode) next.mode = "managed";
+  if (flags["--no-net"] && !mode) next.mode = "isolated";
+  next.enabled = next.mode !== "isolated";
+  if (typeof flags["--proxy"] === "string") next.proxy = flags["--proxy"].trim() || undefined;
+  const proxyMode = parseProxyMode(flags["--proxy-mode"]);
+  if (proxyMode) next.proxyMode = proxyMode;
+  if (typeof flags["--dns-mode"] === "string") {
+    const m = flags["--dns-mode"];
+    if (m !== "any" && m !== "allow" && m !== "deny") throw new Error(`Invalid --dns-mode: ${m}`);
+    next.dns.mode = m;
+  }
+  if (flags["--dns-allow"] !== undefined) next.dns.allow = splitList(flags["--dns-allow"]);
+  if (flags["--dns-deny"] !== undefined) next.dns.deny = splitList(flags["--dns-deny"]);
+  if (flags["--dns-servers"] !== undefined) next.dns.servers = splitList(flags["--dns-servers"]);
+  if (flags["--no-dns"] === true) next.dns.enabled = false;
+  if (flags["--dns"] === true) next.dns.enabled = true;
+  const rules = parseRulesSpec(flags["--rules"]);
+  if (rules) next.rules = rules;
+  const ports = parsePortsSpec(flags["--ports"]);
+  if (ports) next.ports = ports;
+  if (typeof flags["--static-ip"] === "string") next.staticIp = flags["--static-ip"].trim() || undefined;
+  if (typeof flags["--static-mac"] === "string") next.staticMac = flags["--static-mac"].trim() || undefined;
+  if (flags["--incoming"] === "allow" || flags["--incoming"] === "deny") next.incoming = flags["--incoming"];
+  return next;
+}
+
+function parsePortList(value: string | boolean | undefined): number[] | undefined {
+  if (typeof value !== "string") return undefined;
+  const out: number[] = [];
+  for (const raw of value.split(",")) {
+    const s = raw.trim();
+    if (!s) continue;
+    const n = Number(s);
+    if (!Number.isInteger(n) || n < 0 || n > 65535) throw new Error(`Invalid port: ${s}`);
+    out.push(n);
+  }
+  return out;
+}
+
+function applySecurityFlags(sec: SecurityConfig, flags: Record<string, string | boolean>): SecurityConfig {
+  const next: SecurityConfig = {
+    ...sec,
+    landlock: {
+      ...sec.landlock,
+      allow: [...sec.landlock.allow],
+      deny: [...sec.landlock.deny],
+      network: {
+        ...sec.landlock.network,
+        connectPorts: [...sec.landlock.network.connectPorts],
+        bindPorts: [...sec.landlock.network.bindPorts],
+      },
+    },
+  };
+  if (flags["--strict"]) next.disableUserns = true;
+  if (flags["--compat"]) next.disableUserns = false;
+  if (flags["--seccomp"]) next.seccomp = true;
+  if (flags["--no-seccomp"]) next.seccomp = false;
+  if (typeof flags["--seccomp-mode"] === "string") {
+    const m = flags["--seccomp-mode"];
+    if (m !== "deny" && m !== "allowlist") throw new Error(`Invalid --seccomp-mode: ${m} (use deny|allowlist)`);
+    next.seccompMode = m;
+  }
+  if (flags["--seccomp-allowlist"] === true) next.seccompMode = "allowlist";
+  if (flags["--seccomp-deny"] === true) next.seccompMode = "deny";
+  if (flags["--landlock"] === true) next.landlock.enabled = true;
+  if (flags["--no-landlock"] === true) next.landlock.enabled = false;
+  if (typeof flags["--landlock-mode"] === "string") {
+    const m = flags["--landlock-mode"];
+    if (m !== "allowlist" && m !== "denylist") throw new Error(`Invalid --landlock-mode: ${m}`);
+    next.landlock.mode = m;
+  }
+  if (flags["--landlock-allow"] !== undefined) next.landlock.allow = splitList(flags["--landlock-allow"]);
+  if (flags["--landlock-deny"] !== undefined) next.landlock.deny = splitList(flags["--landlock-deny"]);
+  if (typeof flags["--landlock-access"] === "string") {
+    const a = flags["--landlock-access"];
+    if (a !== "read" && a !== "write" && a !== "full") throw new Error(`Invalid --landlock-access: ${a}`);
+    next.landlock.access = a;
+  }
+  if (flags["--landlock-net"] === true) next.landlock.network.enabled = true;
+  if (flags["--no-landlock-net"] === true) next.landlock.network.enabled = false;
+  const connect = parsePortList(flags["--landlock-connect-ports"]);
+  if (connect) next.landlock.network.connectPorts = connect;
+  const bind = parsePortList(flags["--landlock-bind-ports"]);
+  if (bind) next.landlock.network.bindPorts = bind;
+  return next;
+}
+
+function applyLimitFlags(limits: Record<string, unknown>, flags: Record<string, string | boolean>): void {
+  const num = (key: string): number | undefined => {
+    const v = flags[key];
+    if (typeof v !== "string") return undefined;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) throw new Error(`Invalid ${key}: ${v}`);
+    return n;
+  };
+  const setPos = (flag: string, key: string) => {
+    const n = num(flag);
+    if (n === undefined) return;
+    if (n === 0) delete limits[key];
+    else limits[key] = n;
+  };
+  setPos("--memory", "memoryMb");
+  setPos("--pids", "pidsMax");
+  setPos("--cpu", "cpuPercent");
+  setPos("--process-memory", "processMemoryMb");
+  setPos("--memory-high", "memoryHighMb");
+  setPos("--cpu-weight", "cpuWeight");
+  setPos("--io-weight", "ioWeight");
+  if (typeof flags["--swap-max"] === "string") {
+    const n = Number(flags["--swap-max"]);
+    if (!Number.isFinite(n) || n < 0) throw new Error(`Invalid --swap-max: ${flags["--swap-max"]}`);
+    limits.memorySwapMaxMb = n;
+  }
+  if (typeof flags["--io-max"] === "string") limits.ioMax = flags["--io-max"].trim() || undefined;
+  if (typeof flags["--cpuset-cpus"] === "string") limits.cpusetCpus = flags["--cpuset-cpus"].trim() || undefined;
+  if (typeof flags["--cpuset-mems"] === "string") limits.cpusetMems = flags["--cpuset-mems"].trim() || undefined;
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
@@ -88,13 +315,14 @@ async function main() {
         console.log("No sandboxes yet. Create one: sandbox create mybox");
         break;
       }
-      console.log("NAME".padEnd(20) + "STATUS".padEnd(10) + "PID".padEnd(8) + "NET".padEnd(6) + "FS".padEnd(10) + "DESCRIPTION");
+      console.log("NAME".padEnd(20) + "STATUS".padEnd(10) + "PID".padEnd(8) + "NET".padEnd(9) + "FS".padEnd(10) + "DESCRIPTION");
       for (const b of boxes) {
+        const netLabel = b.config.network.mode === "isolated" ? "off" : b.config.network.mode;
         console.log(
           b.config.name.padEnd(20) +
             b.runtime.status.padEnd(10) +
             String(b.runtime.pid ?? "-").padEnd(8) +
-            (b.config.network.enabled ? "on" : "off").padEnd(6) +
+            netLabel.padEnd(9) +
             b.config.filesystem.mode.padEnd(10) +
             b.config.description,
         );
@@ -132,33 +360,41 @@ async function main() {
         gpu,
         dbus,
       };
-      const security: Partial<SecurityConfig> = {
-        seccomp: !flags["--no-seccomp"],
-        disableUserns: Boolean(flags["--strict"]),
-        dropCaps: true,
-      };
-      const num = (key: string): number | undefined => {
-        const v = flags[key];
-        if (typeof v !== "string") return undefined;
-        const n = Number(v);
-        return Number.isFinite(n) && n > 0 ? n : undefined;
-      };
+      const security = applySecurityFlags(normalizeSecurityConfig({}), flags);
+      const limits: Record<string, unknown> = {};
+      applyLimitFlags(limits, flags);
+      const netModeFlag = parseNetworkMode(flags["--net-mode"]);
+      const networkMode: NetworkMode | undefined = netModeFlag ?? (flags["--net"] ? "managed" : undefined);
+      const dnsInput: Record<string, unknown> = {};
+      if (typeof flags["--dns-mode"] === "string") {
+        if (!["any", "allow", "deny"].includes(flags["--dns-mode"])) throw new Error(`Invalid --dns-mode: ${flags["--dns-mode"]}`);
+        dnsInput.mode = flags["--dns-mode"];
+      }
+      if (flags["--dns-allow"] !== undefined) dnsInput.allow = splitList(flags["--dns-allow"]);
+      if (flags["--dns-deny"] !== undefined) dnsInput.deny = splitList(flags["--dns-deny"]);
+      if (flags["--dns-servers"] !== undefined) dnsInput.servers = splitList(flags["--dns-servers"]);
+      if (flags["--no-dns"] === true) dnsInput.enabled = false;
+      if (flags["--dns"] === true) dnsInput.enabled = true;
       const input: CreateBoxInput = {
         name,
         command: typeof flags["--command"] === "string" ? flags["--command"] : undefined,
         storagePath: typeof flags["--data-dir"] === "string" ? flags["--data-dir"] : undefined,
-        networkEnabled: Boolean(flags["--net"]),
-        proxy: typeof flags["--proxy"] === "string" ? flags["--proxy"] : undefined,
+        networkEnabled: networkMode ? networkMode !== "isolated" : false,
+        networkMode,
+        proxy: typeof flags["--proxy"] === "string" ? flags["--proxy"].trim() || undefined : undefined,
+        proxyMode: parseProxyMode(flags["--proxy-mode"]),
+        dns: Object.keys(dnsInput).length > 0 ? (dnsInput as Partial<NetworkConfig["dns"]>) : undefined,
+        rules: parseRulesSpec(flags["--rules"]),
+        ports: parsePortsSpec(flags["--ports"]),
+        staticIp: typeof flags["--static-ip"] === "string" ? flags["--static-ip"].trim() : undefined,
+        staticMac: typeof flags["--static-mac"] === "string" ? flags["--static-mac"].trim() : undefined,
+        incoming: flags["--incoming"] === "allow" || flags["--incoming"] === "deny" ? flags["--incoming"] : undefined,
         filesystemMode: flags["--ephemeral"] ? "ephemeral" : flags["--readonly"] ? "readonly" : "overlay",
         gui,
         security,
         audit: flags["--no-audit"] ? false : flags["--audit"] ? true : undefined,
         trace: flags["--no-trace"] ? false : flags["--trace"] ? true : undefined,
-        limits: {
-          memoryMb: num("--memory"),
-          pidsMax: num("--pids"),
-          cpuPercent: num("--cpu"),
-        },
+        limits: limits as CreateBoxInput["limits"],
       };
       const box = await rpcCall("boxes.create", { input });
       console.log(`Created sandbox "${name}"`);
@@ -183,11 +419,8 @@ async function main() {
       if (flags["--no-audit"]) patch.audit = false;
       if (flags["--trace"]) patch.trace = true;
       if (flags["--no-trace"]) patch.trace = false;
-      if (flags["--net"]) patch.network = { ...box.config.network, enabled: true };
-      if (flags["--no-net"]) patch.network = { ...box.config.network, enabled: false };
-      if (typeof flags["--proxy"] === "string") {
-        patch.network = { ...(patch.network as object ?? box.config.network), proxy: flags["--proxy"] };
-      }
+      const nextNetwork = applyNetworkFlags(box.config.network, flags);
+      if (JSON.stringify(nextNetwork) !== JSON.stringify(box.config.network)) patch.network = nextNetwork;
       if (flags["--overlay"]) patch.filesystem = { ...box.config.filesystem, mode: "overlay" };
       if (flags["--ephemeral"]) patch.filesystem = { ...box.config.filesystem, mode: "ephemeral" };
       if (flags["--readonly"]) patch.filesystem = { ...box.config.filesystem, mode: "readonly" };
@@ -209,24 +442,10 @@ async function main() {
         gui.enabled = gui.wayland || gui.x11 || gui.audio || gui.gpu || gui.dbus;
         if (JSON.stringify(gui) !== JSON.stringify(box.config.gui)) patch.gui = gui;
       }
-      const security = { ...box.config.security };
-      if (flags["--strict"]) security.disableUserns = true;
-      if (flags["--compat"]) security.disableUserns = false;
-      if (flags["--seccomp"]) security.seccomp = true;
-      if (flags["--no-seccomp"]) security.seccomp = false;
+      const security = applySecurityFlags(box.config.security, flags);
       if (JSON.stringify(security) !== JSON.stringify(box.config.security)) patch.security = security;
-      const limits = { ...box.config.limits };
-      const setLimit = (flag: string, key: "memoryMb" | "pidsMax" | "cpuPercent") => {
-        const v = flags[flag];
-        if (typeof v !== "string") return;
-        const n = Number(v);
-        if (!Number.isFinite(n) || n < 0) throw new Error(`Invalid ${flag}: ${v}`);
-        if (n === 0) delete limits[key];
-        else limits[key] = n;
-      };
-      setLimit("--memory", "memoryMb");
-      setLimit("--pids", "pidsMax");
-      setLimit("--cpu", "cpuPercent");
+      const limits: Record<string, unknown> = { ...box.config.limits };
+      applyLimitFlags(limits, flags);
       if (JSON.stringify(limits) !== JSON.stringify(box.config.limits)) patch.limits = limits;
       if (Object.keys(patch).length === 0) {
         console.log("No changes");
@@ -311,6 +530,31 @@ async function main() {
             c.state,
         );
       }
+      break;
+    }
+    case "network": {
+      const name = positional[0];
+      if (!name) usage();
+      const st = await rpcCall<NetworkStatus>("boxes.network", { name });
+      console.log(`mode: ${st.mode}${st.backend ? ` (${st.backend})` : ""}  running: ${st.running}`);
+      if (st.identity) console.log(`identity: ip ${st.identity.ipWithPrefix} gw ${st.identity.gateway} mac ${st.identity.mac}`);
+      console.log(`proxy: ${st.proxy ?? "none"} (${st.proxyMode})`);
+      console.log(
+        `dns: enabled=${st.dns.enabled} mode=${st.dns.mode} allow=[${st.dns.allow.join(", ")}] deny=[${st.dns.deny.join(", ")}] servers=[${st.dns.servers.join(", ")}]`,
+      );
+      if (st.dnsStats) {
+        console.log(
+          `dns stats: queries=${st.dnsStats.queries} allowed=${st.dnsStats.allowed} denied=${st.dnsStats.denied} failed=${st.dnsStats.failed}`,
+        );
+      }
+      console.log(
+        `ports: ${st.ports.length ? st.ports.map((p) => `${p.hostAddress ?? "127.0.0.1"}:${p.host}->${p.guest}/${p.protocol ?? "tcp"}`).join(", ") : "none"}`,
+      );
+      console.log(`rules: ${st.rules.length}`);
+      for (const r of st.rules) {
+        console.log(`  ${r.action} ${r.cidr ?? "*"} ${r.port ?? "*"} ${r.protocol ?? "any"}`);
+      }
+      if (st.nft) console.log("nftables:\n" + st.nft);
       break;
     }
     case "filegraph": {
