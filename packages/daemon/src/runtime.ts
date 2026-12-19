@@ -451,7 +451,11 @@ function ensureLandlockConfig(name: string, config: BoxConfig): string {
 }
 
 function needsLauncher(config: BoxConfig): boolean {
-  return Boolean(config.security.landlock.enabled || (config.limits.processMemoryMb && config.limits.processMemoryMb > 0));
+  return Boolean(
+    config.security.dropCaps ||
+      config.security.landlock.enabled ||
+      (config.limits.processMemoryMb && config.limits.processMemoryMb > 0),
+  );
 }
 
 function launcherArgs(config: BoxConfig): string[] {
@@ -460,6 +464,7 @@ function launcherArgs(config: BoxConfig): string[] {
   if (config.limits.processMemoryMb && config.limits.processMemoryMb > 0) {
     out.push("--mem-mb", String(Math.floor(config.limits.processMemoryMb)));
   }
+  if (config.security.dropCaps) out.push("--drop-caps");
   if (config.security.landlock.enabled) out.push("--landlock", "/tmp/.sandbox-landlock.conf");
   out.push("--");
   return out;
@@ -2145,6 +2150,7 @@ export function buildRunningBoxCommand(
     "-t",
     String(target),
     "-U",
+    "-C",
     "-m",
     "-u",
     "-i",
@@ -2187,6 +2193,7 @@ export async function execInRunningBox(
     "-t",
     String(target),
     "-U",
+    "-C",
     "-m",
     "-u",
     "-i",
@@ -2233,6 +2240,7 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
     "-t",
     String(target),
     "-U",
+    "-C",
     "-m",
     "-u",
     "-i",

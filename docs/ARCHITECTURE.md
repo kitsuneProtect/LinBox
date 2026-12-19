@@ -207,6 +207,9 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   connections + trace). Server keeps one subscription per client socket; notifications are NDJSON
   lines without `id`. Client `openEventStream` handles subscribe response + tick notifications;
   TUI reconnects after 1s on close/error and sends `events.setFilter` when selection/tab changes.
+- `nsenter` commands (`execInRunningBox`, `spawnInBox`, PTY) enter the box cgroup namespace (`nsenter -C`)
+  and, when `security.dropCaps` is enabled, run through `sandbox-launcher --drop-caps` which clears
+  effective/permitted/inheritable/ambient capabilities (fixes nested pasta/slirp userns where uid maps to 0).
 - PTY (`packages/daemon/src/pty.ts`): uses Bun's native `Bun.Terminal` + `Bun.spawn(..., {terminal})`.
   `pty.open` requires a running box, builds the same `nsenter` + sandbox inner command as
   `execInRunningBox` (`buildRunningBoxCommand`), joins the box cgroup, and streams decoded UTF-8
@@ -355,6 +358,40 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   Snapshots are stored in `<box>/snapshots/` with sidecar metadata (`snapshots.ts`); see Storage &
   encryption above.
 
+### Security audit (`scripts/sandbox-audit.ts`)
+
+Standalone console application (`./sandbox-audit` wrapper / `bun run audit`) that launches
+an isolated temporary portable Sandbox instance (`SANDBOX_HOME=<mktemp>`, own daemon/socket),
+creates temporary boxes and runs real protection probes grouped into sections: namespaces/
+seccomp (including `ptrace` syscall probe: allowed in compat, blocked in strict/allowlist;
+dangerous-syscall matrix `mount`/`keyctl`/`bpf`/`userfaultfd`/`io_uring_setup`/
+`perf_event_open` returning `EPERM` vs host baseline)/strict userns (`unshare` blocked)/
+root+capability + package-install host-write probe/setuid-`sudo` non-elevation/file-capabilities
+(`CapEff=0`)/root-pretense package-manager probes (`pacman -Sw` / `apt-get -s install`, host
+package DB/cache/marker unchanged)/Landlock/RLIMIT_AS/cgroup/audit-trace/privacy; filesystem
+modes/changes/commit/data paths/RAM disk/encrypted container/snapshots/`.box`/archives/secure
+erase; isolated and managed network/nftables/DNS/TCP+UDP port forwarding/static IP-MAC/proxy
+env/transparent fail-closed/real IPv6 transparent proxy (IPv6 proxy endpoint + IPv6 CONNECT)/
+SOCKS5 UDP; desktop (nested Wayland, filtered D-Bus + secrets deny, protect, pulse-only,
+clipboard, X11/GPU off); triggers/programs/force rules/presets/addons; microVM (QEMU/KVM
+separate kernel + disk) and privileged helpers. Output is PEAS-style colored sections with `[isolated]`,
+`[Not isolated]`, `[skipped]` per check plus `где:`/`как:` lines and a summary; `--json`,
+`--quick`, `--no-color`, `--keep`, `--workdir` are supported. The temporary daemon and boxes
+are always cleaned up; real user boxes are untouched. Exit code 1 if any `Not isolated`.
+With `--box NAME` the tool reads `<configDir>/boxes/NAME.json` read-only (normal home or
+`SANDBOX_HOME` from the caller's environment), creates a temporary clone with the same
+protection settings (storage/overlay/command/triggers/programs isolated for safety) and
+audits the actual configuration: enabled protections are verified dynamically, disabled
+ones are reported as `Not isolated`; the original config/data/daemon are not modified.
+Target checks also include the syscall matrix for the configured seccomp profile, setuid/sudo
+and file-capability probes, package-manager probe, UDP/TCP port forwarding, and IPv6
+transparent-proxy nftables (`table ip6 sandbox_nat6`) verification.
+Each result carries remediation metadata (`setting`, `enable`, `disable`, `tui`): in `--box`
+mode the report prints a compact «Регулировка: что включить / выключить» block, and
+`--menu` opens an interactive PEAS-style menu (filter by status, navigate checks, view
+the exact `sandbox update <box> ...` commands and TUI path; static list when not a TTY).
+The menu is read-only and does not edit configs.
+
 ### Client (packages/client)
 
 NDJSON JSON-RPC over Unix socket with timeouts, plus `ensureDaemon()` which spawns
@@ -392,8 +429,8 @@ Screens:
   nested children), selected box details + preview panel tabs; `Tab` switches tabs, `g` toggles
   table/graph in files/net, `Shift+↑`/`Shift+↓`/`PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll
   the active tab, `Shift+C` commits files, `y` copies active tab
-- `n`: new sandbox form — compact hierarchical menu: basic fields (name, description, command, data dir, RAM disk, encrypt, filesystem, `Preset` row) plus collapsed groups with summaries: `Network` (mode/backend/proxy), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, landlock), `Privacy` (mask secrets, anti-fingerprint), `Triggers` (init/start/stop/exit/recovery host commands separated by ` ;; `), `Programs` (force/start rules), `Privileged` (enabled/UID/GID), `Isolation` (backend namespace/microvm, vCPUs, memory MB, disk MB, kernel), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
-- `e`: edit sandbox settings — same groups plus `Limits` (memory, PIDs, CPU) and hostname; all groups start collapsed with live summaries.
+- `n`: new sandbox form — compact hierarchical menu with row window scrolling: basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, filesystem, `Preset`) plus collapsed groups with summaries: `Network` (mode/backend/proxy/DNS enabled+mode+lists/servers/rules/ports/static IP+MAC/incoming), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter + allow/deny lists, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, drop caps, Landlock + mode/allow/deny/access/net/connect/bind ports), `Privacy` (mask secrets, mask paths, anti-fingerprint master + per-part machine-id/passwd/MAC/IP), `Triggers` (init/start/stop/exit/recovery host commands separated by ` ;; ` + timeout ms), `Programs` (force/start rules), `Privileged` (enabled/UID/GID), `Isolation` (backend namespace/microvm, vCPUs, memory MB, disk MB, kernel), `Limits` (memory, PIDs, CPU, process memory, memory high, swap max, CPU/IO weight, IO max, cpuset CPUs/mems), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
+- `e`: edit sandbox settings — same groups plus hostname/work dir and encrypted-container toggles (encrypt enable/disable with password prompt + container init, auto-lock, encrypt snapshots); all groups start collapsed with live summaries.
 - `Ctrl+F` (main/new/edit): search modal. In main it filters boxes by name/description/status/config and Enter selects the box; in new/edit it searches all setting labels/groups/current values across collapsed groups, Enter expands ancestor groups and focuses the matching field.
 - `t`: built-in PTY terminal (`terminal` view) for the selected running box. Uses `TerminalScreen`
   (`packages/tui/src/terminal.ts`): VT parser (CSI cursor/erase/insert/delete/scroll region/SGR

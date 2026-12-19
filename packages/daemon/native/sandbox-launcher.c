@@ -2,7 +2,7 @@
  * sandbox-launcher — applies per-process memory limit (RLIMIT_AS) and optional
  * Landlock filesystem/network rules before exec'ing the sandboxed command.
  *
- * Usage: sandbox-launcher [--mem-mb N] [--landlock CONF] -- command [args...]
+ * Usage: sandbox-launcher [--mem-mb N] [--drop-caps] [--landlock CONF] -- command [args...]
  *
  * Landlock config is a line-oriented file:
  *   mode allowlist|denylist
@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <linux/landlock.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -369,9 +370,38 @@ static int apply_landlock(void) {
   return rc;
 }
 
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#endif
+#ifndef PR_CAP_AMBIENT_CLEAR_ALL
+#define PR_CAP_AMBIENT_CLEAR_ALL 4
+#endif
+#ifndef CAP_LAST_CAP
+#define CAP_LAST_CAP 40
+#endif
+
+/* Best-effort capability drop for nsenter-spawned commands (not children of bwrap). */
+static void drop_caps(void) {
+  struct __user_cap_header_struct hdr;
+  struct __user_cap_data_struct data[2];
+  memset(&hdr, 0, sizeof(hdr));
+  memset(data, 0, sizeof(data));
+  hdr.version = _LINUX_CAPABILITY_VERSION_3;
+  hdr.pid = 0;
+  if (syscall(SYS_capset, &hdr, data) != 0) {
+    /* no CAP_SETPCAP in this namespace: effective/permitted are likely already empty */
+  }
+  prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+  for (int cap = 0; cap <= CAP_LAST_CAP; cap++) {
+    prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+  }
+  prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+}
+
 int main(int argc, char **argv) {
   long mem_mb = 0;
   const char *landlock_conf = NULL;
+  int drop_caps_flag = 0;
   int cmd_idx = -1;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--")) {
@@ -381,6 +411,8 @@ int main(int argc, char **argv) {
       mem_mb = atol(argv[++i]);
     } else if (!strcmp(argv[i], "--landlock") && i + 1 < argc) {
       landlock_conf = argv[++i];
+    } else if (!strcmp(argv[i], "--drop-caps")) {
+      drop_caps_flag = 1;
     } else {
       fprintf(stderr, "sandbox-launcher: unknown argument: %s\n", argv[i]);
       return 126;
@@ -398,6 +430,8 @@ int main(int argc, char **argv) {
       return 126;
     }
   }
+
+  if (drop_caps_flag) drop_caps();
 
   if (landlock_conf) {
     load_config(landlock_conf);

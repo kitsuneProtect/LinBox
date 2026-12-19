@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show }
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid";
 import { ensureDaemon, openEventStream, openPtyStream, rpcCall, type EventStream, type PtyStream } from "@sandbox/client";
 import type {
+  BoxConfig,
   BoxInfo,
   ChangeEntry,
   ClipboardPolicy,
@@ -16,7 +17,10 @@ import type {
   FilesystemMode,
   GuiConfig,
   IsolationBackend,
+  LandlockAccess,
   LogsResult,
+  NetworkRule,
+  PortForward,
   NetworkBackend,
   NetworkMode,
   ProcessNode,
@@ -59,104 +63,48 @@ const PROXY_MODES: ProxyMode[] = ["off", "env", "transparent", "both"];
 const SECCOMP_MODES: SeccompMode[] = ["deny", "allowlist"];
 const CLIPBOARD_POLICIES: ClipboardPolicy[] = ["host", "private", "none"];
 const ISOLATION_BACKENDS: IsolationBackend[] = ["namespace", "microvm"];
+const DNS_MODES = ["any", "allow", "deny"] as const;
+const LANDLOCK_MODES = ["denylist", "allowlist"] as const;
+const LANDLOCK_ACCESS_LEVELS: LandlockAccess[] = ["read", "write", "full"];
+const INCOMING_MODES = ["deny", "allow"] as const;
 const FORM_FIELDS = [
-  "name",
-  "description",
-  "command",
-  "dataDir",
-  "ramDisk",
-  "encrypt",
-  "filesystem",
-  "preset",
-  "network",
-  "netMode",
-  "netBackend",
-  "proxy",
-  "proxyMode",
-  "wayland",
-  "x11",
-  "audio",
-  "gpu",
-  "dbus",
-  "dbusFilter",
-  "nestedWayland",
-  "clipboard",
-  "pulseOnly",
-  "protect",
-  "security",
-  "seccomp",
-  "seccompMode",
-  "landlock",
-  "maskSecrets",
-  "antiFingerprint",
-  "triggerInit",
-  "triggerStart",
-  "triggerStop",
-  "triggerExit",
-  "triggerRecovery",
-  "programForce",
-  "programStart",
-  "privileged",
-  "privUid",
-  "privGid",
-  "isolationBackend",
-  "vmCpus",
-  "vmMemory",
-  "vmDisk",
-  "vmKernel",
-  "audit",
-  "trace",
+  "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
+  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "network", "netMode", "netBackend", "proxy", "proxyMode",
+  "dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers",
+  "rules", "ports", "staticIp", "staticMac", "incoming",
+  "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "dbusAllow", "dbusDeny",
+  "nestedWayland", "clipboard", "pulseOnly", "protect",
+  "security", "seccomp", "seccompMode", "dropCaps",
+  "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
+  "landlockNet", "landlockConnectPorts", "landlockBindPorts",
+  "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
+  "programForce", "programStart", "privileged", "privUid", "privGid",
+  "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
+  "audit", "trace",
+  "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
+  "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
 ] as const;
 type FormField = (typeof FORM_FIELDS)[number];
 const EDIT_FIELDS = [
-  "description",
-  "command",
-  "hostname",
-  "dataDir",
-  "ramDisk",
-  "filesystem",
-  "preset",
-  "network",
-  "netMode",
-  "netBackend",
-  "proxy",
-  "proxyMode",
-  "wayland",
-  "x11",
-  "audio",
-  "gpu",
-  "dbus",
-  "dbusFilter",
-  "nestedWayland",
-  "clipboard",
-  "pulseOnly",
-  "protect",
-  "security",
-  "seccomp",
-  "seccompMode",
-  "landlock",
-  "maskSecrets",
-  "antiFingerprint",
-  "triggerInit",
-  "triggerStart",
-  "triggerStop",
-  "triggerExit",
-  "triggerRecovery",
-  "programForce",
-  "programStart",
-  "privileged",
-  "privUid",
-  "privGid",
-  "isolationBackend",
-  "vmCpus",
-  "vmMemory",
-  "vmDisk",
-  "vmKernel",
-  "audit",
-  "trace",
-  "memory",
-  "pids",
-  "cpu",
+  "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
+  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "network", "netMode", "netBackend", "proxy", "proxyMode",
+  "dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers",
+  "rules", "ports", "staticIp", "staticMac", "incoming",
+  "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "dbusAllow", "dbusDeny",
+  "nestedWayland", "clipboard", "pulseOnly", "protect",
+  "security", "seccomp", "seccompMode", "dropCaps",
+  "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
+  "landlockNet", "landlockConnectPorts", "landlockBindPorts",
+  "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
+  "programForce", "programStart", "privileged", "privUid", "privGid",
+  "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
+  "audit", "trace",
+  "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
+  "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
 ] as const;
 type EditField = (typeof EDIT_FIELDS)[number];
 
@@ -166,35 +114,23 @@ function truncate(s: string, max: number): string {
 }
 
 const EDIT_TOGGLES = [
-  "ramDisk",
-  "filesystem",
-  "preset",
-  "network",
-  "netMode",
-  "netBackend",
-  "proxyMode",
-  "wayland",
-  "x11",
-  "audio",
-  "gpu",
-  "dbus",
-  "dbusFilter",
-  "nestedWayland",
-  "clipboard",
-  "pulseOnly",
-  "protect",
-  "security",
-  "seccomp",
-  "seccompMode",
-  "landlock",
-  "maskSecrets",
-  "antiFingerprint",
-  "privileged",
-  "isolationBackend",
-  "audit",
-  "trace",
+  "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "network", "netMode", "netBackend", "proxyMode", "dnsEnabled", "dnsMode", "incoming",
+  "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect",
+  "security", "seccomp", "seccompMode", "dropCaps",
+  "landlock", "landlockMode", "landlockAccess", "landlockNet",
+  "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "privileged", "isolationBackend", "audit", "trace",
 ] as const;
-const NEW_TOGGLES = ["ramDisk", "encrypt", "filesystem", "preset", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect", "security", "seccomp", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "privileged", "isolationBackend", "audit", "trace"] as const;
+const NEW_TOGGLES = [
+  "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "network", "netMode", "netBackend", "proxyMode", "dnsEnabled", "dnsMode", "incoming",
+  "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect",
+  "security", "seccomp", "seccompMode", "dropCaps",
+  "landlock", "landlockMode", "landlockAccess", "landlockNet",
+  "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "privileged", "isolationBackend", "audit", "trace",
+] as const;
 
 type GroupId = "network" | "gui" | "protect" | "hardening" | "privacy" | "triggers" | "programs" | "privileged" | "isolation" | "audit" | "limits";
 type GroupKey = `group:${GroupId}`;
@@ -221,59 +157,42 @@ const GROUP_LABELS: Record<GroupId, string> = {
 };
 
 const GROUP_CHILDREN: Record<GroupId, FormNode[]> = {
-  network: ["network", "netMode", "netBackend", "proxy", "proxyMode"],
+  network: [
+    "network", "netMode", "netBackend", "proxy", "proxyMode",
+    "dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers",
+    "rules", "ports", "staticIp", "staticMac", "incoming",
+  ],
   gui: ["wayland", "x11", "audio", "gpu", "dbus"],
-  protect: ["protect", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly"],
-  hardening: ["security", "seccomp", "seccompMode", "landlock"],
-  privacy: ["maskSecrets", "antiFingerprint"],
-  triggers: ["triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery"],
+  protect: ["protect", "dbusFilter", "dbusAllow", "dbusDeny", "nestedWayland", "clipboard", "pulseOnly"],
+  hardening: [
+    "security", "seccomp", "seccompMode", "dropCaps",
+    "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
+    "landlockNet", "landlockConnectPorts", "landlockBindPorts",
+  ],
+  privacy: ["maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp"],
+  triggers: ["triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout"],
   programs: ["programForce", "programStart"],
   privileged: ["privileged", "privUid", "privGid"],
   isolation: ["isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel"],
   audit: ["audit", "trace"],
-  limits: ["memory", "pids", "cpu"],
+  limits: [
+    "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
+    "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
+  ],
 };
 
 const NEW_TREE: FormNode[] = [
-  "name",
-  "description",
-  "command",
-  "dataDir",
-  "ramDisk",
-  "encrypt",
-  "filesystem",
-  "preset",
-  "group:network",
-  "group:gui",
-  "group:protect",
-  "group:hardening",
-  "group:privacy",
-  "group:triggers",
-  "group:programs",
-  "group:privileged",
-  "group:isolation",
-  "group:audit",
+  "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
+  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy",
+  "group:triggers", "group:programs", "group:privileged", "group:isolation", "group:limits", "group:audit",
 ];
 
 const EDIT_TREE: FormNode[] = [
-  "description",
-  "command",
-  "hostname",
-  "dataDir",
-  "ramDisk",
-  "filesystem",
-  "preset",
-  "group:network",
-  "group:gui",
-  "group:protect",
-  "group:hardening",
-  "group:privacy",
-  "group:triggers",
-  "group:programs",
-  "group:privileged",
-  "group:isolation",
-  "group:audit",
-  "group:limits",
+  "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
+  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy",
+  "group:triggers", "group:programs", "group:privileged", "group:isolation", "group:limits", "group:audit",
 ];
 
 function isGroupKey(id: string): id is GroupKey {
@@ -337,9 +256,12 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   description: "Description",
   command: "Command",
   hostname: "Hostname",
+  workingDir: "Work dir",
   dataDir: "Data dir",
   ramDisk: "RAM disk",
   encrypt: "Encrypt",
+  autoLock: "Auto-lock",
+  encryptSnapshots: "Encrypt snapshots",
   filesystem: "Filesystem",
   preset: "Preset",
   network: "Network",
@@ -347,6 +269,16 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   netBackend: "Net backend",
   proxy: "Proxy",
   proxyMode: "Proxy mode",
+  dnsEnabled: "DNS enabled",
+  dnsMode: "DNS mode",
+  dnsAllow: "DNS allow",
+  dnsDeny: "DNS deny",
+  dnsServers: "DNS servers",
+  rules: "Firewall rules",
+  ports: "Port forwards",
+  staticIp: "Static IP",
+  staticMac: "Static MAC",
+  incoming: "Incoming",
   wayland: "Wayland",
   x11: "X11",
   audio: "Audio",
@@ -354,20 +286,36 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   dbus: "D-Bus",
   protect: "Portal deny",
   dbusFilter: "D-Bus filter",
+  dbusAllow: "D-Bus allow",
+  dbusDeny: "D-Bus deny",
   nestedWayland: "Nested WL",
   clipboard: "Clipboard",
   pulseOnly: "Pulse only",
   security: "Strict",
   seccomp: "Seccomp",
   seccompMode: "Seccomp mode",
+  dropCaps: "Drop caps",
   landlock: "Landlock",
+  landlockMode: "Landlock mode",
+  landlockAllow: "Landlock allow",
+  landlockDeny: "Landlock deny",
+  landlockAccess: "Landlock access",
+  landlockNet: "Landlock net",
+  landlockConnectPorts: "Landlock connect ports",
+  landlockBindPorts: "Landlock bind ports",
   maskSecrets: "Mask secrets",
+  maskPaths: "Mask paths",
   antiFingerprint: "Anti-fingerprint",
+  fpMachineId: "FP machine-id",
+  fpPasswd: "FP passwd",
+  fpMac: "FP MAC",
+  fpIp: "FP IP",
   triggerInit: "Trigger init",
   triggerStart: "Trigger start",
   triggerStop: "Trigger stop",
   triggerExit: "Trigger exit",
   triggerRecovery: "Trigger recovery",
+  triggerTimeout: "Trigger timeout ms",
   programForce: "Force programs",
   programStart: "Start programs",
   privileged: "Privileged mode",
@@ -383,6 +331,14 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   memory: "Memory MB",
   pids: "PIDs max",
   cpu: "CPU %",
+  processMemory: "Process memory MB",
+  memoryHigh: "Memory high MB",
+  swapMax: "Swap max MB",
+  cpuWeight: "CPU weight",
+  ioWeight: "IO weight",
+  ioMax: "IO max",
+  cpusetCpus: "CPUs",
+  cpusetMems: "Memory nodes",
 };
 
 function formatBytes(n: number): string {
@@ -390,6 +346,131 @@ function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function splitCsvList(value: string): string[] {
+  return value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function formatCsvList(values: string[] | undefined): string {
+  return (values ?? []).join(", ");
+}
+
+function parseRulesField(value: string): NetworkRule[] {
+  const rules: NetworkRule[] = [];
+  for (const raw of value.split(";")) {
+    const spec = raw.trim();
+    if (!spec) continue;
+    const parts = spec.split(/\s+/);
+    const action = parts[0];
+    if (action !== "allow" && action !== "deny") throw new Error(`Rules: "${spec}" — ожидается allow|deny CIDR [PORT] [PROTO]`);
+    if (parts.length < 2) throw new Error(`Rules: "${spec}" — ожидается allow|deny CIDR [PORT] [PROTO]`);
+    const cidr = parts[1] === "*" || parts[1] === "any" ? undefined : parts[1];
+    const portRaw = parts[2] && parts[2] !== "*" ? parts[2] : undefined;
+    const protoRaw = parts[3] ?? "any";
+    if (!["tcp", "udp", "icmp", "any"].includes(protoRaw)) throw new Error(`Rules: неверный протокол "${protoRaw}" в "${spec}"`);
+    rules.push({ action, cidr, port: portRaw, protocol: protoRaw as NetworkRule["protocol"] });
+  }
+  return rules;
+}
+
+function formatRulesField(rules: NetworkRule[] | undefined): string {
+  return (rules ?? [])
+    .map((r) => `${r.action} ${r.cidr ?? "*"} ${r.port ?? "*"} ${r.protocol ?? "any"}`)
+    .join("; ");
+}
+
+function parsePortsField(value: string): PortForward[] {
+  const ports: PortForward[] = [];
+  for (const raw of value.split(",")) {
+    let spec = raw.trim();
+    if (!spec) continue;
+    let protocol: "tcp" | "udp" = "tcp";
+    const slash = spec.lastIndexOf("/");
+    if (slash >= 0) {
+      const p = spec.slice(slash + 1).toLowerCase();
+      if (p !== "tcp" && p !== "udp") throw new Error(`Ports: неверный протокол в "${raw}"`);
+      protocol = p;
+      spec = spec.slice(0, slash);
+    }
+    let hostAddress: string | undefined;
+    const at = spec.lastIndexOf("@");
+    if (at >= 0) {
+      hostAddress = spec.slice(0, at);
+      spec = spec.slice(at + 1);
+    }
+    const m = /^(\d+):(\d+)$/.exec(spec);
+    if (!m) throw new Error(`Ports: "${raw}" — ожидается host:guest[/tcp|udp]`);
+    const host = Number(m[1]);
+    const guest = Number(m[2]);
+    if (!Number.isInteger(host) || host < 1 || host > 65535 || !Number.isInteger(guest) || guest < 1 || guest > 65535) {
+      throw new Error(`Ports: "${raw}" — порт 1..65535`);
+    }
+    ports.push({ host, guest, protocol, hostAddress });
+  }
+  return ports;
+}
+
+function formatPortsField(ports: PortForward[] | undefined): string {
+  return (ports ?? [])
+    .map((p) => `${p.hostAddress ? `${p.hostAddress}@` : ""}${p.host}:${p.guest}${p.protocol === "udp" ? "/udp" : ""}`)
+    .join(", ");
+}
+
+function parsePortListField(value: string, label: string): number[] {
+  const out: number[] = [];
+  for (const raw of value.split(",")) {
+    const s = raw.trim();
+    if (!s) continue;
+    const n = Number(s);
+    if (!Number.isInteger(n) || n < 0 || n > 65535) throw new Error(`${label}: порт 0..65535`);
+    if (!out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+function parseNonNegField(value: string, label: string): number | undefined {
+  const v = value.trim();
+  if (v === "") return undefined;
+  if (!/^\d+$/.test(v)) throw new Error(`${label}: целое число >= 0 или пусто`);
+  return Number(v);
+}
+
+function parseWeightField(value: string, label: string): number | undefined {
+  const v = value.trim();
+  if (v === "") return undefined;
+  if (!/^\d+$/.test(v)) throw new Error(`${label}: целое число 1..10000 или пусто`);
+  const n = Number(v);
+  if (n < 1 || n > 10000) throw new Error(`${label}: целое число 1..10000`);
+  return n;
+}
+
+function parseTriggerTimeoutField(value: string): number {
+  const v = value.trim();
+  if (!/^\d+$/.test(v)) throw new Error("Trigger timeout: целое число 100..120000 мс");
+  const n = Number(v);
+  if (n < 100 || n > 120000) throw new Error("Trigger timeout: 100..120000 мс");
+  return n;
+}
+
+function formatLimitsSummary(v: Record<string, string>): string {
+  const parts = [
+    v.memory?.trim() ? `mem:${v.memory.trim()}MB` : null,
+    v.processMemory?.trim() ? `proc:${v.processMemory.trim()}MB` : null,
+    v.memoryHigh?.trim() ? `high:${v.memoryHigh.trim()}MB` : null,
+    v.swapMax?.trim() ? `swap:${v.swapMax.trim()}MB` : null,
+    v.pids?.trim() ? `pids:${v.pids.trim()}` : null,
+    v.cpu?.trim() ? `cpu:${v.cpu.trim()}%` : null,
+    v.cpuWeight?.trim() ? `cw:${v.cpuWeight.trim()}` : null,
+    v.ioWeight?.trim() ? `iow:${v.ioWeight.trim()}` : null,
+    v.ioMax?.trim() ? "io.max" : null,
+    v.cpusetCpus?.trim() ? `cpus:${v.cpusetCpus.trim()}` : null,
+    v.cpusetMems?.trim() ? `mems:${v.cpusetMems.trim()}` : null,
+  ].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "unlimited";
 }
 
 interface ProcessRow {
@@ -484,21 +565,37 @@ export function App() {
   const [fName, setFName] = createSignal("");
   const [fDesc, setFDesc] = createSignal("");
   const [fCommand, setFCommand] = createSignal("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
+  const [fHostname, setFHostname] = createSignal("");
+  const [fWorkingDir, setFWorkingDir] = createSignal("");
   const [fDataDir, setFDataDir] = createSignal("");
   const [fRamDisk, setFRamDisk] = createSignal(false);
   const [fEncrypt, setFEncrypt] = createSignal(false);
+  const [fAutoLock, setFAutoLock] = createSignal(true);
+  const [fEncryptSnapshots, setFEncryptSnapshots] = createSignal(false);
   const [fMode, setFMode] = createSignal<FilesystemMode>("overlay");
   const [fNet, setFNet] = createSignal(false);
   const [fNetMode, setFNetMode] = createSignal<NetworkMode>("isolated");
   const [fNetBackend, setFNetBackend] = createSignal<NetworkBackend>("auto");
   const [fProxy, setFProxy] = createSignal("");
   const [fProxyMode, setFProxyMode] = createSignal<ProxyMode>("off");
+  const [fDnsEnabled, setFDnsEnabled] = createSignal(true);
+  const [fDnsMode, setFDnsMode] = createSignal<(typeof DNS_MODES)[number]>("any");
+  const [fDnsAllow, setFDnsAllow] = createSignal("");
+  const [fDnsDeny, setFDnsDeny] = createSignal("");
+  const [fDnsServers, setFDnsServers] = createSignal("");
+  const [fRules, setFRules] = createSignal("");
+  const [fPorts, setFPorts] = createSignal("");
+  const [fStaticIp, setFStaticIp] = createSignal("");
+  const [fStaticMac, setFStaticMac] = createSignal("");
+  const [fIncoming, setFIncoming] = createSignal<(typeof INCOMING_MODES)[number]>("deny");
   const [fWayland, setFWayland] = createSignal(true);
   const [fX11, setFX11] = createSignal(true);
   const [fAudio, setFAudio] = createSignal(true);
   const [fGpu, setFGpu] = createSignal(true);
   const [fDbus, setFDbus] = createSignal(true);
   const [fDbusFilter, setFDbusFilter] = createSignal(true);
+  const [fDbusAllow, setFDbusAllow] = createSignal("");
+  const [fDbusDeny, setFDbusDeny] = createSignal("");
   const [fNestedWayland, setFNestedWayland] = createSignal(false);
   const [fClipboard, setFClipboard] = createSignal<ClipboardPolicy>("host");
   const [fPulseOnly, setFPulseOnly] = createSignal(false);
@@ -506,15 +603,29 @@ export function App() {
   const [fStrict, setFStrict] = createSignal(false);
   const [fSeccomp, setFSeccomp] = createSignal(true);
   const [fSeccompMode, setFSeccompMode] = createSignal<SeccompMode>("deny");
+  const [fDropCaps, setFDropCaps] = createSignal(true);
   const [fLandlock, setFLandlock] = createSignal(false);
+  const [fLandlockMode, setFLandlockMode] = createSignal<(typeof LANDLOCK_MODES)[number]>("denylist");
+  const [fLandlockAllow, setFLandlockAllow] = createSignal("");
+  const [fLandlockDeny, setFLandlockDeny] = createSignal("~/.ssh,~/.gnupg,~/.local/share/keyrings");
+  const [fLandlockAccess, setFLandlockAccess] = createSignal<LandlockAccess>("full");
+  const [fLandlockNet, setFLandlockNet] = createSignal(false);
+  const [fLandlockConnectPorts, setFLandlockConnectPorts] = createSignal("");
+  const [fLandlockBindPorts, setFLandlockBindPorts] = createSignal("");
   const [fMaskSecrets, setFMaskSecrets] = createSignal(false);
+  const [fMaskPaths, setFMaskPaths] = createSignal("");
   const [fAntiFingerprint, setFAntiFingerprint] = createSignal(false);
+  const [fFpMachineId, setFFpMachineId] = createSignal(false);
+  const [fFpPasswd, setFFpPasswd] = createSignal(false);
+  const [fFpMac, setFFpMac] = createSignal(false);
+  const [fFpIp, setFFpIp] = createSignal(false);
   const [fPreset, setFPreset] = createSignal("none");
   const [fTrigInit, setFTrigInit] = createSignal("");
   const [fTrigStart, setFTrigStart] = createSignal("");
   const [fTrigStop, setFTrigStop] = createSignal("");
   const [fTrigExit, setFTrigExit] = createSignal("");
   const [fTrigRecovery, setFTrigRecovery] = createSignal("");
+  const [fTrigTimeout, setFTrigTimeout] = createSignal("10000");
   const [fProgramForce, setFProgramForce] = createSignal("");
   const [fProgramStart, setFProgramStart] = createSignal("");
   const [fPrivileged, setFPrivileged] = createSignal(false);
@@ -527,6 +638,17 @@ export function App() {
   const [fVmKernel, setFVmKernel] = createSignal("");
   const [fAudit, setFAudit] = createSignal(true);
   const [fTrace, setFTrace] = createSignal(false);
+  const [fMem, setFMem] = createSignal("");
+  const [fPids, setFPids] = createSignal("");
+  const [fCpu, setFCpu] = createSignal("");
+  const [fProcessMem, setFProcessMem] = createSignal("");
+  const [fMemoryHigh, setFMemoryHigh] = createSignal("");
+  const [fSwapMax, setFSwapMax] = createSignal("");
+  const [fCpuWeight, setFCpuWeight] = createSignal("");
+  const [fIoWeight, setFIoWeight] = createSignal("");
+  const [fIoMax, setFIoMax] = createSignal("");
+  const [fCpusetCpus, setFCpusetCpus] = createSignal("");
+  const [fCpusetMems, setFCpusetMems] = createSignal("");
 
   // edit-box form
   const [eField, setEField] = createSignal<FormRowId>("description");
@@ -534,20 +656,36 @@ export function App() {
   const [eDesc, setEDesc] = createSignal("");
   const [eCommand, setECommand] = createSignal("");
   const [eHostname, setEHostname] = createSignal("");
+  const [eWorkingDir, setEWorkingDir] = createSignal("");
   const [eDataDir, setEDataDir] = createSignal("");
   const [eRamDisk, setERamDisk] = createSignal(false);
+  const [eEncrypt, setEEncrypt] = createSignal(false);
+  const [eAutoLock, setEAutoLock] = createSignal(true);
+  const [eEncryptSnapshots, setEEncryptSnapshots] = createSignal(false);
   const [eMode, setEMode] = createSignal<FilesystemMode>("overlay");
   const [eNet, setENet] = createSignal(false);
   const [eNetMode, setENetMode] = createSignal<NetworkMode>("isolated");
   const [eNetBackend, setENetBackend] = createSignal<NetworkBackend>("auto");
   const [eProxy, setEProxy] = createSignal("");
   const [eProxyMode, setEProxyMode] = createSignal<ProxyMode>("off");
+  const [eDnsEnabled, setEDnsEnabled] = createSignal(true);
+  const [eDnsMode, setEDnsMode] = createSignal<(typeof DNS_MODES)[number]>("any");
+  const [eDnsAllow, setEDnsAllow] = createSignal("");
+  const [eDnsDeny, setEDnsDeny] = createSignal("");
+  const [eDnsServers, setEDnsServers] = createSignal("");
+  const [eRules, setERules] = createSignal("");
+  const [ePorts, setEPorts] = createSignal("");
+  const [eStaticIp, setEStaticIp] = createSignal("");
+  const [eStaticMac, setEStaticMac] = createSignal("");
+  const [eIncoming, setEIncoming] = createSignal<(typeof INCOMING_MODES)[number]>("deny");
   const [eWayland, setEWayland] = createSignal(true);
   const [eX11, setEX11] = createSignal(true);
   const [eAudio, setEAudio] = createSignal(true);
   const [eGpu, setEGpu] = createSignal(true);
   const [eDbus, setEDbus] = createSignal(true);
   const [eDbusFilter, setEDbusFilter] = createSignal(true);
+  const [eDbusAllow, setEDbusAllow] = createSignal("");
+  const [eDbusDeny, setEDbusDeny] = createSignal("");
   const [eNestedWayland, setENestedWayland] = createSignal(false);
   const [eClipboard, setEClipboard] = createSignal<ClipboardPolicy>("host");
   const [ePulseOnly, setEPulseOnly] = createSignal(false);
@@ -555,15 +693,29 @@ export function App() {
   const [eStrict, setEStrict] = createSignal(false);
   const [eSeccomp, setESeccomp] = createSignal(true);
   const [eSeccompMode, setESeccompMode] = createSignal<SeccompMode>("deny");
+  const [eDropCaps, setEDropCaps] = createSignal(true);
   const [eLandlock, setELandlock] = createSignal(false);
+  const [eLandlockMode, setELandlockMode] = createSignal<(typeof LANDLOCK_MODES)[number]>("denylist");
+  const [eLandlockAllow, setELandlockAllow] = createSignal("");
+  const [eLandlockDeny, setELandlockDeny] = createSignal("~/.ssh,~/.gnupg,~/.local/share/keyrings");
+  const [eLandlockAccess, setELandlockAccess] = createSignal<LandlockAccess>("full");
+  const [eLandlockNet, setELandlockNet] = createSignal(false);
+  const [eLandlockConnectPorts, setELandlockConnectPorts] = createSignal("");
+  const [eLandlockBindPorts, setELandlockBindPorts] = createSignal("");
   const [eMaskSecrets, setEMaskSecrets] = createSignal(false);
+  const [eMaskPaths, setEMaskPaths] = createSignal("");
   const [eAntiFingerprint, setEAntiFingerprint] = createSignal(false);
+  const [eFpMachineId, setEFpMachineId] = createSignal(false);
+  const [eFpPasswd, setEFpPasswd] = createSignal(false);
+  const [eFpMac, setEFpMac] = createSignal(false);
+  const [eFpIp, setEFpIp] = createSignal(false);
   const [ePreset, setEPreset] = createSignal("none");
   const [eTrigInit, setETrigInit] = createSignal("");
   const [eTrigStart, setETrigStart] = createSignal("");
   const [eTrigStop, setETrigStop] = createSignal("");
   const [eTrigExit, setETrigExit] = createSignal("");
   const [eTrigRecovery, setETrigRecovery] = createSignal("");
+  const [eTrigTimeout, setETrigTimeout] = createSignal("10000");
   const [eProgramForce, setEProgramForce] = createSignal("");
   const [eProgramStart, setEProgramStart] = createSignal("");
   const [ePrivileged, setEPrivileged] = createSignal(false);
@@ -579,6 +731,14 @@ export function App() {
   const [eMem, setEMem] = createSignal("");
   const [ePids, setEPids] = createSignal("");
   const [eCpu, setECpu] = createSignal("");
+  const [eProcessMem, setEProcessMem] = createSignal("");
+  const [eMemoryHigh, setEMemoryHigh] = createSignal("");
+  const [eSwapMax, setESwapMax] = createSignal("");
+  const [eCpuWeight, setECpuWeight] = createSignal("");
+  const [eIoWeight, setEIoWeight] = createSignal("");
+  const [eIoMax, setEIoMax] = createSignal("");
+  const [eCpusetCpus, setECpusetCpus] = createSignal("");
+  const [eCpusetMems, setECpusetMems] = createSignal("");
 
   // files preview (files tab)
   const [changes, setChanges] = createSignal<ChangeEntry[]>([]);
@@ -674,8 +834,20 @@ export function App() {
 
   function newGroupSummary(gid: GroupId): string {
     switch (gid) {
-      case "network":
-        return `${fNetMode()}${fNetMode() !== "isolated" ? ` · ${fNetBackend()}` : ""}${fProxy().trim() ? ` · proxy:${fProxyMode()}` : ""}`;
+      case "network": {
+        const bits: string[] = [fNetMode()];
+        if (fNetMode() !== "isolated") {
+          bits.push(fNetBackend());
+          if (fDnsEnabled()) bits.push(`dns:${fDnsMode()}`);
+          const ruleCount = fRules().split(";").filter((x) => x.trim()).length;
+          if (ruleCount) bits.push(`rules:${ruleCount}`);
+          const portCount = fPorts().split(",").filter((x) => x.trim()).length;
+          if (portCount) bits.push(`ports:${portCount}`);
+          if (fStaticIp().trim() || fStaticMac().trim()) bits.push("static");
+        }
+        if (fProxy().trim()) bits.push(`proxy:${fProxyMode()}`);
+        return bits.join(" · ");
+      }
       case "gui": {
         const list = [
           fWayland() ? "wayland" : null,
@@ -687,11 +859,13 @@ export function App() {
         return list.length ? list.join(" + ") : "off";
       }
       case "protect":
-        return `portal:${fProtect() ? "on" : "off"} nested:${fNestedWayland() ? "on" : "off"} clip:${fClipboard()} ${fPulseOnly() ? "pulse" : "full"} dbus:${fDbusFilter() ? "filter" : "full"}`;
+        return `portal:${fProtect() ? "on" : "off"} nested:${fNestedWayland() ? "on" : "off"} clip:${fClipboard()} ${fPulseOnly() ? "pulse" : "full"} dbus:${fDbusFilter() ? "filter" : "full"}${fDbusAllow().trim() ? " +allow" : ""}${fDbusDeny().trim() ? " +deny" : ""}`;
       case "hardening":
-        return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fLandlock() ? " · landlock" : ""} · ${fStrict() ? "strict" : "compat"}`;
-      case "privacy":
-        return [fMaskSecrets() ? "mask" : null, fAntiFingerprint() ? "fingerprint" : null].filter(Boolean).join(" · ") || "off";
+        return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fDropCaps() ? "" : " · caps:keep"} · landlock:${fLandlock() ? `${fLandlockMode()}${fLandlockNet() ? "+net" : ""}` : "off"} · ${fStrict() ? "strict" : "compat"}`;
+      case "privacy": {
+        const fp = [fFpMachineId() ? "id" : null, fFpPasswd() ? "passwd" : null, fFpMac() ? "mac" : null, fFpIp() ? "ip" : null].filter(Boolean);
+        return [fMaskSecrets() ? "secrets" : null, fMaskPaths().trim() ? `paths:${splitCsvList(fMaskPaths()).length}` : null, fAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
+      }
       case "triggers": {
         const parts = [
           splitCmdList(fTrigInit()).length ? `init:${splitCmdList(fTrigInit()).length}` : null,
@@ -700,6 +874,7 @@ export function App() {
           splitCmdList(fTrigExit()).length ? `exit:${splitCmdList(fTrigExit()).length}` : null,
           splitCmdList(fTrigRecovery()).length ? `recovery:${splitCmdList(fTrigRecovery()).length}` : null,
         ].filter(Boolean);
+        if (fTrigTimeout().trim() && fTrigTimeout().trim() !== "10000") parts.push(`timeout:${fTrigTimeout().trim()}ms`);
         return parts.length ? parts.join(" · ") : "off";
       }
       case "programs": {
@@ -720,14 +895,30 @@ export function App() {
       case "audit":
         return [fAudit() ? "audit" : null, fTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
-        return "";
+        return formatLimitsSummary({
+          memory: fMem(), pids: fPids(), cpu: fCpu(), processMemory: fProcessMem(), memoryHigh: fMemoryHigh(),
+          swapMax: fSwapMax(), cpuWeight: fCpuWeight(), ioWeight: fIoWeight(), ioMax: fIoMax(),
+          cpusetCpus: fCpusetCpus(), cpusetMems: fCpusetMems(),
+        });
     }
   }
 
   function editGroupSummary(gid: GroupId): string {
     switch (gid) {
-      case "network":
-        return `${eNetMode()}${eNetMode() !== "isolated" ? ` · ${eNetBackend()}` : ""}${eProxy().trim() ? ` · proxy:${eProxyMode()}` : ""}`;
+      case "network": {
+        const bits: string[] = [eNetMode()];
+        if (eNetMode() !== "isolated") {
+          bits.push(eNetBackend());
+          if (eDnsEnabled()) bits.push(`dns:${eDnsMode()}`);
+          const ruleCount = eRules().split(";").filter((x) => x.trim()).length;
+          if (ruleCount) bits.push(`rules:${ruleCount}`);
+          const portCount = ePorts().split(",").filter((x) => x.trim()).length;
+          if (portCount) bits.push(`ports:${portCount}`);
+          if (eStaticIp().trim() || eStaticMac().trim()) bits.push("static");
+        }
+        if (eProxy().trim()) bits.push(`proxy:${eProxyMode()}`);
+        return bits.join(" · ");
+      }
       case "gui": {
         const list = [
           eWayland() ? "wayland" : null,
@@ -739,11 +930,13 @@ export function App() {
         return list.length ? list.join(" + ") : "off";
       }
       case "protect":
-        return `portal:${eProtect() ? "on" : "off"} nested:${eNestedWayland() ? "on" : "off"} clip:${eClipboard()} ${ePulseOnly() ? "pulse" : "full"} dbus:${eDbusFilter() ? "filter" : "full"}`;
+        return `portal:${eProtect() ? "on" : "off"} nested:${eNestedWayland() ? "on" : "off"} clip:${eClipboard()} ${ePulseOnly() ? "pulse" : "full"} dbus:${eDbusFilter() ? "filter" : "full"}${eDbusAllow().trim() ? " +allow" : ""}${eDbusDeny().trim() ? " +deny" : ""}`;
       case "hardening":
-        return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eLandlock() ? " · landlock" : ""} · ${eStrict() ? "strict" : "compat"}`;
-      case "privacy":
-        return [eMaskSecrets() ? "mask" : null, eAntiFingerprint() ? "fingerprint" : null].filter(Boolean).join(" · ") || "off";
+        return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eDropCaps() ? "" : " · caps:keep"} · landlock:${eLandlock() ? `${eLandlockMode()}${eLandlockNet() ? "+net" : ""}` : "off"} · ${eStrict() ? "strict" : "compat"}`;
+      case "privacy": {
+        const fp = [eFpMachineId() ? "id" : null, eFpPasswd() ? "passwd" : null, eFpMac() ? "mac" : null, eFpIp() ? "ip" : null].filter(Boolean);
+        return [eMaskSecrets() ? "secrets" : null, eMaskPaths().trim() ? `paths:${splitCsvList(eMaskPaths()).length}` : null, eAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
+      }
       case "triggers": {
         const parts = [
           splitCmdList(eTrigInit()).length ? `init:${splitCmdList(eTrigInit()).length}` : null,
@@ -752,6 +945,7 @@ export function App() {
           splitCmdList(eTrigExit()).length ? `exit:${splitCmdList(eTrigExit()).length}` : null,
           splitCmdList(eTrigRecovery()).length ? `recovery:${splitCmdList(eTrigRecovery()).length}` : null,
         ].filter(Boolean);
+        if (eTrigTimeout().trim() && eTrigTimeout().trim() !== "10000") parts.push(`timeout:${eTrigTimeout().trim()}ms`);
         return parts.length ? parts.join(" · ") : "off";
       }
       case "programs": {
@@ -772,15 +966,11 @@ export function App() {
       case "audit":
         return [eAudit() ? "audit" : null, eTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
-        return (
-          [
-            eMem().trim() ? `${eMem().trim()}MB` : null,
-            ePids().trim() ? `${ePids().trim()} pids` : null,
-            eCpu().trim() ? `${eCpu().trim()}% cpu` : null,
-          ]
-            .filter(Boolean)
-            .join(" · ") || "unlimited"
-        );
+        return formatLimitsSummary({
+          memory: eMem(), pids: ePids(), cpu: eCpu(), processMemory: eProcessMem(), memoryHigh: eMemoryHigh(),
+          swapMax: eSwapMax(), cpuWeight: eCpuWeight(), ioWeight: eIoWeight(), ioMax: eIoMax(),
+          cpusetCpus: eCpusetCpus(), cpusetMems: eCpusetMems(),
+        });
     }
   }
 
@@ -1098,27 +1288,69 @@ Esc clears the selection.
     void refresh(false);
   }
 
+  function limitsFromFields(v: {
+    memory: string; pids: string; cpu: string; processMemory: string; memoryHigh: string;
+    swapMax: string; cpuWeight: string; ioWeight: string; ioMax: string; cpusetCpus: string; cpusetMems: string;
+  }): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    const setPos = (value: string, label: string, key: string) => {
+      const n = parseLimitField(value, label);
+      if (n !== undefined) out[key] = n;
+    };
+    setPos(v.memory, "Memory MB", "memoryMb");
+    setPos(v.pids, "PIDs max", "pidsMax");
+    setPos(v.cpu, "CPU %", "cpuPercent");
+    setPos(v.processMemory, "Process memory MB", "processMemoryMb");
+    setPos(v.memoryHigh, "Memory high MB", "memoryHighMb");
+    const swap = parseNonNegField(v.swapMax, "Swap max MB");
+    if (swap !== undefined) out.memorySwapMaxMb = swap;
+    const cw = parseWeightField(v.cpuWeight, "CPU weight");
+    if (cw !== undefined) out.cpuWeight = cw;
+    const iw = parseWeightField(v.ioWeight, "IO weight");
+    if (iw !== undefined) out.ioWeight = iw;
+    if (v.ioMax.trim()) out.ioMax = v.ioMax.trim();
+    if (v.cpusetCpus.trim()) out.cpusetCpus = v.cpusetCpus.trim();
+    if (v.cpusetMems.trim()) out.cpusetMems = v.cpusetMems.trim();
+    return out;
+  }
+
   function resetForm() {
     setField("name");
     setFExpanded(new Set<GroupId>());
     setFName("");
     setFDesc("");
     setFCommand("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
+    setFHostname("");
+    setFWorkingDir("");
     setFDataDir("");
     setFRamDisk(false);
     setFEncrypt(false);
+    setFAutoLock(true);
+    setFEncryptSnapshots(false);
     setFMode("overlay");
     setFNet(false);
     setFNetMode("isolated");
     setFNetBackend("auto");
     setFProxy("");
     setFProxyMode("off");
+    setFDnsEnabled(true);
+    setFDnsMode("any");
+    setFDnsAllow("");
+    setFDnsDeny("");
+    setFDnsServers("");
+    setFRules("");
+    setFPorts("");
+    setFStaticIp("");
+    setFStaticMac("");
+    setFIncoming("deny");
     setFWayland(true);
     setFX11(true);
     setFAudio(true);
     setFGpu(true);
     setFDbus(true);
     setFDbusFilter(true);
+    setFDbusAllow("");
+    setFDbusDeny("");
     setFNestedWayland(false);
     setFClipboard("host");
     setFPulseOnly(false);
@@ -1126,15 +1358,29 @@ Esc clears the selection.
     setFStrict(false);
     setFSeccomp(true);
     setFSeccompMode("deny");
+    setFDropCaps(true);
     setFLandlock(false);
+    setFLandlockMode("denylist");
+    setFLandlockAllow("");
+    setFLandlockDeny("~/.ssh,~/.gnupg,~/.local/share/keyrings");
+    setFLandlockAccess("full");
+    setFLandlockNet(false);
+    setFLandlockConnectPorts("");
+    setFLandlockBindPorts("");
     setFMaskSecrets(false);
+    setFMaskPaths("");
     setFAntiFingerprint(false);
+    setFFpMachineId(false);
+    setFFpPasswd(false);
+    setFFpMac(false);
+    setFFpIp(false);
     setFPreset("none");
     setFTrigInit("");
     setFTrigStart("");
     setFTrigStop("");
     setFTrigExit("");
     setFTrigRecovery("");
+    setFTrigTimeout("10000");
     setFProgramForce("");
     setFProgramStart("");
     setFPrivileged(false);
@@ -1147,6 +1393,17 @@ Esc clears the selection.
     setFVmKernel("");
     setFAudit(true);
     setFTrace(false);
+    setFMem("");
+    setFPids("");
+    setFCpu("");
+    setFProcessMem("");
+    setFMemoryHigh("");
+    setFSwapMax("");
+    setFCpuWeight("");
+    setFIoWeight("");
+    setFIoMax("");
+    setFCpusetCpus("");
+    setFCpusetMems("");
   }
 
   async function createBox() {
@@ -1155,12 +1412,28 @@ Esc clears the selection.
       showToast("error", "Name: [a-zA-Z0-9][a-zA-Z0-9._-]{0,47}");
       return;
     }
+    let limitsInput: Record<string, unknown>;
+    let rulesInput: NetworkRule[];
+    let portsInput: PortForward[];
+    let connectPortsInput: number[];
+    let bindPortsInput: number[];
+    let triggerTimeout: number;
     try {
       parseOptionalId(fPrivUid(), "Privileged UID");
       parseOptionalId(fPrivGid(), "Privileged GID");
       parseVmInt(fVmCpus(), "VM vCPUs", 1, 64, 2);
       parseVmInt(fVmMemory(), "VM memory MB", 128, 262144, 1024);
       parseVmInt(fVmDisk(), "VM disk MB", 256, 1048576, 2048);
+      rulesInput = parseRulesField(fRules());
+      portsInput = parsePortsField(fPorts());
+      connectPortsInput = parsePortListField(fLandlockConnectPorts(), "Landlock connect ports");
+      bindPortsInput = parsePortListField(fLandlockBindPorts(), "Landlock bind ports");
+      triggerTimeout = parseTriggerTimeoutField(fTrigTimeout());
+      limitsInput = limitsFromFields({
+        memory: fMem(), pids: fPids(), cpu: fCpu(), processMemory: fProcessMem(), memoryHigh: fMemoryHigh(),
+        swapMax: fSwapMax(), cpuWeight: fCpuWeight(), ioWeight: fIoWeight(), ioMax: fIoMax(),
+        cpusetCpus: fCpusetCpus(), cpusetMems: fCpusetMems(),
+      });
     } catch (error) {
       showToast("error", error instanceof Error ? error.message : String(error));
       return;
@@ -1178,12 +1451,14 @@ Esc clears the selection.
           name,
           description: fDesc().trim(),
           command: fCommand().trim() || undefined,
+          hostname: fHostname().trim() || undefined,
+          workingDir: fWorkingDir().trim() || undefined,
           storagePath: fDataDir().trim() || undefined,
           ramDisk: fRamDisk(),
           encryption: {
             enabled: fEncrypt(),
-            autoLock: true,
-            encryptSnapshots: false,
+            autoLock: fAutoLock(),
+            encryptSnapshots: fEncryptSnapshots(),
           },
           containerPassword,
           triggers: {
@@ -1192,7 +1467,7 @@ Esc clears the selection.
             stop: splitCmdList(fTrigStop()),
             exit: splitCmdList(fTrigExit()),
             recovery: splitCmdList(fTrigRecovery()),
-            timeoutMs: 10000,
+            timeoutMs: triggerTimeout,
           },
           programs: {
             force: splitCmdList(fProgramForce()),
@@ -1218,6 +1493,18 @@ Esc clears the selection.
           networkBackend: fNetBackend(),
           proxy: fProxy().trim() || undefined,
           proxyMode: fProxy().trim() ? fProxyMode() : "off",
+          dns: {
+            enabled: fDnsEnabled(),
+            mode: fDnsMode(),
+            allow: splitCsvList(fDnsAllow()),
+            deny: splitCsvList(fDnsDeny()),
+            servers: splitCsvList(fDnsServers()),
+          },
+          rules: rulesInput,
+          ports: portsInput,
+          staticIp: fStaticIp().trim() || undefined,
+          staticMac: fStaticMac().trim() || undefined,
+          incoming: fIncoming(),
           gui: {
             enabled: fWayland() || fX11() || fAudio() || fGpu() || fDbus(),
             wayland: fWayland(),
@@ -1226,6 +1513,8 @@ Esc clears the selection.
             gpu: fGpu(),
             dbus: fDbus(),
             dbusFilter: fDbusFilter(),
+            dbusAllow: splitCsvList(fDbusAllow()),
+            dbusDeny: splitCsvList(fDbusDeny()),
             nestedWayland: fNestedWayland(),
             clipboard: fClipboard(),
             audioPolicy: fPulseOnly() ? "pulse" : "full",
@@ -1235,19 +1524,32 @@ Esc clears the selection.
             seccomp: fSeccomp(),
             seccompMode: fSeccompMode(),
             disableUserns: fStrict(),
-            dropCaps: true,
-            landlock: { enabled: fLandlock() },
+            dropCaps: fDropCaps(),
+            landlock: {
+              enabled: fLandlock(),
+              mode: fLandlockMode(),
+              allow: splitCsvList(fLandlockAllow()),
+              deny: splitCsvList(fLandlockDeny()),
+              access: fLandlockAccess(),
+              network: {
+                enabled: fLandlockNet(),
+                connectPorts: connectPortsInput,
+                bindPorts: bindPortsInput,
+              },
+            },
           },
           privacy: {
             maskSecrets: fMaskSecrets(),
+            maskPaths: splitCsvList(fMaskPaths()),
             antiFingerprint: fAntiFingerprint(),
             fingerprint: {
-              machineId: fAntiFingerprint(),
-              passwd: fAntiFingerprint(),
-              mac: fAntiFingerprint(),
-              ip: fAntiFingerprint(),
+              machineId: fFpMachineId(),
+              passwd: fFpPasswd(),
+              mac: fFpMac(),
+              ip: fFpIp(),
             },
           },
+          limits: limitsInput,
           audit: fAudit(),
           trace: fTrace(),
         },
@@ -1275,20 +1577,36 @@ Esc clears the selection.
     setEDesc(c.description ?? "");
     setECommand(c.command);
     setEHostname(c.hostname ?? c.name);
+    setEWorkingDir(c.workingDir ?? "");
     setEDataDir(c.storagePath ?? "");
     setERamDisk(c.ramDisk);
+    setEEncrypt(Boolean(c.encryption?.enabled));
+    setEAutoLock(c.encryption?.autoLock ?? true);
+    setEEncryptSnapshots(Boolean(c.encryption?.encryptSnapshots));
     setEMode(c.filesystem.mode);
     setENet(c.network.enabled);
     setENetMode(c.network.mode);
     setENetBackend(c.network.backend ?? "auto");
     setEProxy(c.network.proxy ?? "");
     setEProxyMode(c.network.proxyMode);
+    setEDnsEnabled(c.network.dns?.enabled ?? true);
+    setEDnsMode(c.network.dns?.mode ?? "any");
+    setEDnsAllow(formatCsvList(c.network.dns?.allow));
+    setEDnsDeny(formatCsvList(c.network.dns?.deny));
+    setEDnsServers(formatCsvList(c.network.dns?.servers));
+    setERules(formatRulesField(c.network.rules));
+    setEPorts(formatPortsField(c.network.ports));
+    setEStaticIp(c.network.staticIp ?? "");
+    setEStaticMac(c.network.staticMac ?? "");
+    setEIncoming(c.network.incoming === "allow" ? "allow" : "deny");
     setEWayland(c.gui.enabled && c.gui.wayland);
     setEX11(c.gui.enabled && c.gui.x11);
     setEAudio(c.gui.enabled && c.gui.audio);
     setEGpu(c.gui.enabled && c.gui.gpu);
     setEDbus(c.gui.enabled && c.gui.dbus);
     setEDbusFilter(c.gui.dbusFilter ?? true);
+    setEDbusAllow(formatCsvList(c.gui.dbusAllow));
+    setEDbusDeny(formatCsvList(c.gui.dbusDeny));
     setENestedWayland(Boolean(c.gui.nestedWayland));
     setEClipboard(c.gui.clipboard ?? "host");
     setEPulseOnly(c.gui.audioPolicy === "pulse");
@@ -1296,15 +1614,29 @@ Esc clears the selection.
     setEStrict(c.security.disableUserns);
     setESeccomp(c.security.seccomp);
     setESeccompMode(c.security.seccompMode);
+    setEDropCaps(c.security.dropCaps ?? true);
     setELandlock(c.security.landlock.enabled);
+    setELandlockMode(c.security.landlock.mode === "allowlist" ? "allowlist" : "denylist");
+    setELandlockAllow(formatCsvList(c.security.landlock.allow));
+    setELandlockDeny(formatCsvList(c.security.landlock.deny));
+    setELandlockAccess(c.security.landlock.access ?? "full");
+    setELandlockNet(Boolean(c.security.landlock.network?.enabled));
+    setELandlockConnectPorts(formatCsvList((c.security.landlock.network?.connectPorts ?? []).map(String)));
+    setELandlockBindPorts(formatCsvList((c.security.landlock.network?.bindPorts ?? []).map(String)));
     setEMaskSecrets(c.privacy.maskSecrets);
+    setEMaskPaths(formatCsvList(c.privacy.maskPaths));
     setEAntiFingerprint(c.privacy.antiFingerprint);
+    setEFpMachineId(Boolean(c.privacy.fingerprint?.machineId));
+    setEFpPasswd(Boolean(c.privacy.fingerprint?.passwd));
+    setEFpMac(Boolean(c.privacy.fingerprint?.mac));
+    setEFpIp(Boolean(c.privacy.fingerprint?.ip));
     setEPreset(c.preset && (PRESET_NAMES as readonly string[]).includes(c.preset) ? c.preset : "none");
     setETrigInit(joinCmdList(c.triggers?.init));
     setETrigStart(joinCmdList(c.triggers?.start));
     setETrigStop(joinCmdList(c.triggers?.stop));
     setETrigExit(joinCmdList(c.triggers?.exit));
     setETrigRecovery(joinCmdList(c.triggers?.recovery));
+    setETrigTimeout(String(c.triggers?.timeoutMs ?? 10000));
     setEProgramForce(joinCmdList(c.programs?.force));
     setEProgramStart(joinCmdList(c.programs?.start));
     setEPrivileged(Boolean(c.privileged?.enabled));
@@ -1317,9 +1649,17 @@ Esc clears the selection.
     setEVmKernel(c.isolation?.microvm?.kernel ?? "");
     setEAudit(c.audit ?? true);
     setETrace(c.trace ?? false);
-    setEMem(c.limits.memoryMb ? String(c.limits.memoryMb) : "");
-    setEPids(c.limits.pidsMax ? String(c.limits.pidsMax) : "");
-    setECpu(c.limits.cpuPercent ? String(c.limits.cpuPercent) : "");
+    setEMem(c.limits.memoryMb !== undefined ? String(c.limits.memoryMb) : "");
+    setEPids(c.limits.pidsMax !== undefined ? String(c.limits.pidsMax) : "");
+    setECpu(c.limits.cpuPercent !== undefined ? String(c.limits.cpuPercent) : "");
+    setEProcessMem(c.limits.processMemoryMb !== undefined ? String(c.limits.processMemoryMb) : "");
+    setEMemoryHigh(c.limits.memoryHighMb !== undefined ? String(c.limits.memoryHighMb) : "");
+    setESwapMax(c.limits.memorySwapMaxMb !== undefined ? String(c.limits.memorySwapMaxMb) : "");
+    setECpuWeight(c.limits.cpuWeight !== undefined ? String(c.limits.cpuWeight) : "");
+    setEIoWeight(c.limits.ioWeight !== undefined ? String(c.limits.ioWeight) : "");
+    setEIoMax(c.limits.ioMax ?? "");
+    setECpusetCpus(c.limits.cpusetCpus ?? "");
+    setECpusetMems(c.limits.cpusetMems ?? "");
     setEField("description");
     setEExpanded(new Set<GroupId>());
     setView("edit");
@@ -1370,13 +1710,42 @@ Esc clears the selection.
       if (patch.security.seccomp !== undefined) setFSeccomp(patch.security.seccomp);
       if (patch.security.seccompMode !== undefined) setFSeccompMode(patch.security.seccompMode);
       if (patch.security.disableUserns !== undefined) setFStrict(patch.security.disableUserns);
-      if (patch.security.landlock?.enabled !== undefined) setFLandlock(patch.security.landlock.enabled);
+      const ll = patch.security.landlock;
+      if (ll) {
+        if (ll.enabled !== undefined) setFLandlock(ll.enabled);
+        if (ll.mode !== undefined) setFLandlockMode(ll.mode);
+        if (ll.allow !== undefined) setFLandlockAllow(formatCsvList(ll.allow));
+        if (ll.deny !== undefined) setFLandlockDeny(formatCsvList(ll.deny));
+        if (ll.access !== undefined) setFLandlockAccess(ll.access);
+        if (ll.network) {
+          if (ll.network.enabled !== undefined) setFLandlockNet(ll.network.enabled);
+          if (ll.network.connectPorts !== undefined) setFLandlockConnectPorts(formatCsvList(ll.network.connectPorts.map(String)));
+          if (ll.network.bindPorts !== undefined) setFLandlockBindPorts(formatCsvList(ll.network.bindPorts.map(String)));
+        }
+      }
     }
     if (patch.privacy) {
       if (patch.privacy.maskSecrets !== undefined) setFMaskSecrets(patch.privacy.maskSecrets);
+      if (patch.privacy.maskPaths !== undefined) setFMaskPaths(formatCsvList(patch.privacy.maskPaths));
       const fp = patch.privacy.fingerprint;
-      if (patch.privacy.antiFingerprint !== undefined) setFAntiFingerprint(patch.privacy.antiFingerprint);
-      else if (fp && Object.values(fp).some((v) => v === true)) setFAntiFingerprint(true);
+      if (patch.privacy.antiFingerprint !== undefined) {
+        const v = patch.privacy.antiFingerprint;
+        setFAntiFingerprint(v);
+        if (!fp) {
+          setFFpMachineId(v);
+          setFFpPasswd(v);
+          setFFpMac(v);
+          setFFpIp(v);
+        }
+      } else if (fp && Object.values(fp).some((v) => v === true)) {
+        setFAntiFingerprint(true);
+      }
+      if (fp) {
+        if (fp.machineId !== undefined) setFFpMachineId(fp.machineId);
+        if (fp.passwd !== undefined) setFFpPasswd(fp.passwd);
+        if (fp.mac !== undefined) setFFpMac(fp.mac);
+        if (fp.ip !== undefined) setFFpIp(fp.ip);
+      }
     }
     if (patch.network) {
       if (patch.network.mode !== undefined) {
@@ -1417,13 +1786,42 @@ Esc clears the selection.
       if (patch.security.seccomp !== undefined) setESeccomp(patch.security.seccomp);
       if (patch.security.seccompMode !== undefined) setESeccompMode(patch.security.seccompMode);
       if (patch.security.disableUserns !== undefined) setEStrict(patch.security.disableUserns);
-      if (patch.security.landlock?.enabled !== undefined) setELandlock(patch.security.landlock.enabled);
+      const ll = patch.security.landlock;
+      if (ll) {
+        if (ll.enabled !== undefined) setELandlock(ll.enabled);
+        if (ll.mode !== undefined) setELandlockMode(ll.mode);
+        if (ll.allow !== undefined) setELandlockAllow(formatCsvList(ll.allow));
+        if (ll.deny !== undefined) setELandlockDeny(formatCsvList(ll.deny));
+        if (ll.access !== undefined) setELandlockAccess(ll.access);
+        if (ll.network) {
+          if (ll.network.enabled !== undefined) setELandlockNet(ll.network.enabled);
+          if (ll.network.connectPorts !== undefined) setELandlockConnectPorts(formatCsvList(ll.network.connectPorts.map(String)));
+          if (ll.network.bindPorts !== undefined) setELandlockBindPorts(formatCsvList(ll.network.bindPorts.map(String)));
+        }
+      }
     }
     if (patch.privacy) {
       if (patch.privacy.maskSecrets !== undefined) setEMaskSecrets(patch.privacy.maskSecrets);
+      if (patch.privacy.maskPaths !== undefined) setEMaskPaths(formatCsvList(patch.privacy.maskPaths));
       const fp = patch.privacy.fingerprint;
-      if (patch.privacy.antiFingerprint !== undefined) setEAntiFingerprint(patch.privacy.antiFingerprint);
-      else if (fp && Object.values(fp).some((v) => v === true)) setEAntiFingerprint(true);
+      if (patch.privacy.antiFingerprint !== undefined) {
+        const v = patch.privacy.antiFingerprint;
+        setEAntiFingerprint(v);
+        if (!fp) {
+          setEFpMachineId(v);
+          setEFpPasswd(v);
+          setEFpMac(v);
+          setEFpIp(v);
+        }
+      } else if (fp && Object.values(fp).some((v) => v === true)) {
+        setEAntiFingerprint(true);
+      }
+      if (fp) {
+        if (fp.machineId !== undefined) setEFpMachineId(fp.machineId);
+        if (fp.passwd !== undefined) setEFpPasswd(fp.passwd);
+        if (fp.mac !== undefined) setEFpMac(fp.mac);
+        if (fp.ip !== undefined) setEFpIp(fp.ip);
+      }
     }
     if (patch.network) {
       if (patch.network.mode !== undefined) {
@@ -1447,16 +1845,29 @@ Esc clears the selection.
   async function saveEdit() {
     const box = selectedBox();
     if (!box) return;
+    let containerPassword: string | undefined;
+    if (eEncrypt() && !box.config.encryption.enabled) {
+      const pw = await askPassword("Container password", `Encrypt container for "${box.config.name}"`);
+      if (!pw) return;
+      containerPassword = pw;
+    }
     setBusy(true);
     try {
-      const memoryMb = parseLimitField(eMem(), "Memory MB");
-      const pidsMax = parseLimitField(ePids(), "PIDs max");
-      const cpuPercent = parseLimitField(eCpu(), "CPU %");
       const privUid = parseOptionalId(ePrivUid(), "Privileged UID");
       const privGid = parseOptionalId(ePrivGid(), "Privileged GID");
       const vmCpus = parseVmInt(eVmCpus(), "VM vCPUs", 1, 64, 2);
       const vmMemory = parseVmInt(eVmMemory(), "VM memory MB", 128, 262144, 1024);
       const vmDisk = parseVmInt(eVmDisk(), "VM disk MB", 256, 1048576, 2048);
+      const rulesInput = parseRulesField(eRules());
+      const portsInput = parsePortsField(ePorts());
+      const connectPortsInput = parsePortListField(eLandlockConnectPorts(), "Landlock connect ports");
+      const bindPortsInput = parsePortListField(eLandlockBindPorts(), "Landlock bind ports");
+      const triggerTimeout = parseTriggerTimeoutField(eTrigTimeout());
+      const limitsInput = limitsFromFields({
+        memory: eMem(), pids: ePids(), cpu: eCpu(), processMemory: eProcessMem(), memoryHigh: eMemoryHigh(),
+        swapMax: eSwapMax(), cpuWeight: eCpuWeight(), ioWeight: eIoWeight(), ioMax: eIoMax(),
+        cpusetCpus: eCpusetCpus(), cpusetMems: eCpusetMems(),
+      });
       const gui: GuiConfig = {
         ...box.config.gui,
         enabled: eWayland() || eX11() || eAudio() || eGpu() || eDbus(),
@@ -1466,6 +1877,8 @@ Esc clears the selection.
         gpu: eGpu(),
         dbus: eDbus(),
         dbusFilter: eDbusFilter(),
+        dbusAllow: splitCsvList(eDbusAllow()),
+        dbusDeny: splitCsvList(eDbusDeny()),
         nestedWayland: eNestedWayland(),
         clipboard: eClipboard(),
         audioPolicy: ePulseOnly() ? "pulse" : "full",
@@ -1476,8 +1889,15 @@ Esc clears the selection.
         description: eDesc().trim(),
         command: eCommand().trim() || box.config.command,
         hostname: eHostname().trim() || box.config.name,
+        workingDir: eWorkingDir().trim() || undefined,
         storagePath: eDataDir().trim() || undefined,
         ramDisk: eRamDisk(),
+        encryption: {
+          ...box.config.encryption,
+          enabled: eEncrypt(),
+          autoLock: eAutoLock(),
+          encryptSnapshots: eEncryptSnapshots(),
+        },
         filesystem: { ...box.config.filesystem, mode: eMode() },
         network: {
           ...box.config.network,
@@ -1486,6 +1906,18 @@ Esc clears the selection.
           backend: eNetBackend(),
           proxy: proxy || undefined,
           proxyMode: proxy ? eProxyMode() : "off",
+          dns: {
+            enabled: eDnsEnabled(),
+            mode: eDnsMode(),
+            allow: splitCsvList(eDnsAllow()),
+            deny: splitCsvList(eDnsDeny()),
+            servers: splitCsvList(eDnsServers()),
+          },
+          rules: rulesInput,
+          ports: portsInput,
+          staticIp: eStaticIp().trim() || undefined,
+          staticMac: eStaticMac().trim() || undefined,
+          incoming: eIncoming(),
         },
         gui,
         security: {
@@ -1493,17 +1925,31 @@ Esc clears the selection.
           seccomp: eSeccomp(),
           seccompMode: eSeccompMode(),
           disableUserns: eStrict(),
-          dropCaps: true,
-          landlock: { ...box.config.security.landlock, enabled: eLandlock() },
+          dropCaps: eDropCaps(),
+          landlock: {
+            enabled: eLandlock(),
+            mode: eLandlockMode(),
+            allow: splitCsvList(eLandlockAllow()),
+            deny: splitCsvList(eLandlockDeny()),
+            access: eLandlockAccess(),
+            network: {
+              enabled: eLandlockNet(),
+              connectPorts: connectPortsInput,
+              bindPorts: bindPortsInput,
+            },
+          },
         },
         privacy: {
           ...box.config.privacy,
           maskSecrets: eMaskSecrets(),
+          maskPaths: splitCsvList(eMaskPaths()),
           antiFingerprint: eAntiFingerprint(),
-          fingerprint:
-            eAntiFingerprint() === box.config.privacy.antiFingerprint
-              ? { ...box.config.privacy.fingerprint }
-              : { machineId: eAntiFingerprint(), passwd: eAntiFingerprint(), mac: eAntiFingerprint(), ip: eAntiFingerprint() },
+          fingerprint: {
+            machineId: eFpMachineId(),
+            passwd: eFpPasswd(),
+            mac: eFpMac(),
+            ip: eFpIp(),
+          },
         },
         triggers: {
           init: splitCmdList(eTrigInit()),
@@ -1511,7 +1957,7 @@ Esc clears the selection.
           stop: splitCmdList(eTrigStop()),
           exit: splitCmdList(eTrigExit()),
           recovery: splitCmdList(eTrigRecovery()),
-          timeoutMs: box.config.triggers?.timeoutMs ?? 10000,
+          timeoutMs: triggerTimeout,
         },
         programs: {
           force: splitCmdList(eProgramForce()),
@@ -1529,9 +1975,15 @@ Esc clears the selection.
         },
         audit: eAudit(),
         trace: eTrace(),
-        limits: { memoryMb, pidsMax, cpuPercent },
+        limits: limitsInput,
       };
-      await rpcCall("boxes.update", { name: box.config.name, patch });
+      const updated = await rpcCall<BoxConfig>("boxes.update", { name: box.config.name, patch });
+      if (updated?.encryption?.enabled && containerPassword) {
+        const st = await rpcCall<ContainerStatus>("boxes.container", { name: box.config.name });
+        if (!st.initialized) {
+          await rpcCall("boxes.containerInit", { name: box.config.name, password: containerPassword });
+        }
+      }
       setView("main");
       await refresh(false);
       showToast(
@@ -2057,6 +2509,62 @@ Esc clears the selection.
         return { get: fVmDisk, set: setFVmDisk };
       case "vmKernel":
         return { get: fVmKernel, set: setFVmKernel };
+      case "hostname":
+        return { get: fHostname, set: setFHostname };
+      case "workingDir":
+        return { get: fWorkingDir, set: setFWorkingDir };
+      case "dnsAllow":
+        return { get: fDnsAllow, set: setFDnsAllow };
+      case "dnsDeny":
+        return { get: fDnsDeny, set: setFDnsDeny };
+      case "dnsServers":
+        return { get: fDnsServers, set: setFDnsServers };
+      case "rules":
+        return { get: fRules, set: setFRules };
+      case "ports":
+        return { get: fPorts, set: setFPorts };
+      case "staticIp":
+        return { get: fStaticIp, set: setFStaticIp };
+      case "staticMac":
+        return { get: fStaticMac, set: setFStaticMac };
+      case "dbusAllow":
+        return { get: fDbusAllow, set: setFDbusAllow };
+      case "dbusDeny":
+        return { get: fDbusDeny, set: setFDbusDeny };
+      case "landlockAllow":
+        return { get: fLandlockAllow, set: setFLandlockAllow };
+      case "landlockDeny":
+        return { get: fLandlockDeny, set: setFLandlockDeny };
+      case "landlockConnectPorts":
+        return { get: fLandlockConnectPorts, set: setFLandlockConnectPorts };
+      case "landlockBindPorts":
+        return { get: fLandlockBindPorts, set: setFLandlockBindPorts };
+      case "maskPaths":
+        return { get: fMaskPaths, set: setFMaskPaths };
+      case "triggerTimeout":
+        return { get: fTrigTimeout, set: setFTrigTimeout };
+      case "memory":
+        return { get: fMem, set: setFMem };
+      case "pids":
+        return { get: fPids, set: setFPids };
+      case "cpu":
+        return { get: fCpu, set: setFCpu };
+      case "processMemory":
+        return { get: fProcessMem, set: setFProcessMem };
+      case "memoryHigh":
+        return { get: fMemoryHigh, set: setFMemoryHigh };
+      case "swapMax":
+        return { get: fSwapMax, set: setFSwapMax };
+      case "cpuWeight":
+        return { get: fCpuWeight, set: setFCpuWeight };
+      case "ioWeight":
+        return { get: fIoWeight, set: setFIoWeight };
+      case "ioMax":
+        return { get: fIoMax, set: setFIoMax };
+      case "cpusetCpus":
+        return { get: fCpusetCpus, set: setFCpusetCpus };
+      case "cpusetMems":
+        return { get: fCpusetMems, set: setFCpusetMems };
       default:
         return undefined;
     }
@@ -2114,6 +2622,54 @@ Esc clears the selection.
         return { get: eVmDisk, set: setEVmDisk };
       case "vmKernel":
         return { get: eVmKernel, set: setEVmKernel };
+      case "workingDir":
+        return { get: eWorkingDir, set: setEWorkingDir };
+      case "dnsAllow":
+        return { get: eDnsAllow, set: setEDnsAllow };
+      case "dnsDeny":
+        return { get: eDnsDeny, set: setEDnsDeny };
+      case "dnsServers":
+        return { get: eDnsServers, set: setEDnsServers };
+      case "rules":
+        return { get: eRules, set: setERules };
+      case "ports":
+        return { get: ePorts, set: setEPorts };
+      case "staticIp":
+        return { get: eStaticIp, set: setEStaticIp };
+      case "staticMac":
+        return { get: eStaticMac, set: setEStaticMac };
+      case "dbusAllow":
+        return { get: eDbusAllow, set: setEDbusAllow };
+      case "dbusDeny":
+        return { get: eDbusDeny, set: setEDbusDeny };
+      case "landlockAllow":
+        return { get: eLandlockAllow, set: setELandlockAllow };
+      case "landlockDeny":
+        return { get: eLandlockDeny, set: setELandlockDeny };
+      case "landlockConnectPorts":
+        return { get: eLandlockConnectPorts, set: setELandlockConnectPorts };
+      case "landlockBindPorts":
+        return { get: eLandlockBindPorts, set: setELandlockBindPorts };
+      case "maskPaths":
+        return { get: eMaskPaths, set: setEMaskPaths };
+      case "triggerTimeout":
+        return { get: eTrigTimeout, set: setETrigTimeout };
+      case "processMemory":
+        return { get: eProcessMem, set: setEProcessMem };
+      case "memoryHigh":
+        return { get: eMemoryHigh, set: setEMemoryHigh };
+      case "swapMax":
+        return { get: eSwapMax, set: setESwapMax };
+      case "cpuWeight":
+        return { get: eCpuWeight, set: setECpuWeight };
+      case "ioWeight":
+        return { get: eIoWeight, set: setEIoWeight };
+      case "ioMax":
+        return { get: eIoMax, set: setEIoMax };
+      case "cpusetCpus":
+        return { get: eCpusetCpus, set: setECpusetCpus };
+      case "cpusetMems":
+        return { get: eCpusetMems, set: setECpusetMems };
       default:
         return undefined;
     }
@@ -2222,11 +2778,11 @@ Esc clears the selection.
         setSearchIndex(0);
         return;
       }
-      if (name === "up" || name === "k") {
+      if (name === "up") {
         setSearchIndex((i) => Math.max(0, i - 1));
         return;
       }
-      if (name === "down" || name === "j") {
+      if (name === "down") {
         setSearchIndex((i) => Math.min(Math.max(0, searchResults().length - 1), i + 1));
         return;
       }
@@ -2234,8 +2790,8 @@ Esc clears the selection.
         applySearchSelection();
         return;
       }
-      if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
-        setSearchQuery((q) => q + key.sequence);
+      if (!key.ctrl && !key.meta && (name === "space" || name === " " || key.sequence === " " || (key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32))) {
+        setSearchQuery((q) => q + (name === "space" || name === " " || key.sequence === " " ? " " : key.sequence));
         setSearchIndex(0);
         return;
       }
@@ -2266,7 +2822,7 @@ Esc clears the selection.
         void copyText(HELP_TEXT, "help");
         return;
       }
-      if (name === "return" || name === "enter" || name === "?" || name === "q") setView("main");
+      if (name === "return" || name === "enter" || name === "?" || name === "q" || name === "escape") setView("main");
       return;
     }
 
@@ -2438,6 +2994,15 @@ Esc clears the selection.
           case "ramDisk":
             setERamDisk(!eRamDisk());
             return;
+          case "encrypt":
+            setEEncrypt(!eEncrypt());
+            return;
+          case "autoLock":
+            setEAutoLock(!eAutoLock());
+            return;
+          case "encryptSnapshots":
+            setEEncryptSnapshots(!eEncryptSnapshots());
+            return;
           case "preset": {
             const idx = (PRESET_NAMES as readonly string[]).indexOf(ePreset());
             const delta = name === "left" ? -1 : 1;
@@ -2488,6 +3053,21 @@ Esc clears the selection.
             const idx = PROXY_MODES.indexOf(eProxyMode());
             const delta = name === "left" ? -1 : 1;
             setEProxyMode(PROXY_MODES[(idx + delta + PROXY_MODES.length) % PROXY_MODES.length]);
+            return;
+          }
+          case "dnsEnabled":
+            setEDnsEnabled(!eDnsEnabled());
+            return;
+          case "dnsMode": {
+            const idx = DNS_MODES.indexOf(eDnsMode());
+            const delta = name === "left" ? -1 : 1;
+            setEDnsMode(DNS_MODES[(idx + delta + DNS_MODES.length) % DNS_MODES.length]);
+            return;
+          }
+          case "incoming": {
+            const idx = INCOMING_MODES.indexOf(eIncoming());
+            const delta = name === "left" ? -1 : 1;
+            setEIncoming(INCOMING_MODES[(idx + delta + INCOMING_MODES.length) % INCOMING_MODES.length]);
             return;
           }
           case "wayland":
@@ -2544,15 +3124,63 @@ Esc clears the selection.
             setESeccompMode(SECCOMP_MODES[(idx + delta + SECCOMP_MODES.length) % SECCOMP_MODES.length]);
             return;
           }
+          case "dropCaps":
+            setEDropCaps(!eDropCaps());
+            return;
           case "landlock":
             setELandlock(!eLandlock());
+            return;
+          case "landlockMode": {
+            const idx = LANDLOCK_MODES.indexOf(eLandlockMode());
+            const delta = name === "left" ? -1 : 1;
+            setELandlockMode(LANDLOCK_MODES[(idx + delta + LANDLOCK_MODES.length) % LANDLOCK_MODES.length]);
+            return;
+          }
+          case "landlockAccess": {
+            const idx = LANDLOCK_ACCESS_LEVELS.indexOf(eLandlockAccess());
+            const delta = name === "left" ? -1 : 1;
+            setELandlockAccess(LANDLOCK_ACCESS_LEVELS[(idx + delta + LANDLOCK_ACCESS_LEVELS.length) % LANDLOCK_ACCESS_LEVELS.length]);
+            return;
+          }
+          case "landlockNet":
+            setELandlockNet(!eLandlockNet());
             return;
           case "maskSecrets":
             setEMaskSecrets(!eMaskSecrets());
             return;
-          case "antiFingerprint":
-            setEAntiFingerprint(!eAntiFingerprint());
+          case "antiFingerprint": {
+            const next = !eAntiFingerprint();
+            setEAntiFingerprint(next);
+            setEFpMachineId(next);
+            setEFpPasswd(next);
+            setEFpMac(next);
+            setEFpIp(next);
             return;
+          }
+          case "fpMachineId": {
+            const next = !eFpMachineId();
+            setEFpMachineId(next);
+            if (next) setEAntiFingerprint(true);
+            return;
+          }
+          case "fpPasswd": {
+            const next = !eFpPasswd();
+            setEFpPasswd(next);
+            if (next) setEAntiFingerprint(true);
+            return;
+          }
+          case "fpMac": {
+            const next = !eFpMac();
+            setEFpMac(next);
+            if (next) setEAntiFingerprint(true);
+            return;
+          }
+          case "fpIp": {
+            const next = !eFpIp();
+            setEFpIp(next);
+            if (next) setEAntiFingerprint(true);
+            return;
+          }
           case "audit":
             setEAudit(!eAudit());
             return;
@@ -2575,13 +3203,14 @@ Esc clears the selection.
           tf.set(tf.get().slice(0, -1));
           return;
         }
-        if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+        if (!key.ctrl && !key.meta && (name === "space" || name === " " || key.sequence === " " || (key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32))) {
+          const ch = name === "space" ? " " : key.sequence;
           if (
             (eField() === "memory" || eField() === "pids" || eField() === "cpu" || eField() === "privUid" || eField() === "privGid" || eField() === "vmCpus" || eField() === "vmMemory" || eField() === "vmDisk") &&
-            !/[0-9]/.test(key.sequence)
+            !/[0-9]/.test(ch)
           )
             return;
-          tf.set(tf.get() + key.sequence);
+          tf.set(tf.get() + ch);
           return;
         }
       }
@@ -2624,6 +3253,12 @@ Esc clears the selection.
             return;
           case "encrypt":
             setFEncrypt(!fEncrypt());
+            return;
+          case "autoLock":
+            setFAutoLock(!fAutoLock());
+            return;
+          case "encryptSnapshots":
+            setFEncryptSnapshots(!fEncryptSnapshots());
             return;
           case "preset": {
             const idx = (PRESET_NAMES as readonly string[]).indexOf(fPreset());
@@ -2675,6 +3310,21 @@ Esc clears the selection.
             const idx = PROXY_MODES.indexOf(fProxyMode());
             const delta = name === "left" ? -1 : 1;
             setFProxyMode(PROXY_MODES[(idx + delta + PROXY_MODES.length) % PROXY_MODES.length]);
+            return;
+          }
+          case "dnsEnabled":
+            setFDnsEnabled(!fDnsEnabled());
+            return;
+          case "dnsMode": {
+            const idx = DNS_MODES.indexOf(fDnsMode());
+            const delta = name === "left" ? -1 : 1;
+            setFDnsMode(DNS_MODES[(idx + delta + DNS_MODES.length) % DNS_MODES.length]);
+            return;
+          }
+          case "incoming": {
+            const idx = INCOMING_MODES.indexOf(fIncoming());
+            const delta = name === "left" ? -1 : 1;
+            setFIncoming(INCOMING_MODES[(idx + delta + INCOMING_MODES.length) % INCOMING_MODES.length]);
             return;
           }
           case "wayland":
@@ -2731,15 +3381,63 @@ Esc clears the selection.
             setFSeccompMode(SECCOMP_MODES[(idx + delta + SECCOMP_MODES.length) % SECCOMP_MODES.length]);
             return;
           }
+          case "dropCaps":
+            setFDropCaps(!fDropCaps());
+            return;
           case "landlock":
             setFLandlock(!fLandlock());
+            return;
+          case "landlockMode": {
+            const idx = LANDLOCK_MODES.indexOf(fLandlockMode());
+            const delta = name === "left" ? -1 : 1;
+            setFLandlockMode(LANDLOCK_MODES[(idx + delta + LANDLOCK_MODES.length) % LANDLOCK_MODES.length]);
+            return;
+          }
+          case "landlockAccess": {
+            const idx = LANDLOCK_ACCESS_LEVELS.indexOf(fLandlockAccess());
+            const delta = name === "left" ? -1 : 1;
+            setFLandlockAccess(LANDLOCK_ACCESS_LEVELS[(idx + delta + LANDLOCK_ACCESS_LEVELS.length) % LANDLOCK_ACCESS_LEVELS.length]);
+            return;
+          }
+          case "landlockNet":
+            setFLandlockNet(!fLandlockNet());
             return;
           case "maskSecrets":
             setFMaskSecrets(!fMaskSecrets());
             return;
-          case "antiFingerprint":
-            setFAntiFingerprint(!fAntiFingerprint());
+          case "antiFingerprint": {
+            const next = !fAntiFingerprint();
+            setFAntiFingerprint(next);
+            setFFpMachineId(next);
+            setFFpPasswd(next);
+            setFFpMac(next);
+            setFFpIp(next);
             return;
+          }
+          case "fpMachineId": {
+            const next = !fFpMachineId();
+            setFFpMachineId(next);
+            if (next) setFAntiFingerprint(true);
+            return;
+          }
+          case "fpPasswd": {
+            const next = !fFpPasswd();
+            setFFpPasswd(next);
+            if (next) setFAntiFingerprint(true);
+            return;
+          }
+          case "fpMac": {
+            const next = !fFpMac();
+            setFFpMac(next);
+            if (next) setFAntiFingerprint(true);
+            return;
+          }
+          case "fpIp": {
+            const next = !fFpIp();
+            setFFpIp(next);
+            if (next) setFAntiFingerprint(true);
+            return;
+          }
           case "audit":
             setFAudit(!fAudit());
             return;
@@ -2762,13 +3460,14 @@ Esc clears the selection.
           tf.set(tf.get().slice(0, -1));
           return;
         }
-        if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+        if (!key.ctrl && !key.meta && (name === "space" || name === " " || key.sequence === " " || (key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32))) {
+          const ch = name === "space" ? " " : key.sequence;
           if (
             (field() === "privUid" || field() === "privGid" || field() === "vmCpus" || field() === "vmMemory" || field() === "vmDisk") &&
-            !/[0-9]/.test(key.sequence)
+            !/[0-9]/.test(ch)
           )
             return;
-          tf.set(tf.get() + key.sequence);
+          tf.set(tf.get() + ch);
           return;
         }
       }
@@ -2785,8 +3484,8 @@ Esc clears the selection.
         if (cmd) void runSelectedCommand(cmd);
         return;
       }
-      if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
-        setRunCommand(runCommand() + key.sequence);
+      if (!key.ctrl && !key.meta && (name === "space" || name === " " || key.sequence === " " || (key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32))) {
+        setRunCommand(runCommand() + (name === "space" || name === " " || key.sequence === " " ? " " : key.sequence));
       }
       return;
     }
@@ -2924,6 +3623,21 @@ Esc clears the selection.
 
   const termWidth = () => dimensions().width;
   const termHeight = () => dimensions().height;
+  const formMaxRows = () => Math.max(8, termHeight() - 8);
+  const editFormView = () => {
+    const rows = editVisibleRows();
+    const h = formMaxRows();
+    const idx = Math.max(0, rows.findIndex((r) => r.id === eField()));
+    const start = Math.max(0, Math.min(idx - Math.floor(h / 2), Math.max(0, rows.length - h)));
+    return { start, rows: rows.slice(start, start + h), total: rows.length };
+  };
+  const newFormView = () => {
+    const rows = newVisibleRows();
+    const h = formMaxRows();
+    const idx = Math.max(0, rows.findIndex((r) => r.id === field()));
+    const start = Math.max(0, Math.min(idx - Math.floor(h / 2), Math.max(0, rows.length - h)));
+    return { start, rows: rows.slice(start, start + h), total: rows.length };
+  };
   createEffect(() => {
     const w = termWidth();
     const h = termHeight();
@@ -3059,107 +3773,95 @@ Esc clears the selection.
   function searchFieldValue(field: AllFormField, mode: "new" | "edit"): string {
     const isNew = mode === "new";
     const b = (v: boolean) => (v ? "true" : "false");
+    const pick = <T,>(a: () => T, e: () => T) => (isNew ? a() : e());
     switch (field) {
-      case "name":
-        return isNew ? fName() : "";
-      case "description":
-        return isNew ? fDesc() : eDesc();
-      case "command":
-        return isNew ? fCommand() : eCommand();
-      case "hostname":
-        return eHostname();
-      case "dataDir":
-        return isNew ? fDataDir() : eDataDir();
-      case "ramDisk":
-        return b(isNew ? fRamDisk() : eRamDisk());
-      case "encrypt":
-        return b(fEncrypt());
-      case "filesystem":
-        return isNew ? fMode() : eMode();
-      case "preset":
-        return isNew ? fPreset() : ePreset();
-      case "network":
-        return b(isNew ? fNet() : eNet());
-      case "netMode":
-        return isNew ? fNetMode() : eNetMode();
-      case "netBackend":
-        return isNew ? fNetBackend() : eNetBackend();
-      case "proxy":
-        return isNew ? fProxy() : eProxy();
-      case "proxyMode":
-        return isNew ? fProxyMode() : eProxyMode();
-      case "wayland":
-        return b(isNew ? fWayland() : eWayland());
-      case "x11":
-        return b(isNew ? fX11() : eX11());
-      case "audio":
-        return b(isNew ? fAudio() : eAudio());
-      case "gpu":
-        return b(isNew ? fGpu() : eGpu());
-      case "dbus":
-        return b(isNew ? fDbus() : eDbus());
-      case "protect":
-        return b(isNew ? fProtect() : eProtect());
-      case "dbusFilter":
-        return b(isNew ? fDbusFilter() : eDbusFilter());
-      case "nestedWayland":
-        return b(isNew ? fNestedWayland() : eNestedWayland());
-      case "clipboard":
-        return isNew ? fClipboard() : eClipboard();
-      case "pulseOnly":
-        return b(isNew ? fPulseOnly() : ePulseOnly());
-      case "security":
-        return (isNew ? fStrict() : eStrict()) ? "strict" : "compat";
-      case "seccomp":
-        return b(isNew ? fSeccomp() : eSeccomp());
-      case "seccompMode":
-        return isNew ? fSeccompMode() : eSeccompMode();
-      case "landlock":
-        return b(isNew ? fLandlock() : eLandlock());
-      case "maskSecrets":
-        return b(isNew ? fMaskSecrets() : eMaskSecrets());
-      case "antiFingerprint":
-        return b(isNew ? fAntiFingerprint() : eAntiFingerprint());
-      case "triggerInit":
-        return isNew ? fTrigInit() : eTrigInit();
-      case "triggerStart":
-        return isNew ? fTrigStart() : eTrigStart();
-      case "triggerStop":
-        return isNew ? fTrigStop() : eTrigStop();
-      case "triggerExit":
-        return isNew ? fTrigExit() : eTrigExit();
-      case "triggerRecovery":
-        return isNew ? fTrigRecovery() : eTrigRecovery();
-      case "programForce":
-        return isNew ? fProgramForce() : eProgramForce();
-      case "programStart":
-        return isNew ? fProgramStart() : eProgramStart();
-      case "privileged":
-        return b(isNew ? fPrivileged() : ePrivileged());
-      case "privUid":
-        return isNew ? fPrivUid() : ePrivUid();
-      case "privGid":
-        return isNew ? fPrivGid() : ePrivGid();
-      case "isolationBackend":
-        return isNew ? fIsolationBackend() : eIsolationBackend();
-      case "vmCpus":
-        return isNew ? fVmCpus() : eVmCpus();
-      case "vmMemory":
-        return isNew ? fVmMemory() : eVmMemory();
-      case "vmDisk":
-        return isNew ? fVmDisk() : eVmDisk();
-      case "vmKernel":
-        return isNew ? fVmKernel() : eVmKernel();
-      case "audit":
-        return b(isNew ? fAudit() : eAudit());
-      case "trace":
-        return b(isNew ? fTrace() : eTrace());
-      case "memory":
-        return eMem();
-      case "pids":
-        return ePids();
-      case "cpu":
-        return eCpu();
+      case "name": return isNew ? fName() : "";
+      case "description": return pick(fDesc, eDesc);
+      case "command": return pick(fCommand, eCommand);
+      case "hostname": return pick(fHostname, eHostname);
+      case "workingDir": return pick(fWorkingDir, eWorkingDir);
+      case "dataDir": return pick(fDataDir, eDataDir);
+      case "ramDisk": return b(pick(fRamDisk, eRamDisk));
+      case "encrypt": return b(pick(fEncrypt, eEncrypt));
+      case "autoLock": return b(pick(fAutoLock, eAutoLock));
+      case "encryptSnapshots": return b(pick(fEncryptSnapshots, eEncryptSnapshots));
+      case "filesystem": return pick(fMode, eMode);
+      case "preset": return pick(fPreset, ePreset);
+      case "network": return b(pick(fNet, eNet));
+      case "netMode": return pick(fNetMode, eNetMode);
+      case "netBackend": return pick(fNetBackend, eNetBackend);
+      case "proxy": return pick(fProxy, eProxy);
+      case "proxyMode": return pick(fProxyMode, eProxyMode);
+      case "dnsEnabled": return b(pick(fDnsEnabled, eDnsEnabled));
+      case "dnsMode": return pick(fDnsMode, eDnsMode);
+      case "dnsAllow": return pick(fDnsAllow, eDnsAllow);
+      case "dnsDeny": return pick(fDnsDeny, eDnsDeny);
+      case "dnsServers": return pick(fDnsServers, eDnsServers);
+      case "rules": return pick(fRules, eRules);
+      case "ports": return pick(fPorts, ePorts);
+      case "staticIp": return pick(fStaticIp, eStaticIp);
+      case "staticMac": return pick(fStaticMac, eStaticMac);
+      case "incoming": return pick(fIncoming, eIncoming);
+      case "wayland": return b(pick(fWayland, eWayland));
+      case "x11": return b(pick(fX11, eX11));
+      case "audio": return b(pick(fAudio, eAudio));
+      case "gpu": return b(pick(fGpu, eGpu));
+      case "dbus": return b(pick(fDbus, eDbus));
+      case "protect": return b(pick(fProtect, eProtect));
+      case "dbusFilter": return b(pick(fDbusFilter, eDbusFilter));
+      case "dbusAllow": return pick(fDbusAllow, eDbusAllow);
+      case "dbusDeny": return pick(fDbusDeny, eDbusDeny);
+      case "nestedWayland": return b(pick(fNestedWayland, eNestedWayland));
+      case "clipboard": return pick(fClipboard, eClipboard);
+      case "pulseOnly": return b(pick(fPulseOnly, ePulseOnly));
+      case "security": return (pick(fStrict, eStrict) ? "strict" : "compat");
+      case "seccomp": return b(pick(fSeccomp, eSeccomp));
+      case "seccompMode": return pick(fSeccompMode, eSeccompMode);
+      case "dropCaps": return b(pick(fDropCaps, eDropCaps));
+      case "landlock": return b(pick(fLandlock, eLandlock));
+      case "landlockMode": return pick(fLandlockMode, eLandlockMode);
+      case "landlockAllow": return pick(fLandlockAllow, eLandlockAllow);
+      case "landlockDeny": return pick(fLandlockDeny, eLandlockDeny);
+      case "landlockAccess": return pick(fLandlockAccess, eLandlockAccess);
+      case "landlockNet": return b(pick(fLandlockNet, eLandlockNet));
+      case "landlockConnectPorts": return pick(fLandlockConnectPorts, eLandlockConnectPorts);
+      case "landlockBindPorts": return pick(fLandlockBindPorts, eLandlockBindPorts);
+      case "maskSecrets": return b(pick(fMaskSecrets, eMaskSecrets));
+      case "maskPaths": return pick(fMaskPaths, eMaskPaths);
+      case "antiFingerprint": return b(pick(fAntiFingerprint, eAntiFingerprint));
+      case "fpMachineId": return b(pick(fFpMachineId, eFpMachineId));
+      case "fpPasswd": return b(pick(fFpPasswd, eFpPasswd));
+      case "fpMac": return b(pick(fFpMac, eFpMac));
+      case "fpIp": return b(pick(fFpIp, eFpIp));
+      case "triggerInit": return pick(fTrigInit, eTrigInit);
+      case "triggerStart": return pick(fTrigStart, eTrigStart);
+      case "triggerStop": return pick(fTrigStop, eTrigStop);
+      case "triggerExit": return pick(fTrigExit, eTrigExit);
+      case "triggerRecovery": return pick(fTrigRecovery, eTrigRecovery);
+      case "triggerTimeout": return pick(fTrigTimeout, eTrigTimeout);
+      case "programForce": return pick(fProgramForce, eProgramForce);
+      case "programStart": return pick(fProgramStart, eProgramStart);
+      case "privileged": return b(pick(fPrivileged, ePrivileged));
+      case "privUid": return pick(fPrivUid, ePrivUid);
+      case "privGid": return pick(fPrivGid, ePrivGid);
+      case "isolationBackend": return pick(fIsolationBackend, eIsolationBackend);
+      case "vmCpus": return pick(fVmCpus, eVmCpus);
+      case "vmMemory": return pick(fVmMemory, eVmMemory);
+      case "vmDisk": return pick(fVmDisk, eVmDisk);
+      case "vmKernel": return pick(fVmKernel, eVmKernel);
+      case "audit": return b(pick(fAudit, eAudit));
+      case "trace": return b(pick(fTrace, eTrace));
+      case "memory": return pick(fMem, eMem);
+      case "pids": return pick(fPids, ePids);
+      case "cpu": return pick(fCpu, eCpu);
+      case "processMemory": return pick(fProcessMem, eProcessMem);
+      case "memoryHigh": return pick(fMemoryHigh, eMemoryHigh);
+      case "swapMax": return pick(fSwapMax, eSwapMax);
+      case "cpuWeight": return pick(fCpuWeight, eCpuWeight);
+      case "ioWeight": return pick(fIoWeight, eIoWeight);
+      case "ioMax": return pick(fIoMax, eIoMax);
+      case "cpusetCpus": return pick(fCpusetCpus, eCpusetCpus);
+      case "cpusetMems": return pick(fCpusetMems, eCpusetMems);
     }
   }
 
@@ -3425,6 +4127,120 @@ Esc clears the selection.
         return <ToggleRow indent={indent} label="Audit" focused={field() === "audit"} on={fAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
         return <ToggleRow indent={indent} label="Trace" focused={field() === "trace"} on={fTrace()} note="reads/sockets/dns/exec → files & net" />;
+      case "hostname":
+        return <FormTextRow indent={indent} label="Hostname" value={fHostname()} focused={field() === "hostname"} placeholder="box name" />;
+      case "workingDir":
+        return <FormTextRow indent={indent} label="Work dir" value={fWorkingDir()} focused={field() === "workingDir"} placeholder="default ($HOME)" />;
+      case "autoLock":
+        return <ToggleRow indent={indent} label="Auto-lock" focused={field() === "autoLock"} on={fAutoLock()} note="lock encrypted container on stop/exit" />;
+      case "encryptSnapshots":
+        return <ToggleRow indent={indent} label="Encrypt snaps" focused={field() === "encryptSnapshots"} on={fEncryptSnapshots()} note="encrypt snapshots by default" />;
+      case "dnsEnabled":
+        return <ToggleRow indent={indent} label="DNS enabled" focused={field() === "dnsEnabled"} on={fDnsEnabled()} note="per-box DNS resolver in managed netns" />;
+      case "dnsMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="DNS mode"
+            value={fDnsMode()}
+            focused={field() === "dnsMode"}
+            note={fDnsMode() === "any" ? "allow all (except deny)" : fDnsMode() === "allow" ? "allow-list only; deny wins" : "deny-list"}
+          />
+        );
+      case "dnsAllow":
+        return <FormTextRow indent={indent} label="DNS allow" value={fDnsAllow()} focused={field() === "dnsAllow"} placeholder="example.com, *.example.org" />;
+      case "dnsDeny":
+        return <FormTextRow indent={indent} label="DNS deny" value={fDnsDeny()} focused={field() === "dnsDeny"} placeholder="ads.example.com, *.tracker.net" />;
+      case "dnsServers":
+        return <FormTextRow indent={indent} label="DNS servers" value={fDnsServers()} focused={field() === "dnsServers"} placeholder="1.1.1.1, 9.9.9.9" />;
+      case "rules":
+        return <FormTextRow indent={indent} label="Rules" value={fRules()} focused={field() === "rules"} placeholder="allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8" />;
+      case "ports":
+        return <FormTextRow indent={indent} label="Ports" value={fPorts()} focused={field() === "ports"} placeholder="8080:80, 5353:53/udp" />;
+      case "staticIp":
+        return <FormTextRow indent={indent} label="Static IP" value={fStaticIp()} focused={field() === "staticIp"} placeholder="10.0.2.55/24" />;
+      case "staticMac":
+        return <FormTextRow indent={indent} label="Static MAC" value={fStaticMac()} focused={field() === "staticMac"} placeholder="02:42:0a:00:02:37" />;
+      case "incoming":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Incoming"
+            value={fIncoming()}
+            focused={field() === "incoming"}
+            note={fIncoming() === "deny" ? "deny except published ports" : "allow all incoming"}
+          />
+        );
+      case "dbusAllow":
+        return <FormTextRow indent={indent} label="D-Bus allow" value={fDbusAllow()} focused={field() === "dbusAllow"} placeholder="org.example.App, org.freedesktop.portal.*" />;
+      case "dbusDeny":
+        return <FormTextRow indent={indent} label="D-Bus deny" value={fDbusDeny()} focused={field() === "dbusDeny"} placeholder="org.example.Bad" />;
+      case "dropCaps":
+        return <ToggleRow indent={indent} label="Drop caps" focused={field() === "dropCaps"} on={fDropCaps()} note="cap-drop ALL; off weakens isolation" />;
+      case "landlockMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="LL mode"
+            value={fLandlockMode()}
+            focused={field() === "landlockMode"}
+            note={fLandlockMode() === "denylist" ? "allow all except deny paths" : "only allow paths allowed"}
+          />
+        );
+      case "landlockAllow":
+        return <FormTextRow indent={indent} label="LL allow" value={fLandlockAllow()} focused={field() === "landlockAllow"} placeholder="/usr, /etc, ~/work" />;
+      case "landlockDeny":
+        return <FormTextRow indent={indent} label="LL deny" value={fLandlockDeny()} focused={field() === "landlockDeny"} placeholder="~/.ssh, ~/.gnupg" />;
+      case "landlockAccess":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="LL access"
+            value={fLandlockAccess()}
+            focused={field() === "landlockAccess"}
+            note="access level for allowlist paths"
+          />
+        );
+      case "landlockNet":
+        return <ToggleRow indent={indent} label="LL net" focused={field() === "landlockNet"} on={fLandlockNet()} note="restrict TCP connect/bind ports" />;
+      case "landlockConnectPorts":
+        return <FormTextRow indent={indent} label="Conn ports" value={fLandlockConnectPorts()} focused={field() === "landlockConnectPorts"} placeholder="443, 80" />;
+      case "landlockBindPorts":
+        return <FormTextRow indent={indent} label="Bind ports" value={fLandlockBindPorts()} focused={field() === "landlockBindPorts"} placeholder="8080" />;
+      case "maskPaths":
+        return <FormTextRow indent={indent} label="Mask paths" value={fMaskPaths()} focused={field() === "maskPaths"} placeholder="~/.aws, ~/.kube" />;
+      case "fpMachineId":
+        return <ToggleRow indent={indent} label="FP machine-id" focused={field() === "fpMachineId"} on={fFpMachineId()} note="spoof /etc/machine-id" />;
+      case "fpPasswd":
+        return <ToggleRow indent={indent} label="FP passwd" focused={field() === "fpPasswd"} on={fFpPasswd()} note="minimal /etc/passwd, /etc/group" />;
+      case "fpMac":
+        return <ToggleRow indent={indent} label="FP MAC" focused={field() === "fpMac"} on={fFpMac()} note="spoof MAC in managed netns" />;
+      case "fpIp":
+        return <ToggleRow indent={indent} label="FP IP" focused={field() === "fpIp"} on={fFpIp()} note="spoof IP in managed netns" />;
+      case "triggerTimeout":
+        return <FormTextRow indent={indent} label="Timeout ms" value={fTrigTimeout()} focused={field() === "triggerTimeout"} placeholder="10000" />;
+      case "memory":
+        return <FormTextRow indent={indent} label="Memory MB" value={fMem()} focused={field() === "memory"} placeholder="unlimited" />;
+      case "pids":
+        return <FormTextRow indent={indent} label="PIDs max" value={fPids()} focused={field() === "pids"} placeholder="unlimited" />;
+      case "cpu":
+        return <FormTextRow indent={indent} label="CPU %" value={fCpu()} focused={field() === "cpu"} placeholder="unlimited" />;
+      case "processMemory":
+        return <FormTextRow indent={indent} label="Proc mem MB" value={fProcessMem()} focused={field() === "processMemory"} placeholder="unlimited" />;
+      case "memoryHigh":
+        return <FormTextRow indent={indent} label="Mem high MB" value={fMemoryHigh()} focused={field() === "memoryHigh"} placeholder="unlimited" />;
+      case "swapMax":
+        return <FormTextRow indent={indent} label="Swap max MB" value={fSwapMax()} focused={field() === "swapMax"} placeholder="0 = no swap" />;
+      case "cpuWeight":
+        return <FormTextRow indent={indent} label="CPU weight" value={fCpuWeight()} focused={field() === "cpuWeight"} placeholder="1..10000" />;
+      case "ioWeight":
+        return <FormTextRow indent={indent} label="IO weight" value={fIoWeight()} focused={field() === "ioWeight"} placeholder="1..10000" />;
+      case "ioMax":
+        return <FormTextRow indent={indent} label="IO max" value={fIoMax()} focused={field() === "ioMax"} placeholder="8:0 rbps=1048576 wbps=524288" />;
+      case "cpusetCpus":
+        return <FormTextRow indent={indent} label="CPUs" value={fCpusetCpus()} focused={field() === "cpusetCpus"} placeholder="0-3" />;
+      case "cpusetMems":
+        return <FormTextRow indent={indent} label="Mems" value={fCpusetMems()} focused={field() === "cpusetMems"} placeholder="0" />;
       default:
         return null;
     }
@@ -3631,6 +4447,114 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="PIDs max" value={ePids()} focused={eField() === "pids"} placeholder="unlimited" />;
       case "cpu":
         return <FormTextRow indent={indent} label="CPU %" value={eCpu()} focused={eField() === "cpu"} placeholder="unlimited" />;
+      case "workingDir":
+        return <FormTextRow indent={indent} label="Work dir" value={eWorkingDir()} focused={eField() === "workingDir"} placeholder="default ($HOME)" />;
+      case "encrypt":
+        return <ToggleRow indent={indent} label="Encrypt" focused={eField() === "encrypt"} on={eEncrypt()} note="encrypted container (asks password when enabling)" />;
+      case "autoLock":
+        return <ToggleRow indent={indent} label="Auto-lock" focused={eField() === "autoLock"} on={eAutoLock()} note="lock encrypted container on stop/exit" />;
+      case "encryptSnapshots":
+        return <ToggleRow indent={indent} label="Encrypt snaps" focused={eField() === "encryptSnapshots"} on={eEncryptSnapshots()} note="encrypt snapshots by default" />;
+      case "dnsEnabled":
+        return <ToggleRow indent={indent} label="DNS enabled" focused={eField() === "dnsEnabled"} on={eDnsEnabled()} note="per-box DNS resolver in managed netns" />;
+      case "dnsMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="DNS mode"
+            value={eDnsMode()}
+            focused={eField() === "dnsMode"}
+            note={eDnsMode() === "any" ? "allow all (except deny)" : eDnsMode() === "allow" ? "allow-list only; deny wins" : "deny-list"}
+          />
+        );
+      case "dnsAllow":
+        return <FormTextRow indent={indent} label="DNS allow" value={eDnsAllow()} focused={eField() === "dnsAllow"} placeholder="example.com, *.example.org" />;
+      case "dnsDeny":
+        return <FormTextRow indent={indent} label="DNS deny" value={eDnsDeny()} focused={eField() === "dnsDeny"} placeholder="ads.example.com, *.tracker.net" />;
+      case "dnsServers":
+        return <FormTextRow indent={indent} label="DNS servers" value={eDnsServers()} focused={eField() === "dnsServers"} placeholder="1.1.1.1, 9.9.9.9" />;
+      case "rules":
+        return <FormTextRow indent={indent} label="Rules" value={eRules()} focused={eField() === "rules"} placeholder="allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8" />;
+      case "ports":
+        return <FormTextRow indent={indent} label="Ports" value={ePorts()} focused={eField() === "ports"} placeholder="8080:80, 5353:53/udp" />;
+      case "staticIp":
+        return <FormTextRow indent={indent} label="Static IP" value={eStaticIp()} focused={eField() === "staticIp"} placeholder="10.0.2.55/24" />;
+      case "staticMac":
+        return <FormTextRow indent={indent} label="Static MAC" value={eStaticMac()} focused={eField() === "staticMac"} placeholder="02:42:0a:00:02:37" />;
+      case "incoming":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Incoming"
+            value={eIncoming()}
+            focused={eField() === "incoming"}
+            note={eIncoming() === "deny" ? "deny except published ports" : "allow all incoming"}
+          />
+        );
+      case "dbusAllow":
+        return <FormTextRow indent={indent} label="D-Bus allow" value={eDbusAllow()} focused={eField() === "dbusAllow"} placeholder="org.example.App, org.freedesktop.portal.*" />;
+      case "dbusDeny":
+        return <FormTextRow indent={indent} label="D-Bus deny" value={eDbusDeny()} focused={eField() === "dbusDeny"} placeholder="org.example.Bad" />;
+      case "dropCaps":
+        return <ToggleRow indent={indent} label="Drop caps" focused={eField() === "dropCaps"} on={eDropCaps()} note="cap-drop ALL; off weakens isolation" />;
+      case "landlockMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="LL mode"
+            value={eLandlockMode()}
+            focused={eField() === "landlockMode"}
+            note={eLandlockMode() === "denylist" ? "allow all except deny paths" : "only allow paths allowed"}
+          />
+        );
+      case "landlockAllow":
+        return <FormTextRow indent={indent} label="LL allow" value={eLandlockAllow()} focused={eField() === "landlockAllow"} placeholder="/usr, /etc, ~/work" />;
+      case "landlockDeny":
+        return <FormTextRow indent={indent} label="LL deny" value={eLandlockDeny()} focused={eField() === "landlockDeny"} placeholder="~/.ssh, ~/.gnupg" />;
+      case "landlockAccess":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="LL access"
+            value={eLandlockAccess()}
+            focused={eField() === "landlockAccess"}
+            note="access level for allowlist paths"
+          />
+        );
+      case "landlockNet":
+        return <ToggleRow indent={indent} label="LL net" focused={eField() === "landlockNet"} on={eLandlockNet()} note="restrict TCP connect/bind ports" />;
+      case "landlockConnectPorts":
+        return <FormTextRow indent={indent} label="Conn ports" value={eLandlockConnectPorts()} focused={eField() === "landlockConnectPorts"} placeholder="443, 80" />;
+      case "landlockBindPorts":
+        return <FormTextRow indent={indent} label="Bind ports" value={eLandlockBindPorts()} focused={eField() === "landlockBindPorts"} placeholder="8080" />;
+      case "maskPaths":
+        return <FormTextRow indent={indent} label="Mask paths" value={eMaskPaths()} focused={eField() === "maskPaths"} placeholder="~/.aws, ~/.kube" />;
+      case "fpMachineId":
+        return <ToggleRow indent={indent} label="FP machine-id" focused={eField() === "fpMachineId"} on={eFpMachineId()} note="spoof /etc/machine-id" />;
+      case "fpPasswd":
+        return <ToggleRow indent={indent} label="FP passwd" focused={eField() === "fpPasswd"} on={eFpPasswd()} note="minimal /etc/passwd, /etc/group" />;
+      case "fpMac":
+        return <ToggleRow indent={indent} label="FP MAC" focused={eField() === "fpMac"} on={eFpMac()} note="spoof MAC in managed netns" />;
+      case "fpIp":
+        return <ToggleRow indent={indent} label="FP IP" focused={eField() === "fpIp"} on={eFpIp()} note="spoof IP in managed netns" />;
+      case "triggerTimeout":
+        return <FormTextRow indent={indent} label="Timeout ms" value={eTrigTimeout()} focused={eField() === "triggerTimeout"} placeholder="10000" />;
+      case "processMemory":
+        return <FormTextRow indent={indent} label="Proc mem MB" value={eProcessMem()} focused={eField() === "processMemory"} placeholder="unlimited" />;
+      case "memoryHigh":
+        return <FormTextRow indent={indent} label="Mem high MB" value={eMemoryHigh()} focused={eField() === "memoryHigh"} placeholder="unlimited" />;
+      case "swapMax":
+        return <FormTextRow indent={indent} label="Swap max MB" value={eSwapMax()} focused={eField() === "swapMax"} placeholder="0 = no swap" />;
+      case "cpuWeight":
+        return <FormTextRow indent={indent} label="CPU weight" value={eCpuWeight()} focused={eField() === "cpuWeight"} placeholder="1..10000" />;
+      case "ioWeight":
+        return <FormTextRow indent={indent} label="IO weight" value={eIoWeight()} focused={eField() === "ioWeight"} placeholder="1..10000" />;
+      case "ioMax":
+        return <FormTextRow indent={indent} label="IO max" value={eIoMax()} focused={eField() === "ioMax"} placeholder="8:0 rbps=1048576 wbps=524288" />;
+      case "cpusetCpus":
+        return <FormTextRow indent={indent} label="CPUs" value={eCpusetCpus()} focused={eField() === "cpusetCpus"} placeholder="0-3" />;
+      case "cpusetMems":
+        return <FormTextRow indent={indent} label="Mems" value={eCpusetMems()} focused={eField() === "cpusetMems"} placeholder="0" />;
       default:
         return null;
     }
@@ -4368,7 +5292,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), editVisibleRows().length + 4)) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), Math.min(editVisibleRows().length, formMaxRows()) + 4)) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -4383,9 +5307,11 @@ Esc clears the selection.
           titleColor={theme.accent}
           gap={0}
         >
-          <text fg={theme.muted}>Tab/↑↓ move · Enter/→ group · ←→ toggle · Ctrl+S save · Esc</text>
+          <text fg={theme.muted}>
+            {`Tab/↑↓ move · Enter/→ group · ←→ toggle · Ctrl+S save · Esc${editFormView().total > formMaxRows() ? ` · ${editFormView().start + 1}-${editFormView().start + editFormView().rows.length}/${editFormView().total}` : ""}`}
+          </text>
           <box flexDirection="column" gap={0}>
-            <For each={editVisibleRows()}>{(row) => renderEditRow(row)}</For>
+            <For each={editFormView().rows}>{(row) => renderEditRow(row)}</For>
           </box>
           <box flexDirection="row" gap={2} justifyContent="space-between">
             <text fg={theme.dim}>Apply on next start · data path moves when stopped</text>
@@ -4400,7 +5326,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), newVisibleRows().length + 4)) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), Math.min(newVisibleRows().length, formMaxRows()) + 4)) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -4415,9 +5341,11 @@ Esc clears the selection.
           titleColor={theme.accent}
           gap={0}
         >
-          <text fg={theme.muted}>Tab/↑↓ move · Enter/→ group · ←→ toggle · Enter create · Esc</text>
+          <text fg={theme.muted}>
+            {`Tab/↑↓ move · Enter/→ group · ←→ toggle · Enter create · Esc${newFormView().total > formMaxRows() ? ` · ${newFormView().start + 1}-${newFormView().start + newFormView().rows.length}/${newFormView().total}` : ""}`}
+          </text>
           <box flexDirection="column" gap={0}>
-            <For each={newVisibleRows()}>{(row) => renderNewRow(row)}</For>
+            <For each={newFormView().rows}>{(row) => renderNewRow(row)}</For>
           </box>
           <box flexDirection="row" gap={2} justifyContent="flex-end">
             <text fg={theme.dim}>Esc cancel</text>

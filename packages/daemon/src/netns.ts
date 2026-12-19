@@ -418,12 +418,8 @@ function buildUdpQueueTable(family: 4 | 6, network: NetworkConfig): string[] {
   lines.push("    udp dport 53 return");
   lines.push("    udp sport 15353 return");
   lines.push(`    ${addrKw} daddr ${loopback} return`);
-  for (const rule of network.rules) {
-    if (rule.action !== "allow") continue;
-    const match = nftNatMatch(rule, family, "udp");
-    if (!match) continue;
-    lines.push(`    ${match.length > 0 ? `${match.join(" ")} ` : ""}return`);
-  }
+  // All other outbound UDP is queued: sandbox-transproxy checks the allow/deny
+  // rules and relays allowed flows via SOCKS5 UDP ASSOCIATE (or drops them).
   lines.push("    meta l4proto udp queue num 0");
   lines.push("  }");
   lines.push("}");

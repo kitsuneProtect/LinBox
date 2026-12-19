@@ -23,6 +23,7 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
 - `packages/cli` — `sandbox` command line.
 - `packages/tui` — OpenCode-style TUI built with `@opentui/solid`.
 - `packages/shared` — shared types and defaults.
+- `scripts/sandbox-audit.ts` + `./sandbox-audit` — standalone console security audit (PEAS-style).
 - `docs/ARCHITECTURE.md` — architecture and RPC reference.
 
 ## Dependencies
@@ -268,6 +269,66 @@ bun run packages/cli/src/index.ts export demo demo.box [--snapshots] [--encrypt 
 bun run packages/cli/src/index.ts import demo.box --name demo-copy [--password 'img-pw']
 ```
 
+## Security audit (`sandbox-audit`)
+
+A standalone PEAS-style console audit tool verifies the protection features end-to-end
+and prints a compact `isolated` / `Not isolated` report with `where` and `how` details for
+each check:
+
+```sh
+./sandbox-audit                  # full colored report (temporary portable instance)
+bun run audit --no-color         # same via package.json script
+./sandbox-audit --quick          # skip slow checks (microVM, archives, UDP proxy)
+./sandbox-audit --json           # machine-readable JSON (good for CI)
+./sandbox-audit --keep           # keep temporary portable home for inspection
+./sandbox-audit --workdir DIR    # use a specific portable SANDBOX_HOME
+./sandbox-audit --box mybox      # audit protections of an existing configured box
+./sandbox-audit --box mybox --menu   # interactive "what to enable/disable" menu
+SANDBOX_HOME=/media/usb/sbx ./sandbox-audit --box mybox   # box from a portable instance
+```
+
+`--menu` opens an interactive terminal menu **«Регулировка защит: что включить / выключить»**
+(↑/↓ or j/k — выбор, PgUp/PgDn — страница, `f`/Tab — фильтр `Not isolated → isolated →
+skipped → all`, `q`/Esc — выход). For every check it shows the current status, config
+setting, exact `sandbox update <box> ...` command to enable and disable it, and the TUI
+path (e.g. `e → Hardening → Landlock`). In `--box` mode the normal report also prints a
+compact «Регулировка» section listing what to enable (currently `Not isolated`) and what
+to disable (currently `isolated`); without `--box` the menu prints the same list
+statically when stdout/stdin is not a TTY. The menu only explains/shows commands and
+never edits the box config itself.
+
+`--box NAME` reads `<configDir>/boxes/NAME.json` **read-only**, builds a temporary
+safe clone with the same protection settings (`overlayPaths` redirected to a temp dir;
+`storagePath`, `ramDisk`, `command`, host `triggers` and `programs` isolated for safety)
+and runs the checks against the actual configuration of that box. Enabled protections
+are verified dynamically; protections disabled in the box config are reported as
+`Not isolated` with the reason (e.g. `security.landlock.enabled=false`), and the original
+box config/data and daemon are never modified. The full capability matrix without
+`--box` still tests every feature using purpose-built temporary boxes.
+
+It creates its own temporary portable Sandbox home/daemon and temporary boxes, so the
+real boxes and running daemon are never touched; everything is removed on exit. The
+audit covers namespaces, `no_new_privs`/cap drop, seccomp deny/allowlist (including concrete
+syscall probes: `ptrace(PTRACE_TRACEME)` allowed in compat and blocked in strict/allowlist,
+plus a dangerous-syscall matrix `mount`, `keyctl`, `bpf`, `userfaultfd`, `io_uring_setup`,
+`perf_event_open` returning `EPERM` vs the host baseline `EFAULT/EINVAL/ENOTSUP`),
+strict userns (`unshare` blocked), root/capability safety, setuid/`sudo` non-elevation,
+file capabilities (a `getcap`-capped binary runs with `CapEff=0`), root-pretense package
+manager probes (`pacman -Sw iana-etc` / `apt-get -s install` as uid 0 inside userns: host
+package DB/cache and `/usr/local/bin` marker never change), Landlock paths and TCP ports,
+RLIMIT_AS, cgroup v2 limits, audit/trace shim, privacy masks/anti-fingerprinting,
+overlay/ephemeral/readonly, changes/commit, custom data path,
+RAM disk, encrypted container, full/incremental/selective/encrypted snapshots, `.box`
+and tar/7z archives, secure erase, isolated/managed network, nftables allow/deny, DNS
+policy (including actual allow/deny DNS lookups for `--box` configs), TCP and UDP port
+forwarding, incoming default-deny, static IP/MAC, proxy env/transparent fail-closed,
+real IPv6 transparent proxy (`[::1]` proxy endpoint → gateway6, IPv6 `CONNECT` via
+`IP6T_SO_ORIGINAL_DST`), SOCKS5 UDP, nested Wayland, filtered D-Bus/secrets deny,
+`protect` (screenshots/keylogging), audio policy, triggers, programs/force rules, presets,
+addons, microVM (QEMU/KVM) and the privileged helpers. Missing optional dependencies
+(QEMU, setuid helpers, btrfs/zfs) are shown as `skipped` with the reason; the exit code
+is `1` if any check is `Not isolated`, `0` otherwise.
+
 TUI keys: `Ctrl+F` opens search — box search in the main view (name/description/config) and
 settings search in the new/edit forms (matches labels/groups/values, expands the containing groups
 and jumps to the field); `n` new (filesystem/network/GUI/hardening/proxy, RAM disk, encrypted container, desktop protection), `e` edit selected sandbox settings,
@@ -278,22 +339,32 @@ recursively via `boxes.processes`). In all tabs:
 `Shift+↑`/`Shift+↓` scroll one line, `PgUp`/`PgDn` scroll by page, `Home`/`End` jump to
 top/bottom, mouse wheel scrolls the panel; `y` copies the active tab. In `files` / `net`:
 `g` toggles table ↔ graph, `Shift+C` commits changed files to host (`files` tab). `l` opens full logs.
-Edit/new forms are compact hierarchical menus: basic fields stay at the top (including a `Preset`
-row that applies a compatibility/privacy/security template to the form), and related options are
+Edit/new forms are compact hierarchical menus with automatic row scrolling for long groups:
+basic fields stay at the top (Name, Description, Command, Hostname, Work dir, Data dir, RAM disk,
+Encrypt, Auto-lock, Encrypt snapshots, Filesystem, `Preset` row), and related options are
 collapsed into expandable groups (`Network`, `Desktop`, `Protect`, `Hardening`, `Privacy`,
-`Triggers`, `Programs`, `Privileged`, `Isolation`, `Audit`, `Limits` in edit) with live summaries;
-`Tab/↑↓` moves, `Enter`/`→` expands a group, `←` collapses it. `Protect` expands to `Portal deny`
-(preset + D-Bus portal screenshot/input denies), `D-Bus filter`, `Nested WL`, `Clipboard`
-(`host`/`private`/`none`) and `Pulse only`; other groups contain network mode/backend/proxy,
-Wayland/X11/audio/GPU/D-Bus, strict/seccomp/Landlock, mask/fingerprint, host triggers
-(`Init/Start/Stop/Exit/Recovery cmd`, multiple commands separated by ` ;; `), force/start programs,
-privileged mode/UID/GID, isolation backend (`namespace`/`microvm`, vCPUs, memory, disk, kernel),
-audit/trace and memory/PIDs/CPU limits. The Isolation card in the main view shows the active
-backend; with `microvm` network is shown as `user-net (NAT)` or `isolated (no NIC)`. Advanced Landlock paths/ports, custom mask
-paths, per-part fingerprint toggles and cgroup limits are available via CLI flags
-(`--landlock-*`, `--mask-secrets`, `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id`,
-`--fp-passwd`, `--fp-mac`, `--fp-ip`, `--process-memory`, `--memory-high`, `--swap-max`,
-`--cpu-weight`, `--io-weight`, `--io-max`, `--cpuset-cpus`, `--cpuset-mems`).
+`Triggers`, `Programs`, `Privileged`, `Isolation`, `Audit`, `Limits` in both new and edit) with
+live summaries; `Tab/↑↓` moves, `Enter`/`→` expands a group, `←` collapses it.
+- `Network`: enabled, mode (`isolated`/`host`/`managed`), backend, proxy + proxy mode, DNS
+  enabled/mode (`any`/`allow`/`deny`)/allow/deny/servers, firewall rules
+  (`allow 0.0.0.0/0 443 tcp; deny ...`), port forwards (`8080:80, 5353:53/udp`), static IP/MAC,
+  incoming (`deny`/`allow`).
+- `Desktop`: Wayland/X11/audio/GPU/D-Bus; `Protect`: Portal deny preset, D-Bus filter,
+  D-Bus allow/deny lists, Nested WL, Clipboard (`host`/`private`/`none`), Pulse only.
+- `Hardening`: Strict, Seccomp, Seccomp mode, Drop caps, Landlock + mode
+  (`denylist`/`allowlist`), allow/deny paths, access (`read`/`write`/`full`), Landlock net,
+  connect ports, bind ports.
+- `Privacy`: Mask secrets, Mask paths, Anti-fingerprint master and per-part FP toggles
+  (`machine-id`, `passwd`, `MAC`, `IP`).
+- `Triggers`: Init/Start/Stop/Exit/Recovery commands (` ;; ` separated) and timeout ms.
+- `Programs`: Force/Start rules; `Privileged`: enabled/UID/GID; `Isolation`: backend
+  (`namespace`/`microvm`), vCPUs, memory, disk, kernel; `Audit`: audit/trace.
+- `Limits`: memory MB, PIDs max, CPU %, process memory MB, memory high MB, swap max MB,
+  CPU weight, IO weight, IO max, cpuset CPUs, cpuset memory nodes.
+- Edit form also allows enabling/disabling the encrypted container (password prompt when
+  enabling), auto-lock, and encrypt-snapshots. All of these settings are also available via
+  CLI flags/JSON/RPC. The Isolation card in the main view shows the active backend; with
+  `microvm` network is shown as `user-net (NAT)` or `isolated (no NIC)`.
 The TUI receives live data from the daemon **event stream** (`events.subscribe`/`events.setFilter`
 pushing `tick` notifications with boxes, process trees and the active preview) — there is no
 polling timer in the TUI; on disconnect it reconnects automatically.
@@ -382,6 +453,9 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 - RPC event stream (`events.subscribe` + `events.setFilter`, notifications `{event:"tick", data:{boxes, processes, preview, ts}}`):
   the TUI receives boxes, process trees and active preview (log/files/net) pushed by the daemon;
   no client-side polling interval. `openEventStream()` in `packages/client`.
+- Commands started in an already running box (`exec`/`spawn`/PTY via `nsenter`) also enter the box
+  cgroup namespace and, with `dropCaps`, drop capabilities via `sandbox-launcher --drop-caps`
+  (important inside nested pasta/slirp user namespaces).
 - Built-in PTY terminal: `pty.open` (running box, nsenter into its namespaces + `Bun.Terminal` PTY),
   `pty.write`, `pty.resize`, `pty.close`; notifications `{event:"pty", type:"snapshot"|"data"|"exit"}`.
   TUI key `t`; the emulator supports SGR colors (16/256/truecolor), cursor movement, erase/insert/

@@ -411,6 +411,12 @@ export function importBox(opts: ImportBoxOptions): BoxImportResult {
       } catch {
         throw new RpcError("BAD_PASSWORD", "Invalid image password or corrupted image");
       }
+      ensureDir(staging);
+      const listing = listArchiveEntries("tar.gz", tmpTar);
+      const bad = validateArchiveEntries(listing.entries);
+      if (bad) throw new RpcError("INVALID_IMAGE", `Unsafe path in image archive: ${bad}`);
+      const ext = extractArchive("tar.gz", tmpTar, staging);
+      if (ext.error) throw new RpcError("INVALID_IMAGE", ext.error);
     } else if (first8.equals(MAGIC_PLAIN)) {
       copyRangeToFile(imagePath, tmpTar, MAGIC_PLAIN.length);
       ensureDir(staging);

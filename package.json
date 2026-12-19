@@ -11,6 +11,7 @@
     "daemon": "bun run packages/daemon/src/index.ts",
     "tui": "cd packages/tui && bun run src/index.tsx",
     "cli": "bun run packages/cli/src/index.ts",
+    "audit": "bun run scripts/sandbox-audit.ts",
     "dev": "bun run scripts/dev.ts",
     "typecheck": "bun x tsc --noEmit -p tsconfig.json"
   },
