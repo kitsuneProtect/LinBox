@@ -1,647 +1,1469 @@
 # Sandbox
 
-Linux-native process isolation manager with an OpenCode-style TUI.
-
-**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, encrypted containers (password, lock/unlock, master-key backup, auto-lock), full/incremental/native btrfs+zfs and encrypted snapshots, `.box` images, RAM-disk data paths, secure erase, filtering D-Bus proxy, desktop protection with nested Wayland compositor, clipboard isolation, RPC event stream, built-in PTY terminal, triggers, force/start rules, compatibility templates and presets, Ctrl+F search, tar/tar.gz/tar.xz/7z archives, portable mode, addons, privileged port/UID helper, optional KVM microVM backend (QEMU microvm machine with its own guest kernel), CLI and TUI.
-
-## Architecture
+> **Linux-native менеджер изолированных песочниц** с TUI в стиле OpenCode, CLI, JSON-RPC демоном, сетевым firewall, шифрованными контейнерами, снапшотами и автономным тестером безопасности.
 
 ```
-TUI (OpenTUI + SolidJS)   CLI (sandbox)
-            \               /
-         Unix socket · JSON-RPC (NDJSON)
-                     |
-                 sandboxd
-                     |
-   bwrap + overlayfs + namespaces  |  QEMU/KVM microVM (isolation.backend="microvm")
-                     |                              |
-             [ sandboxed process ]       [ guest kernel + process ]
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  Sandbox = namespaces + overlayfs + seccomp + Landlock + cgroups + сеть     │
+│            + GUI-изоляция + шифрование + снапшоты + microVM (опционально)   │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- `packages/daemon` — `sandboxd`: box registry, state, bwrap runtime, logs.
-- `packages/client` — JSON-RPC client and daemon autostart.
-- `packages/cli` — `sandbox` command line.
-- `packages/tui` — OpenCode-style TUI built with `@opentui/solid`.
-- `packages/shared` — shared types and defaults.
-- `scripts/sandbox-audit.ts` + `./sandbox-audit` — standalone console security audit (PEAS-style).
-- `docs/ARCHITECTURE.md` — architecture and RPC reference.
+**Статус:** MVP+ — основные возможности реализованы и проверяются `./sandbox-audit`.
 
-## Dependencies
+## Содержание
 
-### Required
+- [Что умеет Sandbox](#что-умеет-sandbox)
+- [Архитектура](#архитектура)
+- [Быстрый старт](#быстрый-старт)
+- [Зависимости](#зависимости)
+- [TUI](#tui)
+- [CLI](#cli)
+- [Модель изоляции](#модель-изоляции)
+  - [Слои защиты](#слои-защиты)
+  - [Seccomp](#seccomp)
+  - [Файловая система](#файловая-система)
+  - [Сеть](#сеть)
+  - [GUI / Desktop](#gui--desktop)
+  - [Privileged helper и UID/GID](#privileged-helper-и-uidgid)
+  - [Автоматизация](#автоматизация)
+  - [MicroVM](#microvm)
+  - [Приватность и лимиты](#приватность-и-лимиты)
+- [Конфигурация](#конфигурация)
+- [Хранилище](#хранилище)
+- [Шифрование, снапшоты, образы](#шифрование-снапшоты-образы)
+- [Тестер безопасности `sandbox-audit`](#тестер-безопасности-sandbox-audit)
+  - [Как он работает](#как-он-работает)
+  - [Запуск и режимы](#запуск-и-режимы)
+  - [Формат вывода](#формат-вывода)
+  - [Что именно проверяется](#что-именно-проверяется)
+  - [Как проверяются syscall-ы](#как-проверяются-syscall-ы)
+  - [Проверка `--box NAME`](#проверка---box-name)
+  - [Меню `--menu`](#меню---menu)
+  - [Ограничения тестера](#ограничения-тестера)
+- [Примеры](#примеры)
+- [Ограничения и отложенное](#ограничения-и-отложенное)
+- [Документация](#документация)
 
-- **Linux** with unprivileged user namespaces and overlayfs in user namespaces (kernel 5.11+);
-  Landlock support is used when enabled (ABI >= 4 for TCP port rules; built into modern kernels).
-- **Bun** 1.4.x (OpenTUI requires Bun >= 1.3.14).
-- **bubblewrap** (`bwrap`) 0.9+ with `--overlay` support (tested with 0.13).
-- **passt** (`pasta`) — preferred rootless user-mode networking backend for managed per-box netns
-  (`network.mode = "managed"`, the default for `--net`); not needed for `host`/`isolated` modes.
-  The daemon can fall back to `slirp4netns` if `pasta` is missing.
-- **util-linux**: `nsenter` and `setpriv` (commands in an already running box).
-- **nftables** (`nft`) and kernel NFQUEUE (`nfnetlink_queue`, usually available) — managed firewall,
-  DNS redirect, transparent TCP redirect and UDP proxy queue.
-- **tar** (GNU tar, incremental `--listed-incremental` support) — full/incremental snapshots, `.box` images.
-- **Bun crypto** — encrypted containers and encrypted snapshots use built-in AES-256-GCM + scrypt
-  (`node:crypto`); no `gocryptfs`/`openssl` binary is required.
-- **gcc** and libc headers — build the native helpers automatically on first use:
-  LD_PRELOAD audit/trace shim (`sandbox-audit.c`), `sandbox-launcher` (Landlock + RLIMIT),
-  `sandbox-transproxy` (transparent TCP/UDP proxy), `sandbox-nethelper` (optional veth backend),
-  `sandbox-dbusproxy` (filtering D-Bus proxy) and `sandbox-wayland-comp` (nested Wayland compositor).
-- **libdbus-1 headers/libs** (`dbus` / `libdbus-1-dev`) — build `sandbox-dbusproxy`, used by default
-  when `gui.dbus = true` (`gui.dbusFilter = true`). Without it, use `--no-dbus-filter` or disable D-Bus.
-- **cgroup v2** mounted at `/sys/fs/cgroup` with delegated controllers — optional, used for
-  memory / PID / CPU limits. On systemd systems the user session normally provides `app.slice`;
-  without cgroup v2 boxes still run, limits are skipped.
+---
 
-### Optional
+## Что умеет Sandbox
 
-- **slirp4netns** — fallback managed-network backend (`network.backend = "slirp4netns"` or when
-  `pasta` is not installed). Guest IP is fixed at `10.0.2.100/24`, gateway `10.0.2.2`; IPv6 and
-  `staticIp` are not supported by this backend. TCP/UDP port forwarding uses its API socket.
-- **veth/bridge helper** — optional privileged backend (`network.backend = "veth"`) for real
-  veth pairs attached to a host bridge (`sandbox0`), with IPv4/IPv6 gateway, masquerade and
-  host port forwarding. Build `packages/daemon/native/sandbox-nethelper.c` and install it
-  root-owned setuid (or set `SANDBOX_NETHELPER` to a privileged wrapper):
-  ```sh
-  gcc -O2 -o packages/daemon/bin/sandbox-nethelper packages/daemon/native/sandbox-nethelper.c
-  sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-nethelper /usr/local/libexec/sandbox-nethelper
-  ```
-  The helper validates all arguments, only accepts `sandboxN` bridges and `sbx<hash>`/`sbxp<hash>`/
-  `sbxv<hash>` names derived from the box name, and refuses to touch namespaces of other users.
-  `SANDBOX_VETH_BRIDGE` overrides the bridge name (must match `sandbox[0-9]{0,2}`).
-- **wlroots 0.20 + wayland-server/client + xkbcommon headers** (`wlroots0.20 wayland wayland-protocols
-  libxkbcommon` on Arch, `libwlroots-0.20-dev libwayland-dev libxkbcommon-dev` on Debian/Ubuntu where
-  available) — build `sandbox-wayland-comp` for the nested Wayland compositor. Required when
-  `gui.nestedWayland`, `gui.protect` or `gui.clipboard != "host"` with Wayland enabled; host
-  compositor must be Wayland (Hyprland/Sway/etc.).
-- **btrfs-progs** (`btrfs`) or **ZFS** (`zfs`) — optional native snapshots
-  (`snapshot create --native`). btrfs requires the box `upper` directory to be a btrfs subvolume
-  and `CAP_SYS_ADMIN` (root/privileged helper); zfs requires snapshot permission on the dataset.
-  Without privileges use incremental tar snapshots (`--incremental`).
-- **bsdtar** (libarchive, usually in `libarchive` / `bsdtar`) or **7z/7zz/7za** — optional, needed for
-  `.7z` archive export/import (`tar`, `tar.gz`, `tar.xz` use GNU tar). `bsdtar` also works for 7z.
-- **sandbox-privhelper** — optional setuid-root helper for privileged host ports (<1024) and
-  privileged mode. Build `packages/daemon/native/sandbox-privhelper.c` and install it setuid root
-  (a polkit policy example is in `packaging/polkit/org.sandbox.privhelper.policy`):
-  ```sh
-  gcc -O2 -o packages/daemon/bin/sandbox-privhelper packages/daemon/native/sandbox-privhelper.c
-  sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-privhelper /usr/local/libexec/sandbox-privhelper
-  # optional polkit action:
-  sudo install -Dm644 packaging/polkit/org.sandbox.privhelper.policy /usr/share/polkit-1/actions/org.sandbox.privhelper.policy
-  ```
-  `SANDBOX_PRIVHELPER` overrides the helper path. `sandbox-nethelper` (above) is still used for
-  `network.backend=veth`; `sandbox privileged` reports both helpers.
-- **KVM microVM backend** (optional, per-box `isolation.backend = "microvm"`): a separate guest
-  kernel isolated by hardware virtualization (QEMU `microvm` machine + KVM), independent of the
-  host kernel. Requirements:
-  - **QEMU** (`qemu-system-x86_64`, QEMU >= 5.1 for `-M microvm`; Arch `qemu-system-x86`,
-    Debian/Ubuntu `qemu-system-x86`) and `/dev/kvm` accessible to the user;
-  - a Linux guest kernel image: auto-detected from `/usr/lib/modules/$(uname -r)/vmlinuz`
-    (fallback: newest `/usr/lib/modules/*/vmlinuz`), or set `SANDBOX_VM_KERNEL` /
-    `isolation.microvm.kernel`. Matching modules are taken from the same modules directory
-    (override with `SANDBOX_VM_MODULES`); the initramfs builder needs **zstd** to decompress
-    `.ko.zst` modules and `gcc` with static libc to build `sandbox-vm-init`;
-  - **e2fsprogs** (`mkfs.ext4`) for the persistent ext4 upper disk image in overlay mode;
-  - `SANDBOX_QEMU` overrides the QEMU binary path (also useful for wrappers). `sandbox microvm`
-    / RPC `microvm.status` reports whether QEMU, KVM, kernel and agent are available.
-  The guest kernel, static initramfs and modules are prepared automatically and cached in
-  `<dataDir>/microvm/initramfs-*.cpio.gz`; the first start compiles the static init agent into
-  `packages/daemon/bin/sandbox-vm-init`.
-- **Clipboard**: `wl-clipboard` (`wl-copy`) for Wayland or `xclip` for X11; without them the TUI
-  falls back to OSC 52 or a clipboard file.
-- **Desktop integration** for GUI boxes: Wayland or X11 socket, PipeWire/PulseAudio,
-  `/dev/dri/renderD*`, session D-Bus — only bound when enabled in the box config.
+| Область | Возможности |
+|---|---|
+| **Изоляция процессов** | `bwrap`: user, pid, ipc, uts, net, mount, cgroup namespaces; `no_new_privs`; `--cap-drop ALL`; hostname и чистый env |
+| **Файловая система** | read-only `/` + overlayfs (`overlay`), tmpfs (`ephemeral`), `readonly`; `changes` / `commit`; кастомный `data path`; RAM-disk |
+| **Seccomp** | deny-list (compat / strict) и allowlist; блокировка `mount`, `bpf`, `keyctl`, `io_uring`, `userfaultfd`, `perf_event_open` и др. |
+| **Landlock** | allowlist/denylist путей, права `read/write/full`, ограничение TCP connect/bind портов |
+| **Сеть** | `isolated`, `host`, `managed`; backend `pasta` / `slirp4netns` / `veth`; nftables default-deny, DNS allow/deny, TCP/UDP порты, proxy env/transparent/both, IPv4/IPv6, SOCKS5 UDP |
+| **GUI / Desktop** | независимые Wayland/X11/audio/GPU/D-Bus; фильтрующий D-Bus proxy; вложенный Wayland-композитор; защита от скриншотов/кейлоггинга; clipboard `host/private/none` |
+| **Приватность** | маскировка `~/.ssh`, `~/.gnupg`, keyrings и своих путей; подмена machine-id, passwd/group, hostname, MAC/IP |
+| **Лимиты** | cgroup v2: memory, high, swap, pids, cpu, cpu.weight, io.weight, io.max, cpuset; `RLIMIT_AS` на процесс |
+| **Шифрование** | встроенный AES-256-GCM/scrypt контейнер (upper → `data.enc`), auto-lock, backup master key, шифрованные снапшоты |
+| **Снапшоты и образы** | full, incremental, native btrfs/zfs, encrypted; selective recovery; `.box` (plain/encrypted), tar/tar.gz/tar.xz/7z |
+| **Автоматизация** | триггеры жизненного цикла, `programs.start`, force-правила + `sandbox launch`, пресеты, аддоны |
+| **Kernel boundary** | опциональный KVM microVM (QEMU `-M microvm`) со своим гостевым ядром и ext4-диском |
+| **Интерфейс** | OpenCode-style TUI (SolidJS/OpenTUI), CLI, JSON-RPC, event stream, встроенный PTY-терминал |
+| **Аудит** | автономный `./sandbox-audit` (PEAS-style): проверяет защиты реальными пробами, показывает `isolated` / `Not isolated` / `skipped`, `где` и `как` |
 
-## Installation
+---
 
-1. Install system packages.
+## Архитектура
 
-   Arch Linux:
-   ```sh
-   sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard dbus wlroots0.20 wayland-protocols libxkbcommon
-   # optional microVM backend:
-   sudo pacman -S --needed qemu-system-x86 zstd e2fsprogs
-   ```
+```
+┌──────────────────────────┐        ┌──────────────────────────┐
+│  TUI (OpenTUI + SolidJS) │        │  CLI (sandbox)           │
+│  packages/tui            │        │  packages/cli            │
+└────────────┬─────────────┘        └────────────┬─────────────┘
+             │                                   │
+             └──────────────┬────────────────────┘
+                            │  Unix socket · JSON-RPC (NDJSON)
+                            ▼
+                 ┌──────────────────────┐
+                 │  sandboxd            │
+                 │  packages/daemon     │
+                 │  реестр боксов, RPC, │
+                 │  runtime, сеть, PTY, │
+                 │  события, снапшоты   │
+                 └──────────┬───────────┘
+                            │
+          ┌─────────────────┴──────────────────┐
+          ▼                                    ▼
+┌──────────────────────────────┐     ┌──────────────────────────────┐
+│ namespace backend (default)  │     │ microVM backend (optional)   │
+│ bwrap + overlayfs + seccomp  │     │ QEMU -M microvm + KVM        │
+│ + Landlock + cgroups + netns │     │ своё гостевое ядро           │
+│ [ sandboxed process ]        │     │ [ guest kernel + process ]   │
+└──────────────────────────────┘     └──────────────────────────────┘
+```
 
-   Debian / Ubuntu:
-   ```sh
-   sudo apt update
-   sudo apt install -y bubblewrap passt gcc libc6-dev util-linux tar wl-clipboard libdbus-1-dev libwayland-dev libxkbcommon-dev
-   # optional microVM backend:
-   sudo apt install -y qemu-system-x86 zstd e2fsprogs
-   ```
+### Компоненты
 
-   Fedora:
-   ```sh
-   sudo dnf install -y bubblewrap passt gcc glibc-devel util-linux tar wl-clipboard dbus-devel wayland-devel libxkbcommon-devel
-   ```
+| Путь | Назначение |
+|---|---|
+| `packages/daemon` | `sandboxd`: реестр конфигов/состояний, bwrap runtime, сеть, cgroups, desktop, PTY, события, снапшоты, microVM |
+| `packages/client` | JSON-RPC клиент и автозапуск демона |
+| `packages/cli` | команда `sandbox` |
+| `packages/tui` | TUI на `@opentui/solid` |
+| `packages/shared` | общие типы, defaults, нормализация конфигов, пресеты |
+| `scripts/sandbox-audit.ts` + `./sandbox-audit` | автономный консольный аудит безопасности |
+| `docs/ARCHITECTURE.md` | архитектура и RPC-справочник |
+| `docs/PLAN.md`, `docs/AGENTS.md` | локальные рабочие заметки/контекст |
 
-   `wl-clipboard` is optional; install `xclip` instead if you use X11. Install `slirp4netns`
-   as well if you want a fallback backend (`sudo pacman -S slirp4netns` / `sudo apt install slirp4netns`).
+### Поток данных
 
-2. Install Bun (if it is not installed yet):
-   ```sh
-   curl -fsSL https://bun.sh/install | bash
-   export PATH="$HOME/.bun/bin:$PATH"
-   bun --version
-   ```
-   On Arch Linux you can also use `sudo pacman -S bun`.
+```
+TUI/CLI ──RPC──▶ sandboxd ──▶ boxes.create/start ──▶ bwrap или QEMU
+                    │                                  │
+                    │◀── events.subscribe (tick) ──────┤ лог, процессы, файлы, сеть
+                    │
+                    └──▶ Unix socket $XDG_RUNTIME_DIR/sandbox/sandboxd.sock
+```
 
-3. Clone the repository and install JavaScript dependencies:
-   ```sh
-   git clone <repository-url> sandbox
-   cd sandbox
-   bun install
-   ```
+---
 
-4. Verify the environment:
-   ```sh
-   bwrap --version
-   pasta --version
-   slirp4netns --version   # optional fallback
-   nft --version
-   nsenter --version
-   setpriv --version
-   gcc --version
-   tar --version
-   bun run typecheck
-   ```
-   Check that user namespaces and bubblewrap work:
-   ```sh
-   bwrap --unshare-all --unshare-user --ro-bind / / --proc /proc --dev /dev true
-   ```
-   If this fails with `EPERM`, enable unprivileged user namespaces in the kernel or distro
-   settings. Check cgroup v2 (optional):
-   ```sh
-   stat -fc %T /sys/fs/cgroup   # should print cgroup2fs
-   ```
-
-5. Prebuild the audit/trace shim (optional — the daemon builds it automatically on first use):
-   ```sh
-   mkdir -p packages/daemon/bin
-   gcc -shared -fPIC -O2 -o packages/daemon/bin/libsandbox-audit.so \
-     packages/daemon/native/sandbox-audit.c -ldl
-   ```
-
-6. Start the TUI or CLI (do not run as root; the daemon starts automatically):
-   ```sh
-   bun run tui
-   # or
-   bun run cli -- list
-   ```
-
-## Run
+## Быстрый старт
 
 ```sh
-bun run tui        # OpenCode-style TUI (starts sandboxd automatically)
-bun run cli -- list
+# 1. Зависимости (пример для Arch Linux)
+sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard \
+  dbus wlroots0.20 wayland-protocols libxkbcommon
+
+# 2. Bun
+curl -fsSL https://bun.sh/install | bash
+export PATH="$HOME/.bun/bin:$PATH"
+
+# 3. Зависимости проекта
+cd sandbox
+bun install
+
+# 4. Проверка окружения
+bwrap --version && pasta --version && nft --version && gcc --version
+bun run typecheck
+bwrap --unshare-all --unshare-user --ro-bind / / --proc /proc --dev /dev true
+
+# 5. Запуск
+bun run tui                 # TUI (sandboxd поднимется сам)
+bun run cli -- list         # CLI
+./sandbox-audit             # полный аудит защит (временный портативный экземпляр)
 ```
 
-Or use the CLI directly:
+> Не запускайте TUI/CLI от root: демон работает от пользователя, а боксы используют
+> unprivileged user namespaces. Для привилегированных портов/UID есть отдельные helper'ы.
+
+---
+
+## Зависимости
+
+### Обязательные
+
+| Компонент | Зачем |
+|---|---|
+| **Linux** с unprivileged user namespaces и overlayfs в userns (ядро 5.11+) | namespaces и copy-on-write |
+| **Bun** 1.4.x (OpenTUI требует >= 1.3.14) | runtime демона, CLI, TUI, аудита |
+| **bubblewrap** (`bwrap`) 0.9+ с `--overlay` (проверено на 0.13) | изоляция namespace-бэкенда |
+| **passt** (`pasta`) | rootless managed-сеть по умолчанию (`--net`) |
+| **util-linux**: `nsenter`, `setpriv` | команды в уже запущенном боксе |
+| **nftables** (`nft`) + NFQUEUE | firewall, DNS redirect, transparent TCP, UDP queue |
+| **tar** (GNU tar с `--listed-incremental`) | снапшоты и `.box`/архивы |
+| **Bun crypto** (`node:crypto`) | AES-256-GCM + scrypt; отдельный `gocryptfs`/`openssl` не нужен |
+| **gcc** + libc headers | автосборка нативных helper'ов при первом использовании: audit/trace shim, `sandbox-launcher`, `sandbox-transproxy`, `sandbox-nethelper`, `sandbox-dbusproxy`, `sandbox-wayland-comp` |
+| **libdbus-1** | сборка `sandbox-dbusproxy` (фильтрующий D-Bus proxy) |
+| **cgroup v2** в `/sys/fs/cgroup` с делегированными контроллерами | лимиты памяти/CPU/PID/IO; опционально — без него боксы работают без лимитов |
+
+### Опциональные
+
+| Компонент | Когда нужен / как включить |
+|---|---|
+| **slirp4netns** | fallback managed-сети (`--net-backend slirp4netns` или если нет `pasta`). IPv4-only, IP `10.0.2.100/24`, gateway `10.0.2.2`; `staticIp`/IPv6 не поддерживаются; TCP/UDP hostfwd через API |
+| **veth helper** | `--net-backend veth`: setuid-root `sandbox-nethelper`, bridge `sandbox0`, veth `sbx<hash>`/`sbxp<hash>`, IPv4/IPv6 gateway, masquerade, user-space TCP/UDP relays |
+| **wlroots 0.20 + wayland + xkbcommon** | сборка `sandbox-wayland-comp` для `gui.nestedWayland`, `gui.protect`, `gui.clipboard != host` |
+| **btrfs-progs / ZFS** | нативные снапшоты `snapshot create --native` (нужны права/поддержка ФС; иначе используйте `--incremental`) |
+| **bsdtar / 7z/7zz/7za** | архивы `.7z` (tar/tar.gz/tar.xz — GNU tar) |
+| **sandbox-privhelper** | setuid-root helper для портов `<1024` и `privileged.enabled`; polkit policy в `packaging/polkit/` |
+| **QEMU/KVM + kernel + zstd + e2fsprogs** | microVM backend: QEMU `-M microvm`, `/dev/kvm`, гостевое ядро из `/usr/lib/modules/$(uname -r)/vmlinuz` (или `SANDBOX_VM_KERNEL` / `isolation.microvm.kernel`), модули, `zstd`, `mkfs.ext4`; `SANDBOX_QEMU` переопределяет QEMU |
+| **wl-clipboard / xclip** | системный clipboard для TUI (иначе OSC 52 / файл) |
+| **Wayland/X11, PipeWire/Pulse, `/dev/dri`, session D-Bus** | пробрасываются только если включены в конфиге бокса |
+
+### Установка helper'ов (опционально)
 
 ```sh
-bun run packages/cli/src/index.ts create demo --net
-bun run packages/cli/src/index.ts start demo
-bun run packages/cli/src/index.ts logs demo --lines 50
-bun run packages/cli/src/index.ts stop demo
-bun run packages/cli/src/index.ts exec demo -- 'cat /etc/os-release'
-bun run packages/cli/src/index.ts changes demo
-bun run packages/cli/src/index.ts commit demo
-bun run packages/cli/src/index.ts snapshot create demo
-bun run packages/cli/src/index.ts snapshots demo
+# veth/bridge backend
+gcc -O2 -o packages/daemon/bin/sandbox-nethelper packages/daemon/native/sandbox-nethelper.c
+sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-nethelper /usr/local/libexec/sandbox-nethelper
+
+# privileged ports / privileged mode
+gcc -O2 -o packages/daemon/bin/sandbox-privhelper packages/daemon/native/sandbox-privhelper.c
+sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-privhelper /usr/local/libexec/sandbox-privhelper
+sudo install -Dm644 packaging/polkit/org.sandbox.privhelper.policy \
+  /usr/share/polkit-1/actions/org.sandbox.privhelper.policy
+
+# audit/trace shim (обычно собирается автоматически)
+mkdir -p packages/daemon/bin
+gcc -shared -fPIC -O2 -o packages/daemon/bin/libsandbox-audit.so \
+  packages/daemon/native/sandbox-audit.c -ldl
 ```
 
-Encrypted containers, snapshots, `.box` images and cleanup:
+`SANDBOX_NETHELPER`, `SANDBOX_PRIVHELPER`, `SANDBOX_QEMU`, `SANDBOX_VM_KERNEL`,
+`SANDBOX_VM_MODULES`, `SANDBOX_VETH_BRIDGE` переопределяют пути/параметры.
+
+### Пакеты по дистрибутивам
 
 ```sh
-# encrypted container (ImBox analog): password, auto-lock on stop/exit, master-key backup
-bun run packages/cli/src/index.ts create vault --encrypt --password 's3cret' --no-gui
-bun run packages/cli/src/index.ts start vault                 # key is loaded after create/unlock
-bun run packages/cli/src/index.ts stop vault                  # auto-locks: upper -> container/data.enc
-SANDBOX_CONTAINER_PASSWORD='s3cret' bun run packages/cli/src/index.ts start vault
-bun run packages/cli/src/index.ts container vault status
-bun run packages/cli/src/index.ts container vault unlock --password 's3cret'
-bun run packages/cli/src/index.ts container vault lock
-bun run packages/cli/src/index.ts container vault backup-key --password 's3cret' --out vault-recovery.json
+# Arch Linux
+sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard dbus \
+  wlroots0.20 wayland-protocols libxkbcommon
+# опционально:
+sudo pacman -S --needed qemu-system-x86 zstd e2fsprogs slirp4netns
 
-# snapshots: full / incremental / native (btrfs/zfs) / encrypted, selective recovery
-bun run packages/cli/src/index.ts snapshot create demo
-bun run packages/cli/src/index.ts snapshot create demo --incremental
-bun run packages/cli/src/index.ts snapshot create demo --native
-bun run packages/cli/src/index.ts snapshot create demo --encrypt --password 'snap-pw'
-bun run packages/cli/src/index.ts snapshot files demo <id> [--password 'snap-pw']
-bun run packages/cli/src/index.ts snapshot restore demo <id> [--path 0/home/user/file] [--password 'snap-pw']
-bun run packages/cli/src/index.ts snapshot delete demo <id>
+# Debian / Ubuntu
+sudo apt update
+sudo apt install -y bubblewrap passt gcc libc6-dev util-linux tar wl-clipboard \
+  libdbus-1-dev libwayland-dev libxkbcommon-dev
+# опционально:
+sudo apt install -y qemu-system-x86 zstd e2fsprogs slirp4netns
 
-# triggers, programs, presets, archives, portable mode, addons, privileged helper
-bun run packages/cli/src/index.ts create hooked --no-gui \
-  --trigger-init "echo init >> ~/trig.log" --trigger-start "notify-send 'box started'" \
-  --trigger-stop "echo stopped >> ~/trig.log" --trigger-exit "echo exited >> ~/trig.log" \
-  --trigger-recovery "git -C ~/backup commit -am recovery"
-bun run packages/cli/src/index.ts create work --force-programs "firefox,code" --start-programs "xterm"
-bun run packages/cli/src/index.ts launch -- firefox --new-window   # matches force rule, runs in its box
-bun run packages/cli/src/index.ts presets
-bun run packages/cli/src/index.ts create private --preset privacy
-bun run packages/cli/src/index.ts update private --preset security --x11
-bun run packages/cli/src/index.ts addons
-bun run packages/cli/src/index.ts addon apply demo privacy-hardened
-bun run packages/cli/src/index.ts archive export demo demo.tar.gz --snapshots
-bun run packages/cli/src/index.ts archive import demo.tar.gz --name demo-copy
-bun run packages/cli/src/index.ts --portable /media/usb/sandbox list   # SANDBOX_HOME also works
-bun run packages/cli/src/index.ts privileged
-bun run packages/cli/src/index.ts create webpriv --net --ports 80:8080 --privileged
-
-# optional KVM microVM backend: separate guest kernel per box
-bun run packages/cli/src/index.ts microvm                      # QEMU/KVM/kernel/agent diagnostics
-bun run packages/cli/src/index.ts create vmbox --microvm --no-gui --no-audit --vm-cpus 2 --vm-memory 1024 --vm-disk 2048
-bun run packages/cli/src/index.ts create vmweb --microvm --no-gui --net --ports 8080:80 --no-audit   # user-mode NAT + hostfwd
-bun run packages/cli/src/index.ts start vmbox
-bun run packages/cli/src/index.ts exec vmbox -- 'uname -r; id; cat /proc/cmdline'   # runs inside guest kernel
-bun run packages/cli/src/index.ts update vmbox --isolation namespace                  # back to bwrap namespaces
-bun run packages/cli/src/index.ts update vmbox --isolation microvm --vm-memory 2048 --vm-kernel /path/to/vmlinuz
-bun run packages/cli/src/index.ts stop vmbox
-
-# secure erase, RAM disk, portable .box images
-bun run packages/cli/src/index.ts erase demo --snapshots --logs
-bun run packages/cli/src/index.ts create scratch --ram-disk --no-gui
-bun run packages/cli/src/index.ts update scratch --no-ram-disk   # migrates data to disk while stopped
-bun run packages/cli/src/index.ts export demo demo.box [--snapshots] [--encrypt --password 'img-pw']
-bun run packages/cli/src/index.ts import demo.box --name demo-copy [--password 'img-pw']
+# Fedora
+sudo dnf install -y bubblewrap passt gcc glibc-devel util-linux tar wl-clipboard \
+  dbus-devel wayland-devel libxkbcommon-devel
 ```
 
-## Security audit (`sandbox-audit`)
-
-A standalone PEAS-style console audit tool verifies the protection features end-to-end
-and prints a compact `isolated` / `Not isolated` report with `where` and `how` details for
-each check:
+Проверка cgroup v2 (опционально):
 
 ```sh
-./sandbox-audit                  # full colored report (temporary portable instance)
-bun run audit --no-color         # same via package.json script
-./sandbox-audit --quick          # skip slow checks (microVM, archives, UDP proxy)
-./sandbox-audit --json           # machine-readable JSON (good for CI)
-./sandbox-audit --keep           # keep temporary portable home for inspection
-./sandbox-audit --workdir DIR    # use a specific portable SANDBOX_HOME
-./sandbox-audit --box mybox      # audit protections of an existing configured box
-./sandbox-audit --box mybox --menu   # interactive "what to enable/disable" menu
-SANDBOX_HOME=/media/usb/sbx ./sandbox-audit --box mybox   # box from a portable instance
+stat -fc %T /sys/fs/cgroup    # должно быть cgroup2fs
 ```
 
-`--menu` opens an interactive terminal menu **«Регулировка защит: что включить / выключить»**
-(↑/↓ or j/k — выбор, PgUp/PgDn — страница, `f`/Tab — фильтр `Not isolated → isolated →
-skipped → all`, `q`/Esc — выход). For every check it shows the current status, config
-setting, exact `sandbox update <box> ...` command to enable and disable it, and the TUI
-path (e.g. `e → Hardening → Landlock`). In `--box` mode the normal report also prints a
-compact «Регулировка» section listing what to enable (currently `Not isolated`) and what
-to disable (currently `isolated`); without `--box` the menu prints the same list
-statically when stdout/stdin is not a TTY. The menu only explains/shows commands and
-never edits the box config itself.
+---
 
-`--box NAME` reads `<configDir>/boxes/NAME.json` **read-only**, builds a temporary
-safe clone with the same protection settings (`overlayPaths` redirected to a temp dir;
-`storagePath`, `ramDisk`, `command`, host `triggers` and `programs` isolated for safety)
-and runs the checks against the actual configuration of that box. Enabled protections
-are verified dynamically; protections disabled in the box config are reported as
-`Not isolated` with the reason (e.g. `security.landlock.enabled=false`), and the original
-box config/data and daemon are never modified. The full capability matrix without
-`--box` still tests every feature using purpose-built temporary boxes.
+## TUI
 
-It creates its own temporary portable Sandbox home/daemon and temporary boxes, so the
-real boxes and running daemon are never touched; everything is removed on exit. The
-audit covers namespaces, `no_new_privs`/cap drop, seccomp deny/allowlist (including concrete
-syscall probes: `ptrace(PTRACE_TRACEME)` allowed in compat and blocked in strict/allowlist,
-plus a dangerous-syscall matrix `mount`, `keyctl`, `bpf`, `userfaultfd`, `io_uring_setup`,
-`perf_event_open` returning `EPERM` vs the host baseline `EFAULT/EINVAL/ENOTSUP`),
-strict userns (`unshare` blocked), root/capability safety, setuid/`sudo` non-elevation,
-file capabilities (a `getcap`-capped binary runs with `CapEff=0`), root-pretense package
-manager probes (`pacman -Sw iana-etc` / `apt-get -s install` as uid 0 inside userns: host
-package DB/cache and `/usr/local/bin` marker never change), Landlock paths and TCP ports,
-RLIMIT_AS, cgroup v2 limits, audit/trace shim, privacy masks/anti-fingerprinting,
-overlay/ephemeral/readonly, changes/commit, custom data path,
-RAM disk, encrypted container, full/incremental/selective/encrypted snapshots, `.box`
-and tar/7z archives, secure erase, isolated/managed network, nftables allow/deny, DNS
-policy (including actual allow/deny DNS lookups for `--box` configs), TCP and UDP port
-forwarding, incoming default-deny, static IP/MAC, proxy env/transparent fail-closed,
-real IPv6 transparent proxy (`[::1]` proxy endpoint → gateway6, IPv6 `CONNECT` via
-`IP6T_SO_ORIGINAL_DST`), SOCKS5 UDP, nested Wayland, filtered D-Bus/secrets deny,
-`protect` (screenshots/keylogging), audio policy, triggers, programs/force rules, presets,
-addons, microVM (QEMU/KVM) and the privileged helpers. Missing optional dependencies
-(QEMU, setuid helpers, btrfs/zfs) are shown as `skipped` with the reason; the exit code
-is `1` if any check is `Not isolated`, `0` otherwise.
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Sandbox                                                                      │
+├───────────────────────┬──────────────────────────────────────────────────────┤
+│ Песочницы             │ Карточка выбранной песочницы                         │
+│ ▸ demo                │  Isolation: backend, FS mode, seccomp, Landlock      │
+│ ▸ vault               │  Runtime: status, PID, сеть, память                  │
+│   └ процессы         │  Network: mode/backend/proxy/DNS                     │
+│                       │                                                      │
+├───────────────────────┴──────────────────────────────────────────────────────┤
+│ Preview:  [ log ]  [ files ]  [ net ]          g — graph / таблица           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Подсказки: n new · e edit · r start · s stop · t terminal · S snapshots · ?  │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
 
-TUI keys: `Ctrl+F` opens search — box search in the main view (name/description/config) and
-settings search in the new/edit forms (matches labels/groups/values, expands the containing groups
-and jumps to the field); `n` new (filesystem/network/GUI/hardening/proxy, RAM disk, encrypted container, desktop protection), `e` edit selected sandbox settings,
-`r` start (prompts for the container password when the encrypted container is locked/keyless), `s` stop, `c` run command (joins a running box via nsenter), `t` opens the built-in PTY terminal in a running sandbox (`F10` or `Ctrl+]` detaches; ANSI colors, alt-screen, cursor keys, paste and `Ctrl+C` are forwarded; terminal emulator in `packages/tui/src/terminal.ts`), `S` opens Snapshots & Container (create full/incremental/native/encrypted snapshots, restore, file list with Space-selection for selective recovery, delete, unlock/lock container, backup master key), `Tab`/`Shift+Tab` switches
-the bottom preview panel between clickable `log` / `files` / `net` tabs. Sidebar shows a live
-process tree under each running sandbox (box → child processes with name and UID, nested
-recursively via `boxes.processes`). In all tabs:
-`Shift+↑`/`Shift+↓` scroll one line, `PgUp`/`PgDn` scroll by page, `Home`/`End` jump to
-top/bottom, mouse wheel scrolls the panel; `y` copies the active tab. In `files` / `net`:
-`g` toggles table ↔ graph, `Shift+C` commits changed files to host (`files` tab). `l` opens full logs.
-Edit/new forms are compact hierarchical menus with automatic row scrolling for long groups:
-basic fields stay at the top (Name, Description, Command, Hostname, Work dir, Data dir, RAM disk,
-Encrypt, Auto-lock, Encrypt snapshots, Filesystem, `Preset` row), and related options are
-collapsed into expandable groups (`Network`, `Desktop`, `Protect`, `Hardening`, `Privacy`,
-`Triggers`, `Programs`, `Privileged`, `Isolation`, `Audit`, `Limits` in both new and edit) with
-live summaries; `Tab/↑↓` moves, `Enter`/`→` expands a group, `←` collapses it.
-- `Network`: enabled, mode (`isolated`/`host`/`managed`), backend, proxy + proxy mode, DNS
-  enabled/mode (`any`/`allow`/`deny`)/allow/deny/servers, firewall rules
-  (`allow 0.0.0.0/0 443 tcp; deny ...`), port forwards (`8080:80, 5353:53/udp`), static IP/MAC,
-  incoming (`deny`/`allow`).
-- `Desktop`: Wayland/X11/audio/GPU/D-Bus; `Protect`: Portal deny preset, D-Bus filter,
-  D-Bus allow/deny lists, Nested WL, Clipboard (`host`/`private`/`none`), Pulse only.
-- `Hardening`: Strict, Seccomp, Seccomp mode, Drop caps, Landlock + mode
-  (`denylist`/`allowlist`), allow/deny paths, access (`read`/`write`/`full`), Landlock net,
-  connect ports, bind ports.
-- `Privacy`: Mask secrets, Mask paths, Anti-fingerprint master and per-part FP toggles
-  (`machine-id`, `passwd`, `MAC`, `IP`).
-- `Triggers`: Init/Start/Stop/Exit/Recovery commands (` ;; ` separated) and timeout ms.
-- `Programs`: Force/Start rules; `Privileged`: enabled/UID/GID; `Isolation`: backend
-  (`namespace`/`microvm`), vCPUs, memory, disk, kernel; `Audit`: audit/trace.
-- `Limits`: memory MB, PIDs max, CPU %, process memory MB, memory high MB, swap max MB,
-  CPU weight, IO weight, IO max, cpuset CPUs, cpuset memory nodes.
-- Edit form also allows enabling/disabling the encrypted container (password prompt when
-  enabling), auto-lock, and encrypt-snapshots. All of these settings are also available via
-  CLI flags/JSON/RPC. The Isolation card in the main view shows the active backend; with
-  `microvm` network is shown as `user-net (NAT)` or `isolated (no NIC)`.
-The TUI receives live data from the daemon **event stream** (`events.subscribe`/`events.setFilter`
-pushing `tick` notifications with boxes, process trees and the active preview) — there is no
-polling timer in the TUI; on disconnect it reconnects automatically.
-`net` table shows live connections + trace events; graph is app → endpoint boxes with labelled
-edges and shared endpoints. `files` table shows changes or trace activities; graph is provenance
-`process chain → file` (create/modify/delete/rename/read/exec, shared files, parent→child chain).
-`trace: true` (separate per-box toggle, default off) enables extended tracing via the same
-  LD_PRELOAD shim into `trace.log`; its data is shown inside the existing **files** and **net** tabs
-  (no separate trace viewer): files table/graph gets `read`/`exec` and traced write events, net
-  table/graph gets historical `dns`/`connect`/`listen`/`accept`/`sendto`/`recvfrom` events (marked `~`/`+N trace`).
-  Collected: all file opens (read + write, flags), `fopen`, rename/unlink/mkdir/rmdir/symlink/link,
-  `socket`/`bind`/`connect`/`listen`/`accept`/`sendto`/`recvfrom` (IPv4/IPv6/Unix), DNS `getaddrinfo`,
-  `execve` (path + argv). Enable in TUI form (`Trace` toggle) or CLI `--trace`; takes effect on next start.
-  When `trace=false` there is no trace logging/hook work; set `Audit=false` / `--no-audit` as well to drop
-  the LD_PRELOAD shim completely (useful if a process complains about hooks). CLI: `sandbox trace <name> [--lines N] [--clear]`
-  still available for raw JSONL. Limitation: only libc-mediated calls of dynamically linked programs are traced.
-- Attribution uses the LD_PRELOAD audit shim (`audit: true` by default; static binaries fall back to
-  `overlay (no audit)` entries from upperdir). CLI: `sandbox filegraph <name>`.
-Also: `d` delete, `y` copy active tab / last error (or selection), `?` help, `q` quit. Mouse drag selects text (highlighted)
-and copies it on release; `Ctrl+Shift+C`, `Ctrl+C`, `Super+C`, `Ctrl+Insert` or `y` also copy the
-selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the selection.
+### Горячие клавиши
 
-## What is isolated now
+| Клавиша | Действие |
+|---|---|
+| `↑/↓` | выбор песочницы / строки формы |
+| `Enter` / `→` | раскрыть группу настроек в форме |
+| `←` | свернуть группу настроек |
+| `Tab` / `Shift+Tab` | переключение вкладок `log / files / net`; в форме — переход по полям |
+| `Ctrl+F` | поиск: по песочницам в главном экране; по настройкам в формах (раскрывает нужную группу и переходит к полю) |
+| `n` | новая песочница (компактное иерархическое меню) |
+| `e` | редактировать выбранную |
+| `r` | запустить (при шифрованном контейнере спросит пароль) |
+| `s` | остановить |
+| `c` | выполнить команду в запущенной песочнице (через `nsenter`) |
+| `t` | встроенный PTY-терминал; отсоединение `F10` или `Ctrl+]` |
+| `S` | окно Snapshots & Container: снапшоты, restore, файлы, unlock/lock, backup key |
+| `d` | удалить песочницу |
+| `l` | полные логи |
+| `g` | переключить таблицу ↔ граф в `files` / `net` |
+| `Shift+C` | commit изменённых файлов на хост (вкладка `files`) |
+| `y` | копировать активную вкладку / выделение / последнюю ошибку |
+| `?` | справка |
+| `q` | выход |
+| `Shift+↑/↓`, `PgUp/PgDn`, `Home/End`, колесо | прокрутка панели |
+| `Esc` | снять выделение / закрыть модалку |
+| `Ctrl+Shift+C`, `Ctrl+C`, `Super+C`, `Ctrl+Insert` | копировать выделение (wl-copy → xclip → OSC 52 → файл) |
 
-- user, pid, ipc, uts, mount namespaces via `bwrap --unshare-all`; host `/run/user/<uid>` hidden
-- filesystem: host root read-only + overlayfs (`$HOME` by default) with persistent upperdir per box
-- **kernel boundary (optional)**: `isolation.backend = "microvm"` (`--microvm` / `--isolation microvm`)
-  launches the box command in a KVM microVM (QEMU `microvm` machine) with its own guest Linux
-  kernel instead of the host kernel. Host root is shared read-only via virtio-9p and overlaid
-  inside the guest with a persistent ext4 disk image (`<box>/microvm/root.img`; `ephemeral` uses a
-  tmpfs upper, `readonly` bind-mounts the host root read-only). The box is still managed by the
-  same daemon: start/stop, `exec`/`spawn`/PTY, `programs.start`, triggers, logs, and export/import
-  work through a virtio-serial control channel (`sandbox-vm-init` guest agent). Sandbox's own
-  data/config/box directories are hidden with tmpfs mounts; `privacy.maskSecrets`/`maskPaths` and
-  `fingerprint.machineId` are applied inside the guest.
-  Current microVM limitations: **headless** (host Wayland/X11/GPU/D-Bus/audio sockets are not passed
-  through); guest networking is `isolated` (no NIC) or QEMU user-mode NAT (`host`/`managed`,
-  guest `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, host port forwards via `hostfwd`,
-  env proxy only; nftables rules, custom DNS policy, transparent proxy, static IP other than
-  `10.0.2.15`, `incoming=allow` and host ports `<1024` are rejected; QEMU user-net can reach host
-  services via `10.0.2.2`); encryption/container is rejected; host-side `changes`/`commit` and tar
-  snapshots do not cover the microVM disk image; `seccomp`/Landlock/audit/trace/`overlayPaths`/
-  `rwPaths`/`roPaths` are namespace-backend features (the microVM itself is the kernel boundary).
-  Requires QEMU/KVM as described in Dependencies.
-- network: `network.mode` = `isolated` (private netns, default when network is off),
-  `host` (shared host netns, legacy `--share-net`), or `managed` (per-box netns, default
-  for `--net`). Managed backend is selected by `network.backend` / `--net-backend`:
-  - `auto` (default) — `pasta` if installed, otherwise `slirp4netns`;
-  - `pasta` — rootless pasta netns with IPv4 + IPv6 addresses/gateways (e.g. `10.0.2.x/24`,
-    `fd00:2::x/64`), static IP/MAC and port forwards;
-  - `slirp4netns` — rootless fallback via `unshare` + `slirp4netns` API socket (IPv4 only,
-    fixed guest IP `10.0.2.100/24`, TCP/UDP port forwards via `add_hostfwd`);
-  - `veth` — optional privileged `sandbox-nethelper` creates a veth pair into the box netns
-    attached to bridge `sandbox0`, configures IPv4/IPv6 gateways, masquerade and a per-box nft
-    table; host port forwards are served by user-space TCP/UDP relays.
-  Managed mode adds an nftables filter with default-deny egress, ordered allow/deny
-  IP/CIDR/port/protocol rules with counters, incoming deny except published ports, DNS
-  allow/deny policy via a per-box resolver (IPv4 and IPv6 loopback), static IP/MAC
-  (`--static-ip`, `--static-mac`), host→box port forwarding (`--ports 8080:80[/tcp|udp]`),
-  and fail-closed proxy modes: `env`, `transparent` or `both`.
-  - `transparent`/`both`: TCP is redirected (IPv4 and IPv6) to `sandbox-transproxy`, which speaks
-    HTTP CONNECT or SOCKS5 and enforces ordered rules; IPv6 NDP is allowed so IPv6 proxy
-    endpoints and direct IPv6 rules work.
-  - UDP: with a `socks5://` proxy, outbound UDP (IPv4/IPv6) is queued via NFQUEUE and relayed
-    through SOCKS5 UDP ASSOCIATE, with replies injected from transparent source sockets.
-    HTTP proxies have no UDP support, so UDP stays blocked (fail-closed) with `http://` proxies.
-  - Proxy hostnames/loopback are rewritten to the netns gateway (IPv4 and IPv6 gateways);
-    proxy URLs in env mode use the rewritten address.
-  CLI examples:
-  ```sh
-  bun run packages/cli/src/index.ts create web --net \
-    --rules "allow 0.0.0.0/0 443 tcp" --dns-mode allow --dns-allow example.com \
-    --ports 8080:80 --proxy socks5://127.0.0.1:9050 --proxy-mode transparent
-  bun run packages/cli/src/index.ts create legacy --net --net-backend slirp4netns
-  bun run packages/cli/src/index.ts create routed --net --net-backend veth
-  bun run packages/cli/src/index.ts create secured --protect   # nested Wayland, no X11, filtered D-Bus, pulse audio, private clipboard
-  bun run packages/cli/src/index.ts update secured --clipboard private --audio-policy pulse
-  bun run packages/cli/src/index.ts update secured --dbus-allow org.example.App --dbus-deny org.example.Bad
-  bun run packages/cli/src/index.ts network web          # mode/backend, identity, proxy, DNS stats, nft
-  bun run packages/cli/src/index.ts network web --reset  # reset cached DNS statistics
-  ```
-  DNS statistics are cached in memory, persisted to `<box>/dns-stats.json` (survive daemon
-  restarts), include `cacheHits`/`cacheMisses` from the TTL-aware DNS response cache (512 entries,
-  TTL capped at 1h, negative cache 30s), and can be reset via `sandbox network <name> --reset`
-  (RPC `boxes.resetDnsStats`).
-- RPC event stream (`events.subscribe` + `events.setFilter`, notifications `{event:"tick", data:{boxes, processes, preview, ts}}`):
-  the TUI receives boxes, process trees and active preview (log/files/net) pushed by the daemon;
-  no client-side polling interval. `openEventStream()` in `packages/client`.
-- Commands started in an already running box (`exec`/`spawn`/PTY via `nsenter`) also enter the box
-  cgroup namespace and, with `dropCaps`, drop capabilities via `sandbox-launcher --drop-caps`
-  (important inside nested pasta/slirp user namespaces).
-- Built-in PTY terminal: `pty.open` (running box, nsenter into its namespaces + `Bun.Terminal` PTY),
-  `pty.write`, `pty.resize`, `pty.close`; notifications `{event:"pty", type:"snapshot"|"data"|"exit"}`.
-  TUI key `t`; the emulator supports SGR colors (16/256/truecolor), cursor movement, erase/insert/
-  delete, scroll regions, alternate screen, DSR replies and UTF-8 output. Shell = `$SHELL` from
-  `config.env` or `/bin/bash`/`/bin/sh`; the box must be running (press `r` first).
-- triggers (`triggers.{init,start,stop,exit,recovery}`, `timeoutMs` default 10000): host shell
-  commands (`/bin/sh -c`) run for box lifecycle events with env `SANDBOX_BOX`, `SANDBOX_EVENT`,
-  `SANDBOX_BOX_ROOT`, `SANDBOX_TRIGGER_TIMEOUT_MS`. `init` runs after box creation/import, `start`
-  after the box starts, `stop` after an explicit stop, `exit` when the box process terminates
-  (natural exit or stop), `recovery` after `commit` or snapshot restore. Trigger stdout/stderr and
-  exit code are appended to `log.txt`; errors/timeouts never block the operation. Multiple commands
-  per event via repeated `--trigger-*` CLI flags, JSON/RPC, or ` ;; `-separated text in TUI.
-- programs/rules: `programs.force` patterns (exact command, executable basename or glob with `*`/`?`)
-  are checked by `sandbox launch -- <command...>` across boxes in name order; the first match
-  starts the box if needed and spawns the command inside it via `boxes.spawn`. `programs.start`
-  commands are spawned inside the box right after a successful start (nsenter, logged to `log.txt`).
-- compatibility templates & presets (`presets.list`, `boxes.applyPreset`, CLI `presets`/`--preset`,
-  TUI `Preset` row): `compat-chromium`, `compat-firefox`, `compat-headless`, `privacy`, `security`.
-  Presets apply full config patches (GUI/security/privacy/network/audit/trace) and set
-  `config.preset`; CLI `update --preset X` applies the preset first, then explicit flags override it.
-- archive export/import (`boxes.export`/`boxes.import` + `archive export|import`, `export --format`):
-  formats `box` (existing `SBXBOX0`/`SBXENC1`), `tar`, `tar.gz`, `tar.xz` and `7z` (bsdtar or
-  7z/7zz/7za). Archives contain `manifest.json`, `box.json`, `data/upper`, `data/container` and
-  optional `data/snapshots`; import auto-detects the format, validates archive paths and accepts
-  `--name`/`--password` (encryption is only supported for `.box` images). Format is inferred from
-  the file extension when `--format` is omitted.
-- portable mode: `SANDBOX_HOME=<dir>` or global CLI flag `--portable <dir>` puts config, data, run
-  socket and daemon log under `<dir>/{config,data,run}` (independent daemon socket, addons in
-  `<dir>/config/addons`); useful on removable media. Keep the path short enough for the Unix socket
-  (~108 bytes) and remember boxes still need user namespaces/overlayfs on the host.
-- addons (`addons.list`, `addons.apply`, CLI `addons`/`addon apply <box> <addon>`): built-in overlays
-  (`gpu-dev`, `browser-compat`, `privacy-hardened`, `tracing`) plus user JSON addons in
-  `<configDir>/addons/<name>.json` with `{ "name", "description", "patch": { gui, security,
-  privacy, network, programs, triggers, env, audit, trace } }`. Applying merges the patch into the
-  box config (programs/triggers arrays are unioned).
-- privileged helper (`sandbox-privhelper`, setuid root or root; `SANDBOX_PRIVHELPER` override,
-  polkit policy in `packaging/polkit/`): `status` reports capabilities; `relay --proto tcp|udp
-  --listen ADDR --port PORT --target-host ADDR --target-port PORT` binds the socket, drops
-  privileges to the invoking uid/gid, prints `READY` and relays traffic. Non-root callers may only
-  bind privileged ports `<1024` on loopback addresses. `privileged.enabled` (`--privileged`) routes
-  all managed host port forwards through the helper (ports `<1024` always require it); for
-  pasta/slirp an unprivileged loopback port is allocated for the backend hostfwd and the helper
-  listens on the privileged port; veth relays use the helper directly. `privileged.uid/gid`
-  (`--priv-uid/--priv-gid`) run the box process under a custom UID/GID inside its user namespace
-  (`bwrap --uid/--gid`); host files remain owned by the invoking user. Bridge/veth setup still uses
-  the optional setuid `sandbox-nethelper`. `sandbox privileged` / `privileged.status` shows helper,
-  nethelper, polkit policy and capabilities.
-- logs: `log.txt`, `audit.log` and `trace.log` are rotated by size on box start/stop/exit
-  (`log.txt.1`, `audit.log.1`, ...); `daemon.log` is rotated when the daemon is (re)started.
-  Configure with `SANDBOX_LOG_MAX_MB` (default `10`) and `SANDBOX_LOG_KEEP` (default `3`;
-  `0` deletes instead of keeping generations).
-- GUI: per-box `gui` config (enabled by default) with independent `wayland`, `x11`, `audio`, `gpu`
-  and `dbus` toggles (`true`/`false` in TUI create/edit forms and CLI `--wayland/--no-wayland`,
-  `--x11/--no-x11`, `--audio/--no-audio`, `--gpu/--no-gpu`, `--dbus/--no-dbus`). Only selected
-  sockets are bound: Wayland socket, `/tmp/.X11-unix`, PipeWire/Pulse, `/dev/dri/renderD*`,
-  session D-Bus socket.
-  - **Filtering D-Bus proxy** (`gui.dbusFilter`, default `true`; `--dbus-filter/--no-dbus-filter`):
-    `sandbox-dbusproxy` listens on a per-box socket (`<box>/desktop/dbus.sock`, bound inside as
-    `$XDG_RUNTIME_DIR/sandbox-dbus`) and relays each client over its own upstream connection to
-    the real session bus, so unique names and normal D-Bus semantics work. Default allow-list:
-    `org.freedesktop.DBus`, `org.freedesktop.portal.*`, `org.freedesktop.Notifications`,
-    `org.freedesktop.FileManager1`, `org.freedesktop.ScreenSaver`,
-    `org.kde.StatusNotifierWatcher`/`StatusNotifierItem-*`; extra names via `--dbus-allow` /
-    `gui.dbusAllow`, explicit denies via `--dbus-deny` / `gui.dbusDeny`. Always denied in filtered
-    mode: `org.freedesktop.secrets*`, `org.gnome.keyring*`, `org.kde.kwalletd*`,
-    `org.freedesktop.impl.portal.*` and secret interfaces (`org.freedesktop.portal.Secret`,
-    `org.freedesktop.Secret`, `org.kde.KWallet`, `org.gnome.keyring`); denied calls get
-    `org.freedesktop.DBus.Error.AccessDenied`. Denials are logged to `<box>/desktop/dbus-proxy.log`.
-    `--no-dbus-filter` binds the full session bus directly (old behavior).
-  - **Audio policy** (`gui.audioPolicy` = `full|pulse`, `--audio-policy`): `full` binds PipeWire +
-    Pulse sockets (existing behavior); `pulse` binds only `$XDG_RUNTIME_DIR/pulse/native` and sets
-    `PULSE_SERVER`, so PipeWire screen-capture/device access is unavailable while audio still works.
-  - **Nested Wayland compositor & screenshot/keylogging protection** (`gui.nestedWayland`,
-    `--nested-wayland`; `gui.protect`, `--protect`): `sandbox-wayland-comp` (wlroots 0.20) is a
-    private nested compositor exposing only safe globals (`wl_compositor`, `wl_subcompositor`,
-    `xdg_wm_base`, `wl_seat`, `wl_output`, `wl_shm`, optional `wl_data_device_manager`); there is
-    no `wlr-screencopy`, `ext-image-copy-capture`, `wlr-data-control`, `zwp-virtual-keyboard`,
-    input-capture or foreign-toplevel protocol. Clients connect to
-    `WAYLAND_DISPLAY=sandbox-wayland-<name>` under the private `$XDG_RUNTIME_DIR`.
-  - **Desktop protection toggle** (`gui.protect`, TUI `Protect`, CLI `--protect`): enables extra
-    screenshot/keylogging portal denies in the filtered D-Bus proxy (`ScreenCast`, `Screenshot`,
-    `RemoteDesktop`, `InputCapture`, `GlobalShortcuts`, `Camera`, `Location`). In the TUI toggling
-    `Protect` on applies a preset to the individual rows (`Nested WL` on, `Clipboard` private,
-    `Pulse only` on, `D-Bus filter` on, `X11` off), but every row can then be changed independently
-    before saving. CLI `--protect` applies the same preset unless explicitly overridden
-    (`--x11`, `--clipboard host`, `--audio-policy full`, `--no-dbus-filter`,
-    `--no-nested-wayland`). At runtime `protect` only adds the portal denies; all other features
-    follow their own fields. GPU render nodes remain available for rendering (`--no-gpu` disables
-    them). Limitations: the nested window is still visible to the host compositor; X11 is
-    inherently keylogging/screenshot-capable — turn it off for protection.
-  - **Clipboard isolation** (`gui.clipboard` = `host|private|none`, `--clipboard`): `host` keeps
-    the direct host Wayland socket (shared host clipboard, default compatibility mode); `private`
-    and `none` use the nested compositor — `private` provides an in-sandbox clipboard shared only
-    between sandbox clients (`wl-copy`/`wl-paste` work inside the box, host clipboard is untouched),
-    `none` does not advertise `wl_data_device_manager` at all. With the nested compositor,
-    clipboard is never bridged to the host (even if `nestedWayland` is on while `clipboard=host`,
-    the effective Wayland clipboard is private). X11 is an independent toggle: if X11 is enabled it
-    still shares the host X11 clipboard/selection, so disable X11 for complete clipboard isolation.
-- hardening: seccomp-bpf filter with two modes — `seccompMode: "deny"` (default deny-list:
-  bpf, perf_event_open, mount, setns, io_uring, keyctl, ...) and `seccompMode: "allowlist"`
-  (only explicitly allowed syscalls, everything else returns EPERM; for untrusted code);
-  `--cap-drop ALL`, `no_new_privs`. Default is **compat** (`disableUserns: false`): `unshare`,
-  `chroot` and `ptrace` stay allowed in deny-list mode because Chromium/Electron's own namespace
-  sandbox needs them. `--strict` / `disableUserns: true` adds `--disable-userns` and blocks
-  `unshare`/`chroot`/`ptrace` (stronger isolation, but Chromium-based browsers will refuse to start).
-- Landlock (`security.landlock`, `--landlock`): per-path allow-list (`mode: "allowlist"`,
-  `allow` paths, `access: read|write|full`) or deny-list (`mode: "denylist"`, `deny` paths;
-  default denies `~/.ssh`, `~/.gnupg`, `~/.local/share/keyrings`), plus TCP network restriction
-  (`network.enabled`, `connectPorts`, `bindPorts`; port `0` allows ephemeral binds) via ABI >= 4.
-  Applied by `sandbox-launcher` inside the box and for `nsenter` commands.
-- privacy masking (`privacy.maskSecrets`, `privacy.maskPaths`, CLI `--mask-secrets`,
-  `--mask-paths ~/.aws,~/.kube`): default secret directories `~/.ssh`, `~/.gnupg`,
-  `~/.local/share/keyrings` and any extra paths are replaced inside the box with an empty
-  `tmpfs` (directories, mode 0700) or an empty read-only file (files; symlinks resolve to their
-  target). Host files are untouched; writes inside masked paths vanish. Host-mode D-Bus secret
-  service access is still possible (the filtering D-Bus proxy is a separate roadmap item).
-- anti-fingerprinting (`privacy.antiFingerprint`, `privacy.fingerprint.{machineId,passwd,mac,ip}`,
-  CLI `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` and `--no-*`):
-  - `machineId`: `/etc/machine-id` (and regular `/var/lib/dbus/machine-id`) replaced with a
-    deterministic 32-hex id derived from the box name (`sha256("sandbox-machine-id:" + name)`);
-  - `passwd`: minimal `/etc/passwd` (root, current user, nobody), `/etc/group` (root, current
-    primary/supplementary groups, nogroup), empty `/etc/shadow` + `/etc/gshadow`;
-  - `hostname`: `/etc/hostname` matches the box hostname whenever any fingerprint part is on
-    (in addition to the UTS hostname set by bwrap);
-  - `mac` / `ip`: managed network identity is already per-box derived or static (`staticMac`/
-    `staticIp`), and host `/sys/class/net` is hidden with an empty tmpfs so host interface
-    names/MACs are not enumerable via sysfs (netlink/`ip` still shows the sandbox interfaces).
-    In `network.mode = "host"` the kernel exposes the host netns, so MAC/IP cannot be changed;
-    use `managed` mode for real MAC/IP spoofing.
-- limits: cgroup v2 leaf per box under `app.slice` with `memory.max`, `memory.high`,
-  `memory.swap.max`, `pids.max`, `cpu.max`, `cpu.weight`, `io.weight`, `io.max` (raw lines like
-  `8:0 rbps=1048576 wbps=524288`), `cpuset.cpus` / `cpuset.mems`, plus per-process
-  `RLIMIT_AS` (`--process-memory MB`) applied by `sandbox-launcher`; whole process tree moved
-  into the cgroup and killed via `cgroup.kill`.
-- hostname per box, clean environment, proxy env vars, `/tmp` tmpfs, Sandbox state hidden from the box
-- per-box command, logs, start/stop, exit status, delete/purge
-- recovery: `changes` lists added/modified/deleted files from upperdir; `commit` copies them to host
-- snapshots (box must be stopped): full tar.gz, incremental (GNU tar `--listed-incremental` chain),
-  native btrfs/zfs, and encrypted snapshots (password or unlocked container key). Selective recovery
-  restores only chosen upper-relative paths (`paths` / `--path`, e.g. `0/home/user/file`); absent
-  paths are removed from upper, restoring their absence. `snapshot files` lists contents.
-  Deleting a parent of incremental children is refused; any restore/delete resets the incremental
-  chain state so the next incremental snapshot starts a new chain root.
-- encrypted container (`encryption.enabled`, `--encrypt --password`, `autoLock` default true,
-  `encryptSnapshots`): password-derived scrypt key wraps a random 256-bit master key
-  (AES-256-GCM); while locked the upper is stored as `container/data.enc` and plaintext `upper/`/`work/`
-  are removed. Stop/exit auto-locks (`autoLock`); `container lock|unlock|backup-key` manage it,
-  `backup-key` writes `container/master-key.backup` or `--out` (0600 recovery file — keep it offline).
-  The password is never stored by the daemon; after a daemon restart the key must be re-entered
-  (`--password` / `SANDBOX_CONTAINER_PASSWORD` / TUI prompt) for start/lock, and a box stopped
-  after a daemon restart stays unlocked until locked/unlocked with the password (auto-lock cannot
-  encrypt without the cached master key). This is a built-in gocryptfs-like at-rest container
-  (no FUSE mount, no `gocryptfs` dependency).
-- RAM-disk data path (`ramDisk: true`, `--ram-disk`): box data lives under
-  `/dev/shm/sandbox-<uid>/boxes/<name>` (tmpfs); changing `--ram-disk/--no-ram-disk` or `--data-dir`
-  while stopped migrates the data. Data disappears on reboot and counts against `/dev/shm`.
-- `.box` image: single-file box export/import (`boxes.export`/`boxes.import`, `sandbox export|import`)
-  with manifest + config + upper/container (+ optional snapshots). Plain images start with
-  `SBXBOX0\n` + tar.gz; encrypted images use `SBXENC1` (scrypt + AES-256-GCM, `--password` /
-  `SANDBOX_BOX_PASSWORD`). Import validates archive paths, allows renaming with `--name`, and
-  preserves locked container state. `storagePath` is not exported (portable).
-- secure erase (`boxes.secureErase`, `sandbox erase <name> [--snapshots] [--logs] [--passes N]`):
-  overwrites regular files in `upper/`, `work/` and `container/data.enc` with random bytes before
-  unlinking, recreates empty upper/work (or keeps a locked container empty), and optionally wipes
-  snapshots and logs. Best effort: CoW filesystems (btrfs), SSD wear-leveling and snapshots may
-  retain old blocks; full-disk encryption is recommended for strong guarantees.
+Мышь: drag выделяет текст и копирует при отпускании. TUI получает данные по
+**event stream** (`events.subscribe` / `events.setFilter`, события `tick`), без polling-таймера;
+при обрыве переподключается.
 
-## Storage
+### Вкладки preview
 
-- configs: `~/.config/sandbox/boxes/<name>.json` (or `<SANDBOX_HOME>/config/...` in portable mode;
-  user addons in `<configDir>/addons/`)
-- state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,audit.log,trace.log,dns-stats.json,netns.json,runtime.json,snapshots,container,desktop,seccomp.bpf,landlock.conf,machine-id,passwd,group,hostname,mask-empty}`
-  - `snapshots/` holds `*.tar.gz`, `*.tar.gz.enc`, `*.json` metadata, `.incremental.snar` chain state
-    and native `*.btrfs` snapshot directories;
-  - `container/` holds `header.json` (KDF params + wrapped master key), `state.json`,
-    `data.enc` (locked upper) and optional `master-key.backup`;
-  - `desktop/` holds per-run `wayland.sock` (nested compositor), `dbus.sock` (filtering proxy),
-    `wayland-comp.log` and `dbus-proxy.log` (sockets removed on stop);
-  - `microvm/root.img` is the persistent ext4 upper disk for `isolation.backend="microvm"`
-    (created on first start with `isolation.microvm.diskMb`; included in box archives); the
-    compiled agent/initramfs cache lives under `<dataDir>/microvm/`;
-  - with `ramDisk: true` the same layout lives under `/dev/shm/sandbox-<uid>/boxes/<name>/`;
-  (rotated logs keep `.1`..`.N`; `slirp4netns` API sockets live under `/tmp/sandbox-net-<uid>/`)
-  (shown as `data path` in TUI; override per box with `--data-dir <path>` / `Data dir` field; changing it
-  or toggling RAM disk while stopped moves the whole box directory to the new location; overlay
-  `work/` is skipped during cross-filesystem copy and recreated)
-- socket: `$XDG_RUNTIME_DIR/sandbox/sandboxd.sock` (portable: `<SANDBOX_HOME>/run/sandboxd.sock`)
-- deferred by user decision: sandbox groups/colors/icons, theme/font customization, notifications
-  and a dedicated trigger/recovery log UI (trigger output still goes to `log.txt`).
+| Вкладка | Что показывает |
+|---|---|
+| `log` | `log.txt` выбранной песочницы |
+| `files` | изменения overlay (`changes`) или trace-события; таблица/граф `process chain → file` |
+| `net` | активные соединения (`boxes.connections`) + trace-события; таблица/граф `app → endpoint` |
+
+`trace: true` (`--trace`) включает расширенный LD_PRELOAD trace в `trace.log`: чтения/записи,
+`fopen`, rename/unlink/mkdir/rmdir/symlink/link, `socket`/`bind`/`connect`/`listen`/`accept`/
+`sendto`/`recvfrom` (IPv4/IPv6/Unix), DNS `getaddrinfo`, `execve`. Данные показываются в тех же
+вкладках `files` и `net` (без отдельного trace-viewer). Ограничение: трассируются только
+libc-вызовы динамически слинкованных программ; статические бинарники попадают в `overlay (no audit)`.
+
+### Формы создания/редактирования
+
+Компактное иерархическое меню с прокруткой длинных групп; сверху — основные поля, ниже —
+раскрывающиеся группы с живыми summary:
+
+```
+Новая / Редактирование песочницы
+├─ Основное
+│  ├─ Name, Description, Command
+│  ├─ Hostname, Work dir, Data dir
+│  ├─ RAM disk, Encrypt, Auto-lock, Encrypt snapshots
+│  ├─ Filesystem (overlay / ephemeral / readonly)
+│  └─ Preset
+├─ Network
+│  ├─ Enabled, Mode (isolated / host / managed), Backend
+│  ├─ Proxy, Proxy mode (off / env / transparent / both)
+│  ├─ DNS: enabled, mode (any / allow / deny), allow, deny, servers
+│  ├─ Rules (allow/deny CIDR/port/proto)
+│  ├─ Ports (8080:80, 5353:53/udp)
+│  ├─ Static IP, Static MAC
+│  └─ Incoming (deny / allow)
+├─ Desktop
+│  └─ Wayland, X11, Audio, GPU, D-Bus
+├─ Protect
+│  ├─ Portal deny (protect)
+│  ├─ D-Bus filter, D-Bus allow, D-Bus deny
+│  ├─ Nested Wayland
+│  ├─ Clipboard (host / private / none)
+│  └─ Pulse only
+├─ Hardening
+│  ├─ Strict, Seccomp, Seccomp mode (deny / allowlist), Drop caps
+│  └─ Landlock: enabled, mode, allow, deny, access, net, connect ports, bind ports
+├─ Privacy
+│  ├─ Mask secrets, Mask paths
+│  └─ Anti-fingerprint: master, machine-id, passwd, MAC, IP
+├─ Triggers
+│  ├─ Init, Start, Stop, Exit, Recovery (команды через ` ;; `)
+│  └─ Timeout, ms
+├─ Programs
+│  └─ Force rules, Start commands
+├─ Privileged
+│  └─ Enabled, UID, GID
+├─ Isolation
+│  └─ Backend (namespace / microvm), vCPUs, memory MB, disk MB, kernel
+├─ Audit
+│  └─ Audit (LD_PRELOAD filegraph), Trace
+└─ Limits
+   ├─ Memory MB, Memory high MB, Swap max MB, Process memory MB
+   ├─ PIDs max, CPU %
+   ├─ CPU weight, IO weight, IO max
+   └─ cpuset CPUs, cpuset memory nodes
+```
+
+`Tab/↑↓` — перемещение, `Enter/→` — раскрыть, `←` — свернуть. При включении `Encrypt` в
+редактировании запрашивается пароль и создаётся контейнер. Пресет применяет патч, после чего
+отдельные поля можно переопределить перед сохранением.
+
+---
+
+## CLI
+
+Все примеры ниже используют `CLI="bun run cli --"` (или полный путь
+`bun run packages/cli/src/index.ts`). Демон запускается автоматически.
+
+### Карта команд
+
+| Категория | Команды |
+|---|---|
+| **Жизненный цикл** | `list`, `create <name>`, `info <name>`, `update <name>`, `start <name>`, `stop <name>`, `logs <name>`, `exec <name> -- <cmd>`, `launch -- <cmd>` |
+| **Наблюдение** | `network <name> [--reset]`, `connections <name>`, `filegraph <name>`, `trace <name> [--lines N] [--clear]` |
+| **Изменения** | `changes <name>`, `commit <name>` |
+| **Снапшоты** | `snapshots <name>`, `snapshot create <name>`, `snapshot files <name> <id>`, `snapshot restore <name> <id>`, `snapshot delete <name> <id>` |
+| **Контейнер** | `container <name> status / init / unlock / lock / backup-key` |
+| **Образы** | `export <name> [file.box]`, `import <file>`, `archive export / import` |
+| **Конфигурация** | `presets`, `addons`, `addon apply <box> <addon>`, `privileged`, `microvm` |
+| **Обслуживание** | `erase <name> [--snapshots] [--logs] [--passes N]` |
+| **Портативный режим** | глобальный флаг `--portable <dir>` или `SANDBOX_HOME=<dir>` |
+
+### Базовый сценарий
+
+```sh
+CLI="bun run cli --"
+
+$CLI create demo --net --no-gui
+$CLI start demo
+$CLI exec demo -- 'cat /etc/os-release; id; hostname'
+$CLI logs demo --lines 50
+$CLI changes demo
+$CLI commit demo
+$CLI stop demo
+$CLI info demo
+```
+
+### Изоляция и харденинг
+
+```sh
+# strict seccomp + Landlock + маскировка секретов + лимиты
+$CLI create hardened --no-gui \
+  --strict --seccomp-mode deny \
+  --landlock --landlock-mode denylist --landlock-deny "~/.ssh,~/.gnupg" \
+  --landlock-net --landlock-connect-ports 443,80 \
+  --mask-secrets --mask-paths "~/.aws,~/.kube" \
+  --anti-fingerprint \
+  --process-memory 256 --memory 512 --pids 128 --cpu 80
+
+# allowlist для недоверенного кода (всё, чего нет в allow-list, → EPERM)
+$CLI create untrusted --no-gui --strict --seccomp-mode allowlist
+
+# вернуть compat-профиль (ptrace/unshare/chroot разрешены для Chromium/Electron)
+$CLI update hardened --compat --seccomp-mode deny
+```
+
+### Сеть
+
+```sh
+# managed netns: разрешён только HTTPS, DNS только example.com, порт 8080→80
+$CLI create web --net \
+  --rules "allow 0.0.0.0/0 443 tcp" \
+  --dns-mode allow --dns-allow example.com --dns-deny example.org \
+  --ports "8080:80" --incoming deny
+
+# SOCKS5 + transparent proxy + UDP через SOCKS5 UDP ASSOCIATE
+$CLI create proxied --net \
+  --proxy socks5://127.0.0.1:9050 --proxy-mode transparent \
+  --ports "5353:53/udp"
+
+# HTTP CONNECT proxy (UDP остаётся заблокирован — fail-closed)
+$CLI create webproxy --net --proxy http://127.0.0.1:8080 --proxy-mode both
+
+# альтернативные backend'ы
+$CLI create legacy --net --net-backend slirp4netns
+$CLI create routed --net --net-backend veth
+$CLI create isolated --no-net --net-mode isolated
+
+# диагностика: identity, backend, proxy, DNS-статистика, nftables/counters
+$CLI network web
+$CLI network web --reset
+```
+
+### Desktop / Protect
+
+```sh
+# пресет защиты: вложенный Wayland, без X11, фильтруемый D-Bus, Pulse-only, private clipboard
+$CLI create secured --protect --no-gpu
+
+# тонкая настройка
+$CLI update secured --clipboard private --audio-policy pulse \
+  --dbus-allow org.example.App --dbus-deny org.example.Bad
+$CLI update secured --no-wayland --no-x11 --no-audio --no-gpu --no-dbus
+$CLI update secured --nested-wayland --dbus-filter --protect
+```
+
+### Триггеры, программы, пресеты, аддоны
+
+```sh
+$CLI create hooked --no-gui \
+  --trigger-init "echo init >> ~/trig.log" \
+  --trigger-start "notify-send 'box started'" \
+  --trigger-stop "echo stopped >> ~/trig.log" \
+  --trigger-exit "echo exited >> ~/trig.log" \
+  --trigger-recovery "git -C ~/backup commit -am recovery" \
+  --trigger-timeout 10000
+
+$CLI create work --force-programs "firefox,code" --start-programs "xterm"
+$CLI launch -- firefox --new-window      # найдёт force-правило и запустит в work
+$CLI presets
+$CLI create private --preset privacy
+$CLI update private --preset security --x11
+$CLI addons
+$CLI addon apply demo privacy-hardened
+```
+
+### Шифрование, снапшоты, образы
+
+```sh
+# шифрованный контейнер (upper → container/data.enc, auto-lock при stop)
+$CLI create vault --encrypt --password 's3cret' --no-gui
+$CLI start vault
+$CLI stop vault
+SANDBOX_CONTAINER_PASSWORD='s3cret' $CLI start vault
+$CLI container vault status
+$CLI container vault unlock --password 's3cret'
+$CLI container vault lock
+$CLI container vault backup-key --password 's3cret' --out vault-recovery.json
+
+# снапшоты
+$CLI snapshot create demo
+$CLI snapshot create demo --incremental
+$CLI snapshot create demo --native
+$CLI snapshot create demo --encrypt --password 'snap-pw'
+$CLI snapshots demo
+$CLI snapshot files demo <id> [--password 'snap-pw']
+$CLI snapshot restore demo <id> [--path 0/home/user/file] [--password 'snap-pw']
+$CLI snapshot delete demo <id>
+
+# образы и архивы
+$CLI export demo demo.box [--snapshots] [--encrypt --password 'img-pw']
+$CLI import demo.box --name demo-copy [--password 'img-pw']
+$CLI archive export demo demo.tar.gz --snapshots
+$CLI archive export demo demo.7z
+$CLI archive import demo.tar.gz --name demo-copy
+```
+
+### RAM disk, data path, очистка, portable
+
+```sh
+$CLI create scratch --ram-disk --no-gui
+$CLI update scratch --no-ram-disk           # миграция данных на диск (бокс остановлен)
+$CLI update scratch --data-dir /mnt/boxes/scratch
+$CLI erase demo --snapshots --logs --passes 2
+$CLI --portable /media/usb/sandbox list     # SANDBOX_HOME=/media/usb/sandbox тоже работает
+```
+
+### MicroVM
+
+```sh
+$CLI microvm                                # диагностика QEMU/KVM/kernel/agent
+$CLI create vmbox --microvm --no-gui --no-audit --vm-cpus 2 --vm-memory 1024 --vm-disk 2048
+$CLI create vmweb --microvm --no-gui --net --ports 8080:80 --no-audit
+$CLI start vmbox
+$CLI exec vmbox -- 'uname -r; id; cat /proc/cmdline'
+$CLI update vmbox --isolation namespace     # обратно на bwrap
+$CLI update vmbox --isolation microvm --vm-memory 2048 --vm-kernel /path/to/vmlinuz
+$CLI stop vmbox
+```
+
+### Privileged helper
+
+```sh
+$CLI privileged
+$CLI create webpriv --net --ports 80:8080 --privileged
+$CLI create customid --no-gui --priv-uid 12345 --priv-gid 12345
+```
+
+---
+
+## Модель изоляции
+
+### Слои защиты
+
+```
+                     ┌─────────────────────────────────────┐
+                     │         sandboxed process           │
+                     └─────────────────┬───────────────────┘
+                                       │
+   ┌───────────────────────────────────┼───────────────────────────────────┐
+   │ 1. Namespaces (bwrap --unshare-all)                                   │
+   │    user · pid · ipc · uts · net · mount · cgroup                      │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 2. Filesystem                                                         │
+   │    ro-bind /  +  overlay / tmpfs / ro  +  privacy masks               │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 3. Seccomp-bpf                                                        │
+   │    deny-list (compat/strict)  или  allowlist                          │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 4. Landlock                                                           │
+   │    пути (allow/deny) + TCP connect/bind порты                         │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 5. Привилегии                                                         │
+   │    user namespace · NoNewPrivs · CapEff=0 · dropCaps                  │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 6. Ресурсы                                                            │
+   │    cgroup v2 (memory/pids/cpu/io/cpuset) + RLIMIT_AS                 │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 7. Сеть                                                               │
+   │    isolated / managed netns (pasta/slirp/veth) + nftables + DNS/proxy │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 8. Desktop                                                            │
+   │    выборочные сокеты + D-Bus proxy + nested Wayland + clipboard       │
+   ├───────────────────────────────────────────────────────────────────────┤
+   │ 9. Опционально: KVM microVM (QEMU -M microvm) — своё гостевое ядро    │
+   └───────────────────────────────────────────────────────────────────────┘
+```
+
+> **Важно:** namespace-бэкенд использует общее ядро хоста. Для границы именно по ядру
+> используйте `isolation.backend = "microvm"` (см. раздел [MicroVM](#microvm)).
+
+### Seccomp
+
+| Режим | Что блокируется | Когда использовать |
+|---|---|---|
+| `deny` + `disableUserns: false` (**compat**, по умолчанию) | Базовый deny-list: `mount`, `umount2`, `pivot_root`, `bpf`, `perf_event_open`, `userfaultfd`, `keyctl`/`add_key`/`request_key`, `io_uring_*`, `setns`, `init_module`/`finit_module`/`delete_module`, `kexec_*`, `clock_settime`/`settimeofday`/`adjtimex`, `reboot`, `syslog`, `open_by_handle_at`, `memfd_secret`, `process_vm_readv/writev`, `swapon/swapoff`, `sethostname/setdomainname`, `iopl/ioperm`, `fanotify_*` и др. `unshare`, `chroot`, `ptrace` **разрешены** для Chromium/Electron | браузеры, обычные GUI-приложения |
+| `deny` + `disableUserns: true` (**strict**, `--strict`) | То же + `ptrace`, `chroot`, `unshare` + `bwrap --disable-userns` | недоверенный код, максимальная изоляция; Chromium может не запуститься |
+| `allowlist` (`--seccomp-mode allowlist`) | Разрешён только сгенерированный безопасный набор syscall-ов; всё остальное → `EPERM` | запуск заведомо недоверенного кода |
+
+Дополнительно всегда: `--cap-drop ALL` (`security.dropCaps`), `no_new_privs`, user namespace;
+внутри userns можно получить `uid=0` (`--priv-uid 0`), но `CapEff` остаётся `0`, и это не даёт
+прав на хост. Для команд `exec`/`spawn`/PTY в уже запущенном боксе тот же seccomp-фильтр
+применяется через `setpriv`.
+
+### Файловая система
+
+| Режим | Корень `/` | Записи | Сохранение |
+|---|---|---|---|
+| `overlay` (по умолчанию) | read-only bind + overlay на выбранные пути (`overlayPaths`, по умолчанию `$HOME`) | в `upper/` песочницы | сохраняются; `changes` показывает diff, `commit` переносит на хост |
+| `ephemeral` (`--ephemeral`) | read-only bind + tmpfs overlay | в tmpfs | исчезают после остановки |
+| `readonly` (`--readonly`) | read-only bind | запрещены | — |
+
+- `overlayPaths`, `rwPaths`, `roPaths`, `tmpfs` задаются в JSON/RPC.
+- `storagePath` (`--data-dir`) и `ramDisk` (`--ram-disk`) меняют место хранения данных;
+  переключение при остановленном боксе мигрирует каталог.
+- Состояние Sandbox (`dataDir`, `$XDG_RUNTIME_DIR`, `~/.local/share/sandbox`) скрыто внутри бокса.
+- `/tmp` — отдельный tmpfs; `/proc`, `/dev` — приватные.
+- Landlock (`sandbox-launcher --landlock`) применяется и к основному процессу, и к `nsenter`-командам;
+  `denylist` реализован перечислением соседей вдоль deny-пути (файлы внутри недоступны).
+
+### Сеть
+
+```
+┌──────────────────── managed netns бокса ─────────────────────┐
+│                                                              │
+│  app ──▶ nftables table inet sandbox (default-deny)          │
+│            │                                                 │
+│            ├─ DNS :53 ──▶ 127.0.0.1:15353 ──▶ daemon (policy,│
+│            │                                  cache, upstream)│
+│            ├─ TCP ──▶ transparent proxy :9040 (IPv4/IPv6)    │
+│            │            └─ HTTP CONNECT / SOCKS5             │
+│            └─ UDP (socks5) ──▶ NFQUEUE 0 ──▶ UDP ASSOCIATE   │
+│                                                              │
+└──────────────────────────────┬───────────────────────────────┘
+                               ▼
+                 pasta  /  slirp4netns  /  veth
+                               ▼
+                    host / internet / proxy
+```
+
+#### Режимы сети
+
+| Режим | Описание |
+|---|---|
+| `isolated` (по умолчанию без `--net`) | отдельный netns без внешних интерфейсов; только loopback |
+| `host` | общий netns хоста (`--share-net`); MAC/IP не подменяются, firewall/DNS-политика не применяются |
+| `managed` (по умолчанию с `--net`) | отдельный netns на бокс + backend + nftables + DNS relay + proxy + порты |
+
+#### Backend'ы managed-сети
+
+| Backend | IPv4 | IPv6 | Static IP/MAC | Порты host→box | Примечание |
+|---|---|---|---|---|---|
+| `pasta` (по умолчанию) | `10.0.2.x/24` | `fd00:2::x/64` | да | TCP + UDP (`--tcp-ports`/`--udp-ports`) | rootless, рекомендуется |
+| `slirp4netns` | `10.0.2.100/24`, gw `10.0.2.2` | нет | нет | TCP + UDP через API `add_hostfwd` | fallback |
+| `veth` | bridge `sandbox0` | да | да | user-space TCP/UDP relays | нужен setuid `sandbox-nethelper` |
+| `auto` | — | — | — | — | `pasta`, иначе `slirp4netns` |
+
+#### Firewall, DNS, порты
+
+- `table inet sandbox`: input default-deny (loopback, established, опубликованные guest-порты),
+  output default-deny с упорядоченными allow/deny правилами и counters, forward drop.
+- Правила: `--rules "allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8; allow 2001:db8::/32 443 tcp"`.
+- DNS: `--dns-mode any|allow|deny`, `--dns-allow`, `--dns-deny`, `--dns-servers`; deny имеет
+  приоритет. Resolver слушает `127.0.0.1:15353` и `[::1]:15353`, ходит в daemon по Unix-socket.
+  Кэш ответов: 512 записей, TTL до 1h, negative 30s; статистика (`queries/allowed/denied/failed/
+  cacheHits/cacheMisses`) сохраняется в `<box>/dns-stats.json`.
+- Порты: `--ports "8080:80,5353:53/udp"`; по умолчанию bind на `127.0.0.1`; `incoming` по
+  умолчанию `deny`, открываются только опубликованные порты.
+- Статические identity: `--static-ip 10.0.2.55/24 --static-mac 02:42:0a:00:02:37`.
+
+#### Proxy
+
+| `proxyMode` | Поведение |
+|---|---|
+| `off` | proxy не используется |
+| `env` | в окружение бокса выставляются `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`; loopback/`localhost` переписываются на gateway netns |
+| `transparent` | TCP (IPv4 и IPv6) перенаправляется nftables в `sandbox-transproxy` (`:9040`), который делает HTTP CONNECT или SOCKS5 CONNECT и проверяет правила |
+| `both` | env + transparent |
+
+- HTTP-прокси не умеет UDP: UDP остаётся заблокирован (fail-closed).
+- С `socks5://` UDP (IPv4/IPv6) уходит в NFQUEUE 0 → `sandbox-transproxy` → SOCKS5 UDP
+  ASSOCIATE; ответы возвращаются через `IP_TRANSPARENT`-сокеты.
+- IPv6 NDP разрешён; IPv6 proxy endpoint/loopback (`[::1]`) переписывается на `gateway6`.
+- При недоступном прокси трафик не выпускается (fail-closed).
+- **Нюанс:** в `transparent`-режиме TCP-ответы для host→box port forward тоже могут попадать
+  под redirect transparent proxy. Если TCP-портфорвард не работает при включённом transparent
+  proxy, используйте `proxyMode=env`/`off` или отдельные правила/проверьте это тестером.
+
+### GUI / Desktop
+
+| Тумблер | Что пробрасывается |
+|---|---|
+| `gui.wayland` | Wayland-сокет (или вложенный compositor при `nestedWayland`) |
+| `gui.x11` | `/tmp/.X11-unix` (небезопасен: общий clipboard/скриншоты) |
+| `gui.audio` | PulseAudio; при `audioPolicy=pulse` — только `pulse/native`, без PipeWire |
+| `gui.gpu` | `/dev/dri/renderD*` (рендеринг; можно отключить `--no-gpu`) |
+| `gui.dbus` | session D-Bus (через фильтрующий proxy при `dbusFilter=true`) |
+
+- **Фильтрующий D-Bus proxy** (`sandbox-dbusproxy`, `gui.dbusFilter=true` по умолчанию):
+  разрешены `org.freedesktop.DBus`, `org.freedesktop.portal.*`, Notifications, FileManager1,
+  ScreenSaver, StatusNotifierWatcher/Item-*; свои allow/deny через `--dbus-allow/--dbus-deny`.
+  Всегда запрещены `org.freedesktop.secrets*`, `org.gnome.keyring*`, `org.kde.kwalletd*`,
+  `org.freedesktop.impl.portal.*`, secret-интерфейсы. Отказы пишутся в `desktop/dbus-proxy.log`.
+- **Nested Wayland** (`sandbox-wayland-comp`, wlroots): безопасные глобалы `wl_compositor`,
+  `wl_subcompositor`, `xdg_wm_base`, `wl_seat`, `wl_output`, `wl_shm`, опционально
+  `wl_data_device_manager`; нет screencopy/data-control/virtual-keyboard/input-capture.
+- **Protect** (`--protect`): добавляет deny для portal-интерфейсов ScreenCast, Screenshot,
+  RemoteDesktop, InputCapture, GlobalShortcuts, Camera, Location; в TUI/CLI включает пресет
+  (`nestedWayland`, private clipboard, pulse-only, D-Bus filter, X11 off), поля можно менять отдельно.
+- **Clipboard**: `host` — общий с хостом (совместимость), `private` — только внутри вложенного
+  Wayland, `none` — без `wl_data_device_manager`. X11, если включён, всё равно даёт общий clipboard.
+- Ограничения: вложенное окно видно host-композитору; X11 по своей природе допускает
+  скриншоты/кейлоггинг — отключайте его для защиты.
+
+### Privileged helper и UID/GID
+
+- `sandbox-privhelper` (setuid root; `SANDBOX_PRIVHELPER` / `privileged.status`):
+  `relay --proto tcp|udp --listen ADDR --port PORT --target-host ADDR --target-port PORT`
+  биндит сокет, сбрасывает привилегии до вызывающего uid/gid, печатает `READY` и проксирует трафик.
+  Не-root пользователи могут биндить порты `<1024` только на loopback.
+- `privileged.enabled` (`--privileged`) направляет все managed host-портфорварды через helper;
+  порты `<1024` всегда требуют helper. Для `pasta`/`slirp4netns` backend получает
+  непривилегированный loopback-порт, а helper слушает привилегированный; veth-релеи идут через helper.
+- `privileged.uid/gid` (`--priv-uid/--priv-gid`) задают UID/GID процесса внутри user namespace
+  (`bwrap --uid/--gid`); файлы на хосте остаются принадлежать вызывающему пользователю.
+- veth/bridge по-прежнему требует отдельный setuid `sandbox-nethelper`.
+- `sandbox privileged` / RPC `privileged.status` показывает helper, nethelper, polkit policy и capabilities.
+
+### Автоматизация
+
+- **Триггеры** (`triggers.{init,start,stop,exit,recovery}`, `timeoutMs` = 10000): host-команды
+  `/bin/sh -c` с окружением `SANDBOX_BOX`, `SANDBOX_EVENT`, `SANDBOX_BOX_ROOT`,
+  `SANDBOX_TRIGGER_TIMEOUT_MS`. `init` — после создания/импорта, `start` — после запуска,
+  `stop` — после явной остановки, `exit` — при завершении процесса, `recovery` — после `commit`
+  или restore снапшота. Вывод и код возврата пишутся в `log.txt`; ошибки/таймаут не блокируют операцию.
+  Несколько команд на событие: повторяющиеся `--trigger-*`, JSON/RPC или ` ;; ` в TUI.
+- **Programs / force rules:** `programs.force` (точная команда, basename или glob `*`/`?`)
+  проверяются `sandbox launch -- <cmd>` по всем боксам в порядке имён; первое совпадение
+  запускает бокс при необходимости и спавнит команду через `boxes.spawn`. `programs.start`
+  выполняются внутри бокса сразу после успешного старта (nsenter, лог в `log.txt`).
+- **Пресеты и аддоны:** см. раздел [Конфигурация](#конфигурация); `update --preset X` применяет
+  патч, затем явные флаги переопределяют поля.
+
+### MicroVM
+
+```
+┌──────────────────────────── host ────────────────────────────┐
+│  sandboxd ── virtio-serial (control: exec/spawn/PTY/procs)   │
+│      │                                                       │
+│      ├─ QEMU -M microvm -enable-kvm                          │
+│      │    ├─ virtio-9p: host root read-only                  │
+│      │    ├─ virtio-blk: <box>/microvm/root.img (ext4 upper) │
+│      │    └─ virtio-net: user-net NAT или без NIC            │
+│      ▼                                                       │
+│  ┌──────────────── guest kernel (своё ядро) ───────────────┐ │
+│  │  sandbox-vm-init (PID 1) + процесс бокса                 │ │
+│  │  overlayfs: 9p lower + ext4/tmpfs upper                  │ │
+│  └──────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- Включается `isolation.backend = "microvm"` (`--microvm` / `--isolation microvm`).
+- Работают: start/stop, `exec`/`spawn`/PTY, `programs.start`, триггеры, логи, export/import;
+  host root шарится read-only через virtio-9p, изменения — в `root.img` (или tmpfs для
+  `ephemeral`, ro-bind для `readonly`).
+- `privacy.maskSecrets`/`maskPaths` и `fingerprint.machineId` применяются внутри гостя.
+- Сеть: `isolated` (без NIC) или QEMU user-net NAT (`host`/`managed`): guest `10.0.2.15/24`,
+  gateway `10.0.2.2`, DNS `10.0.2.3`, hostfwd; `proxyMode=env` работает, но nftables/DNS-политика/
+  transparent proxy/static IP (кроме `10.0.2.15`)/`incoming=allow`/порты `<1024` — нет.
+  QEMU user-net может достучаться до сервисов хоста через `10.0.2.2`.
+- Ограничения: **headless** (Wayland/X11/GPU/D-Bus/audio не пробрасываются), шифрование
+  контейнера отклоняется, `changes`/`commit` и tar-снапшоты не покрывают `root.img`,
+  `seccomp`/Landlock/audit/trace/`overlayPaths`/`rwPaths`/`roPaths` — особенности namespace-бэкенда
+  (в microVM граница — само гостевое ядро).
+- Требования: QEMU >= 5.1 (`-M microvm`), `/dev/kvm`, гостевое ядро и модули, `zstd`, `mkfs.ext4`,
+  `gcc` со статической libc для `sandbox-vm-init`. Первый старт собирает initramfs в
+  `<dataDir>/microvm/initramfs-*.cpio.gz`; `sandbox microvm` показывает доступность.
+
+### Приватность и лимиты
+
+**Приватность:**
+
+- `privacy.maskSecrets` (`--mask-secrets`): `~/.ssh`, `~/.gnupg`, `~/.local/share/keyrings`
+  заменяются пустым tmpfs (0700) или пустым ro-файлом; `privacy.maskPaths` — свои пути.
+  Записи внутри масок исчезают, хост не меняется.
+- `privacy.antiFingerprint` (`--anti-fingerprint`) + части `fingerprint.{machineId,passwd,mac,ip}`:
+  - `machineId`: детерминированный 32-hex из `sha256("sandbox-machine-id:" + name)` для
+    `/etc/machine-id` и `/var/lib/dbus/machine-id`;
+  - `passwd`: минимальные `/etc/passwd` (root, текущий пользователь, nobody), `/etc/group`,
+    пустые `/etc/shadow` и `/etc/gshadow`;
+  - `hostname`: `/etc/hostname` совпадает с hostname бокса;
+  - `mac`/`ip`: identity в managed-сети (детерминированные или static); `/sys/class/net` скрыт
+    пустым tmpfs. В `network.mode=host` подменить MAC/IP нельзя — нужен `managed`.
+
+**Лимиты (cgroup v2 + RLIMIT_AS):**
+
+| Параметр | Что делает |
+|---|---|
+| `limits.memoryMb` | `memory.max` |
+| `limits.memoryHighMb` | `memory.high` |
+| `limits.memorySwapMaxMb` | `memory.swap.max` |
+| `limits.pidsMax` | `pids.max` |
+| `limits.cpuPercent` | `cpu.max` (например 50 → `50000 100000`) |
+| `limits.cpuWeight` | `cpu.weight` |
+| `limits.ioWeight` | `io.weight` |
+| `limits.ioMax` | `io.max` (например `"8:0 rbps=1048576 wbps=524288"`) |
+| `limits.cpusetCpus` / `cpusetMems` | `cpuset.cpus` / `cpuset.mems` |
+| `limits.processMemoryMb` | `RLIMIT_AS` через `sandbox-launcher --mem-mb` |
+
+Дерево процессов переносится в leaf-cgroup под `app.slice`; остановка убивает через `cgroup.kill`.
+Команды `exec`/`spawn`/PTY в запущенном боксе входят в cgroup namespace и при `dropCaps` сбрасывают
+capabilities через `sandbox-launcher --drop-caps`.
+
+---
+
+## Конфигурация
+
+Конфиг хранится в `~/.config/sandbox/boxes/<name>.json` (или `<SANDBOX_HOME>/config/boxes/`).
+TUI, CLI-флаги и RPC `boxes.create`/`boxes.update` работают с одной и той же нормализованной
+схемой `BoxConfig`.
+
+### Иерархия настроек
+
+```
+BoxConfig
+├─ name, description, command, workingDir, hostname, preset
+├─ filesystem
+│  ├─ mode: overlay | ephemeral | readonly
+│  ├─ overlayPaths[], rwPaths[], roPaths[], tmpfs[]
+├─ network
+│  ├─ enabled, mode: isolated | host | managed
+│  ├─ backend: auto | pasta | slirp4netns | veth
+│  ├─ proxy, proxyMode: off | env | transparent | both
+│  ├─ dns { enabled, mode: any|allow|deny, allow[], deny[], servers[] }
+│  ├─ rules[] { action: allow|deny, cidr?, port?, protocol?, comment? }
+│  ├─ ports[] { host, guest, protocol: tcp|udp, hostAddress? }
+│  ├─ staticIp, staticMac, incoming: deny | allow
+├─ gui
+│  ├─ enabled, wayland, x11, audio, gpu, dbus
+│  ├─ dbusFilter, dbusAllow[], dbusDeny[]
+│  ├─ audioPolicy: full | pulse
+│  ├─ clipboard: host | private | none
+│  └─ nestedWayland, protect
+├─ security
+│  ├─ seccomp, seccompMode: deny | allowlist
+│  ├─ disableUserns, dropCaps
+│  └─ landlock { enabled, mode: denylist|allowlist, allow[], deny[], access: read|write|full,
+│                network { enabled, connectPorts[], bindPorts[] } }
+├─ privacy
+│  ├─ maskSecrets, maskPaths[]
+│  └─ antiFingerprint, fingerprint { machineId, passwd, mac, ip }
+├─ isolation
+│  ├─ backend: namespace | microvm
+│  └─ microvm { vcpus, memoryMb, diskMb, kernel? }
+├─ limits
+│  └─ memoryMb, memoryHighMb, memorySwapMaxMb, processMemoryMb, pidsMax,
+│     cpuPercent, cpuWeight, ioWeight, ioMax, cpusetCpus, cpusetMems
+├─ privileged { enabled, uid?, gid? }
+├─ encryption { enabled, autoLock, encryptSnapshots }
+├─ triggers { init[], start[], stop[], exit[], recovery[], timeoutMs }
+├─ programs { force[], start[] }
+├─ audit, trace, env{}
+├─ ramDisk, storagePath?
+└─ createdAt, updatedAt
+```
+
+### Пример JSON
+
+```json
+{
+  "name": "web-hardened",
+  "description": "Изолированный браузер/веб-клиент",
+  "command": "/bin/bash",
+  "hostname": "web-hardened",
+  "filesystem": {
+    "mode": "overlay",
+    "overlayPaths": ["/home/user"],
+    "rwPaths": [],
+    "roPaths": [],
+    "tmpfs": []
+  },
+  "network": {
+    "enabled": true,
+    "mode": "managed",
+    "backend": "auto",
+    "proxy": "socks5://127.0.0.1:9050",
+    "proxyMode": "transparent",
+    "dns": {
+      "enabled": true,
+      "mode": "allow",
+      "allow": ["example.com"],
+      "deny": ["example.org"],
+      "servers": []
+    },
+    "rules": [
+      { "action": "allow", "cidr": "0.0.0.0/0", "port": "443", "protocol": "tcp" }
+    ],
+    "ports": [
+      { "host": 8080, "guest": 80, "protocol": "tcp" },
+      { "host": 5353, "guest": 53, "protocol": "udp" }
+    ],
+    "staticIp": "",
+    "staticMac": "",
+    "incoming": "deny"
+  },
+  "gui": {
+    "enabled": true,
+    "wayland": true,
+    "x11": false,
+    "audio": true,
+    "gpu": true,
+    "dbus": true,
+    "dbusFilter": true,
+    "dbusAllow": [],
+    "dbusDeny": [],
+    "audioPolicy": "pulse",
+    "clipboard": "private",
+    "nestedWayland": true,
+    "protect": true
+  },
+  "security": {
+    "seccomp": true,
+    "seccompMode": "deny",
+    "disableUserns": true,
+    "dropCaps": true,
+    "landlock": {
+      "enabled": true,
+      "mode": "denylist",
+      "allow": [],
+      "deny": ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"],
+      "access": "full",
+      "network": { "enabled": true, "connectPorts": [443], "bindPorts": [] }
+    }
+  },
+  "privacy": {
+    "maskSecrets": true,
+    "maskPaths": ["~/.aws", "~/.kube"],
+    "antiFingerprint": true,
+    "fingerprint": { "machineId": true, "passwd": true, "mac": true, "ip": true }
+  },
+  "isolation": {
+    "backend": "namespace",
+    "microvm": { "vcpus": 2, "memoryMb": 1024, "diskMb": 2048 }
+  },
+  "limits": {
+    "memoryMb": 512,
+    "memoryHighMb": 384,
+    "memorySwapMaxMb": 0,
+    "processMemoryMb": 256,
+    "pidsMax": 128,
+    "cpuPercent": 80,
+    "cpuWeight": 100,
+    "ioWeight": 250,
+    "ioMax": "8:0 rbps=1048576 wbps=524288",
+    "cpusetCpus": "0-3",
+    "cpusetMems": "0"
+  },
+  "privileged": { "enabled": false },
+  "encryption": { "enabled": false, "autoLock": true, "encryptSnapshots": false },
+  "triggers": { "init": [], "start": [], "stop": [], "exit": [], "recovery": [], "timeoutMs": 10000 },
+  "programs": { "force": [], "start": [] },
+  "audit": true,
+  "trace": false,
+  "env": {},
+  "ramDisk": false
+}
+```
+
+### Пресеты и аддоны
+
+| Пресет | Назначение |
+|---|---|
+| `compat-chromium` | compat seccomp, GUI (Wayland/X11/audio/GPU/D-Bus), фильтруемый D-Bus, без strict userns |
+| `compat-firefox` | совместимый GUI/сетевой профиль для Firefox |
+| `compat-headless` | headless-профиль без GUI |
+| `privacy` | `protect`, nested Wayland, private clipboard, `maskSecrets` |
+| `security` | strict seccomp, allowlist, Landlock, маскировка секретов, anti-fingerprint |
+
+`update --preset X` сначала применяет пресет, затем явные флаги переопределяют поля.
+Встроенные аддоны: `gpu-dev`, `browser-compat`, `privacy-hardened`, `tracing`. Пользовательские
+аддоны — `<configDir>/addons/<name>.json` с `{ "name", "description", "patch": { ... } }`;
+`addon apply <box> <addon>` мержит патч (массивы programs/triggers объединяются).
+
+---
+
+## Хранилище
+
+```
+~/.config/sandbox/                         # конфиги (или <SANDBOX_HOME>/config)
+├─ boxes/
+│  └─ <name>.json
+└─ addons/
+   └─ <name>.json
+
+~/.local/share/sandbox/                    # данные (или <SANDBOX_HOME>/data)
+├─ daemon.log
+├─ microvm/
+│  └─ initramfs-*.cpio.gz
+└─ boxes/<name>/
+   ├─ upper/0/...  work/0/...              # overlayfs
+   ├─ log.txt  audit.log  trace.log        # + .1 ... .N (ротация)
+   ├─ runtime.json  dns-stats.json  netns.json
+   ├─ seccomp.bpf  landlock.conf
+   ├─ machine-id  passwd  group  hostname  mask-empty
+   ├─ snapshots/
+   │  ├─ *.tar.gz  *.tar.gz.enc  *.json
+   │  ├─ .incremental.snar
+   │  └─ *.btrfs/...
+   ├─ container/
+   │  ├─ header.json  state.json
+   │  ├─ data.enc                         # зашифрованный upper
+   │  └─ master-key.backup?               # опционально
+   ├─ desktop/
+   │  ├─ wayland.sock  dbus.sock
+   │  └─ wayland-comp.log  dbus-proxy.log
+   └─ microvm/
+      └─ root.img                         # ext4 upper для microVM
+
+$XDG_RUNTIME_DIR/sandbox/sandboxd.sock     # сокет демона
+```
+
+- **Portable mode:** `SANDBOX_HOME=<dir>` или `--portable <dir>` → `<dir>/{config,data,run}`,
+  независимый сокет и демон. Держите путь коротким (Unix socket ≈108 байт); namespaces/overlayfs
+  всё равно требуются от хоста.
+- **RAM disk:** `ramDisk: true` → `/dev/shm/sandbox-<uid>/boxes/<name>/` (tmpfs, данные исчезают
+  после перезагрузки, занимают `/dev/shm`).
+- **Кастомный data path:** `storagePath` / `--data-dir`; переключение при остановленном боксе
+  переносит весь каталог (work/ пересоздаётся).
+- **Логи:** `SANDBOX_LOG_MAX_MB` (по умолчанию 10), `SANDBOX_LOG_KEEP` (по умолчанию 3; `0` —
+  удалять старые); `daemon.log` ротируется при (пере)запуске демона.
+- **slirp4netns:** API-сокеты в `/tmp/sandbox-net-<uid>/`.
+
+---
+
+## Шифрование, снапшоты, образы
+
+| Возможность | Формат / поведение |
+|---|---|
+| **Шифрованный контейнер** | `encryption.enabled`; пароль → scrypt → ключ, оборачивающий случайный 256-битный master key (AES-256-GCM). При lock `upper/` → `container/data.enc`, plaintext удаляется. `autoLock` (по умолчанию true) блокирует при stop/exit. `backup-key` пишет 0600 recovery-файл. Пароль не хранится; после рестарта демона ключ нужно ввести снова (`--password` / `SANDBOX_CONTAINER_PASSWORD` / TUI) |
+| **Снапшоты** | только для остановленного бокса: `full` (tar.gz), `incremental` (GNU tar `--listed-incremental`), `native` (btrfs/zfs), `encrypted` (пароль или ключ контейнера). Selective recovery через `--path 0/home/user/file`; отсутствующие пути удаляются из upper. Удаление родителя incremental-цепочки запрещено |
+| **`.box` образ** | один файл: `SBXBOX0\n` + tar.gz (plain) или `SBXENC1` (scrypt+AES-256-GCM, `--password` / `SANDBOX_BOX_PASSWORD`); manifest + config + upper/container (+ snapshots). Импорт проверяет пути, умеет `--name`, сохраняет locked-состояние; `storagePath` не экспортируется |
+| **Архивы** | `tar`, `tar.gz`, `tar.xz`, `7z` (`bsdtar` или `7z/7zz/7za`); `manifest.json`, `box.json`, `data/upper`, `data/container`, опционально `data/snapshots`; шифрование только для `.box` |
+| **Secure erase** | `erase <name> [--snapshots] [--logs] [--passes N]`: перезапись regular-файлов в `upper/`, `work/`, `container/data.enc` случайными байтами, затем unlink; пересоздаёт пустые upper/work; best effort (CoW/SSD wear-leveling могут сохранять старые блоки) |
+
+---
+
+## Тестер безопасности `sandbox-audit`
+
+`./sandbox-audit` (или `bun run audit`) — **автономный консольный аудит в стиле PEAS**.
+Он не просто читает конфиг, а поднимает временный портативный Sandbox, создаёт временные
+песочницы и выполняет в них реальные проверки. Ваши существующие песочницы, конфиги и демон
+не затрагиваются.
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                        ./sandbox-audit  (запуск)                            │
+└───────────────────────────────────┬──────────────────────────────────────────┘
+                                    ▼
+        ┌───────────────────────────────────────────────────────────┐
+        │ 1. Создать временный SANDBOX_HOME=/tmp/sandbox-audit-XXXX │
+        │ 2. Запустить отдельный sandboxd (свой Unix-сокет)         │
+        │ 3. Создать временные боксы: audit_ns, audit_strict, ...   │
+        │ 4. Выполнить реальные пробы внутри боксов                 │
+        │ 5. Напечатать отчёт: isolated / Not isolated / skipped    │
+        │    + «где:» и «как:» для каждого пункта                   │
+        │ 6. Удалить боксы, демон и временный каталог               │
+        └───────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+              реальные боксы и ваш sandboxd — НЕ трогаются
+```
+
+### Как он работает
+
+1. **Изоляция запуска.** Создаётся временный `SANDBOX_HOME` (по умолчанию
+   `/tmp/sandbox-audit-XXXXXX`), в нём запускается собственный `sandboxd` со своим сокетом.
+   Переменные окружения `SANDBOX_SOCKET` сбрасываются, чтобы не подключиться к рабочему демону.
+2. **Временные боксы.** Для каждой группы проверок создаются боксы с нужной конфигурацией
+   (`audit_ns`, `audit_strict`, `audit_allow`, `audit_ll_*`, `audit_net`, `audit_udp`,
+   `audit_proxy_v6`, `audit_desk`, `audit_vm` и т.д.).
+3. **Реальные пробы.** Тестер запускает команды внутри боксов через RPC (`boxes.exec`,
+   `boxes.start/stop`, `boxes.network`, `boxes.filegraph`, `boxes.trace`, `boxes.spawn`), а на
+   хосте — вспомогательные серверы (HTTP, UDP echo, SOCKS5 UDP, IPv6 HTTP CONNECT proxy) и
+   проверяет фактические результаты: коды возврата, `/proc/self/status`, содержимое файлов,
+   сетевые ответы, nftables, cgroup-файлы, логи.
+4. **Отчёт.** Каждый пункт получает статус и пояснения:
+   - `[isolated]` — защита подтверждена;
+   - `[Not isolated]` — не работает / не включена / не подтверждена;
+   - `[skipped]` — нет зависимости или проверка неприменима (с причиной).
+5. **Очистка.** В `finally` удаляются все временные боксы, останавливается временный демон,
+   удаляются `HOME_AUDIT` (`~/.cache/sandbox-audit-<id>`) и рабочий каталог (если не `--keep`).
+   При `SIGINT`/`SIGTERM` очистка тоже выполняется.
+
+### Запуск и режимы
+
+```sh
+./sandbox-audit                     # полный цветной отчёт (временный портативный экземпляр)
+bun run audit --no-color            # то же через package.json script
+./sandbox-audit --quick             # пропустить медленные проверки
+./sandbox-audit --json              # машиночитаемый JSON (для CI)
+./sandbox-audit --keep              # сохранить временный портативный home
+./sandbox-audit --workdir DIR       # использовать указанный SANDBOX_HOME
+./sandbox-audit --box mybox         # аудит настроек существующей песочницы (на клоне)
+./sandbox-audit --box mybox --menu  # интерактивное меню «что включить / выключить»
+SANDBOX_HOME=/media/usb/sbx ./sandbox-audit --box mybox   # песочница из portable-экземпляра
+```
+
+| Опция | Описание |
+|---|---|
+| `--no-color` / `--color`, `NO_COLOR=1` | управление ANSI-цветами |
+| `--json` | вывод `{ host, workdir, target, results[], summary }`; `results[]` содержит `section`, `name`, `status`, `where`, `how`, `remediation` |
+| `--quick` | пропускает microVM, архивы (tar/7z), native btrfs/zfs, IPv6 transparent proxy, SOCKS5 UDP |
+| `--workdir DIR` | свой портативный `SANDBOX_HOME` вместо временного |
+| `--box NAME` | аудит конкретной настроенной песочницы на безопасном клоне (см. ниже) |
+| `--menu` | после отчёта открыть интерактивное меню регулировки защит |
+| `--keep` | не удалять временный каталог после проверки |
+| `-h`, `--help` | справка |
+
+**Коды выхода:** `0` — нет ни одного `Not isolated`; `1` — есть хотя бы один `Not isolated`;
+`2` — ошибка запуска/неверные аргументы.
+
+### Формат вывода
+
+```
+══════════════════════════════════════════════════════════════════════════════
+[+] 1. Namespaces, seccomp, capabilities, Landlock, cgroup, privacy
+══════════════════════════════════════════════════════════════════════════════
+  [isolated]      Пространства имён (user, pid, ipc, uts, net, mount, cgroup)
+      где: процесс внутри бокса: /proc/self/ns/*, hostname
+      как: все 7 namespace inode отличаются от хостовых; hostname=audit_ns
+
+  [isolated]      seccomp deny-list: mount заблокирован
+      где: python3 ctypes.syscall(mount) внутри бокса audit_ns (некорректные аргументы...)
+      как: mount → EPERM (seccomp); на хосте без seccomp: EFAULT(14)
+
+  [Not isolated]  ...
+      где: ...
+      как: ...
+
+  [skipped]       ...
+      где: ...
+      как: ...
+
+══════════════════════════════════════════════════════════════════════════════
+[+] SUMMARY
+══════════════════════════════════════════════════════════════════════════════
+  isolated: 59   Not isolated: 0   skipped: 3   total: 62
+
+  Skipped:
+    • [2. ...] Нативные btrfs/zfs снапшоты: ...
+    • [6. ...] sandbox-privhelper ...: helper не найден ...
+    • [6. ...] sandbox-nethelper ...: helper не установлен setuid root ...
+```
+
+Что важно знать о выводе:
+
+- В подробном отчёте по разделам видны **все** пункты с `где:` и `как:`.
+- В финальном `SUMMARY` по именам перечисляются только `Not isolated` и `Skipped`; успешные
+  `isolated` входят в счётчик `isolated` и в `total` (в `--menu` и `--json` они доступны).
+- В `--box NAME` дополнительно печатается блок **«Регулировка: что включить / выключить»**:
+  для `Not isolated` — как включить, для `isolated` — как выключить; для непереключаемых
+  встроенных защит (namespaces, setuid/file caps, root-притворство) команда не предлагается.
+- `--json` содержит полный массив `results` и `summary`; удобно для CI и сравнения прогонов.
+
+### Что именно проверяется
+
+Полный прогон на тестовом хосте: **62 пункта** (59 `isolated`, 0 `Not isolated`, 3 `skipped`;
+число может меняться в зависимости от наличия `pacman`/`apt-get` и helper'ов).
+
+#### Раздел 1. Namespaces, seccomp, capabilities, Landlock, cgroup, privacy
+
+| Проверка | Как проверяется |
+|---|---|
+| Пространства имён (user, pid, ipc, uts, net, mount, cgroup) | Внутри `audit_ns` читаются inode `/proc/self/ns/*` и сравниваются с хостом; проверяется `hostname` |
+| `no_new_privs` + сброс capabilities | `/proc/self/status`: `NoNewPrivs: 1`, `CapEff: 0000000000000000` |
+| seccomp deny-list (compat) | `/proc/self/status` → `Seccomp: 2`; `unshare -Ur` в compat разрешён (`COMPAT_UNSHARE=0`) |
+| seccomp deny-list: `mount`, `keyctl`, `bpf`, `userfaultfd`, `io_uring_setup`, `perf_event_open` (6 пунктов) | Python `ctypes.syscall()` с некорректными аргументами; на хосте без seccomp ядро возвращает `EFAULT`/`EINVAL`/`ENOTSUP`, внутри бокса должен быть `EPERM` (подробнее ниже) |
+| strict: запрет вложенных user namespaces | В `audit_strict` (`disableUserns=true`): `unshare -Ur` блокируется, `Seccomp: 2` |
+| seccomp strict: `ptrace` заблокирован | `ptrace(PTRACE_TRACEME)` внутри strict-бокса возвращает `EPERM` |
+| seccomp strict: матрица опасных syscall | Все 6 syscall-ов из матрицы возвращают `EPERM` в strict-профиле |
+| seccomp allowlist для недоверенного кода | `echo ALLOW_OK` выполняется, `Seccomp: 2`; профиль allowlist |
+| seccomp allowlist: `ptrace` заблокирован | `ptrace(PTRACE_TRACEME)` → `EPERM` |
+| seccomp allowlist: матрица опасных syscall | Все 6 syscall-ов возвращают `EPERM` в allowlist-профиле |
+| Landlock denylist | `cat` разрешённого файла успешен; файл в deny-пути недоступен (EACCES) |
+| Landlock allowlist | Разрешённый путь читается; путь вне allowlist недоступен |
+| Landlock network (TCP connect/bind) | Локальный TCP-сервер: connect на порт заблокирован при `connectPorts=[1]` и успешен при `connectPorts=[port]` |
+| RLIMIT_AS на процесс | `ulimit -v` внутри бокса = `processMemoryMb * 1024` KiB |
+| cgroup v2 лимиты | Читаются `memory.max`, `memory.high`, `memory.swap.max`, `pids.max`, `cpu.max`, `cpu.weight`, `io.weight`, `io.max`, `cpuset.cpus/mems` из runtime cgroup |
+| LD_PRELOAD audit/trace | Запись файла → `boxes.filegraph` видит активность, `boxes.trace` непустой |
+| Privacy: маскировка секретов, machine-id, passwd/group, hostname | `machine-id` отличается от хоста; `passwd` ≤ 4 строк; hostname = имя бокса; secret/maskSecrets недоступны; `~/.ssh` пуст |
+| Root/capabilities не дают прав на хост | Запись в `/usr/local/bin/.sandbox-audit-install-<id>` внутри бокса: на хосте файл не появляется; `CapEff=0`, `NoNewPrivs=1` |
+| setuid/sudo: привилегии не повышаются | `sudo -n id -u` (setuid-root) завершается ошибкой, uid 0 не получен; `NoNewPrivs=1`, `CapEff=0` |
+| File capabilities: caps не выдаются | `getcap` внутри бокса видит xattr; долгоживущий capped-бинарник (`ksgrd_network_helper` или `btop` через `script`) запускается с `CapEff=0000000000000000` |
+| Root-притворство и установка пакетов | Бокс с `privileged.uid=0`: `uid=0`, но `CapEff=0`, `NoNewPrivs=1`; выполняется `pacman -Sw iana-etc` (или `apt-get -s install`), проверяется, что host package DB/cache, lock-файлы и `/usr/local/bin`-маркер не изменились |
+
+#### Раздел 2. Filesystem, recovery, encryption, snapshots, archives
+
+| Проверка | Как проверяется |
+|---|---|
+| Overlay copy-on-write + changes + commit | Запись в overlay-путь не меняет хост до `commit`; `boxes.changes` видит файл; `boxes.commit` переносит его на хост |
+| Ephemeral: записи исчезают | Файл читается внутри, но отсутствует на хосте и в постоянном `upper` |
+| Readonly: корень только для чтения | Запись в `/` запрещена, чтение работает |
+| Кастомный data path + перенос | Смена `--data-dir`/`storagePath` у остановленного бокса переносит данные |
+| RAM-disk data path + миграция | Данные под `/dev/shm/sandbox-<uid>/boxes/<name>`; переключение на диск переносит их |
+| Шифрованный контейнер | Создание с паролем, неверный пароль отклоняется, lock/unlock и `backup-key` работают |
+| Снапшоты: full + incremental + listFiles + restore | Создаются, перечисляются файлы, restore возвращает содержимое |
+| Выборочный recovery | Восстанавливается только выбранный путь |
+| Шифрованные снапшоты | Создание/восстановление с паролем |
+| Нативные btrfs/zfs снапшоты | Проверяются при поддержке ФС/прав; на tmpfs/без прав — `skipped` |
+| `.box` образ | Plain и encrypted export/import, проверка содержимого |
+| Архивы tar / tar.gz / tar.xz / 7z | Export/import каждого формата |
+| Secure erase | Перезапись upper/work/container, опционально snapshots/logs; upper пуст |
+
+#### Раздел 3. Network isolation, firewall, DNS, proxy
+
+| Проверка | Как проверяется |
+|---|---|
+| Isolated network | В боксе только loopback, 0 внешних интерфейсов и маршрутов |
+| Managed netns + nftables | `pasta` запущен, `table inet sandbox` присутствует; HTTPS 443 разрешён, HTTP 80 заблокирован |
+| Anti-fingerprinting MAC/IP | Детерминированный MAC `02:42:...` и IP из identity |
+| DNS-политика allow/deny | `getent hosts example.com` успешен, `example.org` заблокирован (deny приоритетнее) |
+| TCP-проброс host→box | `python3 -m http.server` в боксе; HTTP-запрос с хоста на `127.0.0.1:<hostPort>` → 200 |
+| UDP-проброс host→box | UDP echo-сервер в боксе; датаграмма с хоста → ответ `PONG:PING` через `pasta --udp-ports` |
+| Статические IP/MAC | `ip -o link/addr show` внутри netns показывает заданные значения |
+| Proxy env mode | `HTTP_PROXY` переписан на gateway netns (`127.0.0.1:9` → `10.0.2.1:9`) |
+| Transparent proxy fail-closed | Мёртвый прокси `127.0.0.1:9`: curl не выпускает трафик |
+| IPv6 transparent proxy | In-process HTTP CONNECT proxy на `[::1]`; `proxy=http://[::1]:port` → `gateway6`; IPv6 connect `[2001:db8::1]:80` → `table ip6 sandbox_nat6` → `[::1]:9040` → `IP6T_SO_ORIGINAL_DST` → `CONNECT [2001:db8::1]:80` → `IPV6_PROXY_OK` |
+| UDP через SOCKS5 | In-process SOCKS5 UDP ASSOCIATE сервер; UDP на `1.1.1.1:5353` (allow-правило) проходит через NFQUEUE/transproxy и получает `PONG` |
+
+#### Раздел 4. Desktop, Wayland, D-Bus, audio, clipboard
+
+| Проверка | Как проверяется |
+|---|---|
+| Nested Wayland + private clipboard + Pulse-only + X11/GPU off | В боксе `WAYLAND_DISPLAY=sandbox-wayland-*`, сокет композитора создан; clipboard=private; `PULSE_SERVER` задан, `PIPEWIRE_RUNTIME_DIR` пуст; `/tmp/.X11-unix` и `/dev/dri` отсутствуют |
+| Фильтрующий D-Bus proxy + запрет secrets/keyring | `ListNames` через proxy разрешён; `org.freedesktop.secrets` отклонён; в `dbus-proxy.log` есть DENY |
+| Защита от скриншотов/кейлоггинга (protect) | D-Bus proxy запущен с `--protect`; portal ScreenCast/Screenshot/RemoteDesktop/InputCapture/GlobalShortcuts/Camera/Location deny |
+
+#### Раздел 5. Automation, presets, addons, force/start rules
+
+| Проверка | Как проверяется |
+|---|---|
+| Триггеры init/start/stop/exit/recovery | Все 5 событий срабатывают, вывод в `log.txt` |
+| `programs.start` | Команда автозапуска выполняется внутри бокса и пишет файл в overlay |
+| Force rules + `sandbox launch` | `sandbox launch -- echo FORCE_RULE_OK` находит правило и запускает команду в нужном боксе |
+| Пресеты/шаблоны | `presets.list` + `boxes.applyPreset` (`privacy` применяет protect/nested/private/maskSecrets) |
+| Аддоны | Встроенные + пользовательский JSON-аддон применяют patch (`env`, `gui`, `programs`) |
+
+#### Раздел 6. MicroVM (QEMU/KVM), privileged helpers
+
+| Проверка | Как проверяется |
+|---|---|
+| MicroVM: отдельное ядро + изолированный диск | Гость загружен со своим cmdline (`sandbox.root=overlay`), `/dev/kvm` не проброшен; запись уходит в `microvm/root.img` (не на host overlay) и сохраняется после stop/start |
+| `sandbox-privhelper` | Если helper найден: relay TCP-порт и HTTP 200; если не установлен setuid — `skipped` с инструкцией |
+| Polkit policy | Наличие `packaging/polkit/org.sandbox.privhelper.policy` |
+| `sandbox-nethelper` | Если установлен setuid — доступен veth backend; иначе `skipped` |
+
+### Как проверяются syscall-ы
+
+Для каждого из `mount`, `keyctl`, `bpf`, `userfaultfd`, `io_uring_setup`, `perf_event_open`
+выполняется Python-проба через `ctypes` с заведомо некорректными аргументами, чтобы исключить
+побочные эффекты:
+
+```
+без seccomp на хосте:      ядро возвращает EFAULT / EINVAL / ENOTSUP
+внутри бокса с seccomp:    фильтр срабатывает раньше ядра и возвращает EPERM
+```
+
+Тестер сначала снимает **host baseline** (какие errno возвращает хост без seccomp), затем
+сравнивает с результатом внутри бокса. Если на хосте syscall уже возвращает `EPERM` (например,
+из-за sysctl), проба помечается как неинформативная (`skipped`), чтобы не выдавать ложный
+`isolated`. В compat-профиле каждый syscall выводится отдельным пунктом; в strict и allowlist —
+сводной строкой с расшифровкой по каждому syscall-у. Аналогично `ptrace(PTRACE_TRACEME)`
+проверяется отдельно: в compat он разрешён (нужен Chromium/Electron), в strict и allowlist
+должен вернуть `EPERM`.
+
+### Проверка `--box NAME`
+
+```
+~/.config/sandbox/boxes/NAME.json  (read-only)
+              │
+              ▼
+      buildTargetCloneInput()
+      ├─ command = "sleep 45"
+      ├─ overlayPaths → временный каталог
+      ├─ storagePath = undefined, ramDisk = false
+      ├─ triggers/programs очищены
+      ├─ encryption: тестовый пароль "audit-pw" (если включено)
+      └─ protection-настройки скопированы как есть
+              │
+              ▼
+      временный клон audit_target
+              │
+              ├─ запуск и проверки разделов Target 1..6
+              ├─ disabled-защиты → Not isolated с причиной
+              └─ исходный конфиг/данные/демон не изменяются
+```
+
+- **Read-only:** `NAME.json` только читается; sha256 конфига после аудита не меняется.
+- **Безопасный клон:** исходные данные, триггеры, `programs`, `storagePath` и `ramDisk` не
+  используются; `overlayPaths` заменяются на временный каталог.
+- **Что проверяется в target-режиме:** namespaces/hostname, `no_new_privs`, `dropCaps`,
+  seccomp + `ptrace` + матрица syscall-ов, strict userns, Landlock пути/сеть, RLIMIT_AS,
+  cgroup v2, audit/trace, privacy masks/anti-fingerprint, root/capabilities, setuid/sudo
+  (пропускается, если внутри уже `uid=0`, например в managed netns), file capabilities,
+  пакетный менеджер, режим ФС, сеть (isolated/managed, DNS-политика и **фактические**
+  `getent hosts` по allow/deny-доменам из конфига, `incoming=deny`/nft input drop,
+  nftables-правила, статические IP/MAC, proxy env/transparent fail-closed, IPv6 nftables
+  `table ip6 sandbox_nat6`, TCP/UDP порты), desktop (X11/GPU/Wayland/nested/audio/D-Bus/protect),
+  microVM/privileged, шифрование контейнера.
+- Отключённые в конфиге защиты показываются как `Not isolated` с указанием поля (например,
+  `security.landlock.enabled=false`), а не пропускаются.
+- **Важно:** target-аудит проверяет **фактическую работу** настроек. Если, например, Landlock
+  `bindPorts` не разрешает bind порта HTTP-сервера или transparent proxy перехватывает ответы
+  TCP-портфорварда, пункт «Проброс портов host→box» честно станет `Not isolated` — это результат
+  проверки, а не обязательно ошибка изоляции. UDP-портфорвард при этом может работать.
+
+### Меню `--menu`
+
+`./sandbox-audit --menu` (или `--menu --box NAME`) открывает интерактивное меню
+**«Регулировка защит: что включить / выключить»**:
+
+```
+Sandbox Audit — Регулировка защит: что включить / выключить
+Фильтр: Not isolated   (f — переключить: Not isolated → isolated → skipped → all)   пунктов: 3
+
+  ▸ [Not isolated]  Privacy: маскировка доп. путей (maskPaths)
+    [Not isolated]  Проброс портов host→box
+    [isolated]      ...
+
+──────────────────────────────────────────────────────────────────────────────
+Пункт: Privacy: маскировка доп. путей (maskPaths) [Target 1...]
+Где: ...
+Как: ...
+Настройка: privacy.maskPaths
+Включить: sandbox update mybox --mask-paths "~/.aws,~/.kube"
+Выключить: sandbox update mybox --no-mask-paths
+TUI: e → Privacy → Mask paths
+
+↑/↓ или j/k — выбор · PgUp/PgDn — страница · f — фильтр · q/Esc — выход
+```
+
+- Навигация: `↑/↓` или `j/k`, `PgUp/PgDn`, `g`/`G` — начало/конец, `f`/`Tab` — фильтр,
+  `q`/`Esc`/`Ctrl+C` — выход.
+- Для каждого пункта показывает статус, раздел, `где`, `как`, настройку, команды
+  `sandbox update <box> ...` «включить»/«выключить» и путь в TUI.
+- **Ничего не изменяет** — только показывает команды; конфиг не редактируется.
+- Если stdout/stdin не TTY, печатает тот же список статически.
+
+### Ограничения тестера
+
+`sandbox-audit` — это **функциональный security smoke/аудит по пунктам**, а не доказательство
+безопасности и не замена пентесту/аудиту ядра:
+
+- проверяются конкретные syscall-пробы (`ptrace`, `unshare` и матрица из 6 опасных syscall-ов),
+  а не перебор всех syscall-ов ядра; kernel-эксплойты не запускаются;
+- `seccomp`-проба различает блокировку по `EPERM` против host-baseline; если на хосте syscall
+  уже запрещён ядром, пункт помечается `skipped` как неинформативный;
+- `file capabilities` проверяются на доступном долгоживущем capped-бинарнике
+  (`ksgrd_network_helper` или `btop`); если такого нет — `skipped`;
+- `setuid/sudo` в `--box` пропускается, если внутри клона уже `uid=0` (managed netns); при этом
+  `CapEff=0`/`NoNewPrivs=1` проверяются отдельно;
+- пакетный менеджер проверяется тот, что есть на хосте (`pacman` и/или `apt-get`); при
+  отсутствии обоих — `skipped`; `pacman -Sw` может завершиться ошибкой из-за отсутствия
+  CAP_CHOWN/read-only root — это ожидаемо, главное, что хост не изменён;
+- не проверяются все комбинации правил/портов, IPv6 UDP, успешный SOCKS5 TCP/auth-сценарий,
+  все варианты DNS-политики, реальный захват экрана/буфера обмена (проверяются настройки и
+  отсутствие протоколов/сокетов);
+- `microVM` проверяется базово (cmdline, `/dev/kvm`, диск, персистентность); user-net/hostfwd,
+  GUI-ограничения и несовместимость шифрования проверяются статически/в target-режиме;
+- `--quick` пропускает microVM, архивы, native snapshots, IPv6 proxy и SOCKS5 UDP;
+- окружение влияет на `skipped`: QEMU/KVM, setuid helper'ы, btrfs/zfs, `slirp4netns`,
+  `sandbox-nethelper`.
+
+---
+
+## Примеры
+
+### Полностью изолированный браузер
+
+```sh
+CLI="bun run cli --"
+$CLI create browser --no-gui \
+  --strict --seccomp-mode deny \
+  --landlock --landlock-mode denylist --landlock-deny "~/.ssh,~/.gnupg" \
+  --landlock-net --landlock-connect-ports 443,80 \
+  --mask-secrets --anti-fingerprint \
+  --memory 1024 --process-memory 512 --pids 256
+```
+
+### Сетевой клиент через SOCKS5 с DNS-политикой
+
+```sh
+$CLI create netclient --net \
+  --proxy socks5://127.0.0.1:9050 --proxy-mode both \
+  --dns-mode allow --dns-allow example.com --dns-deny example.org \
+  --rules "allow 0.0.0.0/0 443 tcp" \
+  --ports "1080:1080" --incoming deny
+$CLI start netclient
+$CLI network netclient
+```
+
+### Проверка существующей песочницы
+
+```sh
+./sandbox-audit --box browser --no-color
+./sandbox-audit --box browser --menu
+./sandbox-audit --box browser --json > browser-audit.json
+```
+
+### CI-прогон аудита
+
+```sh
+./sandbox-audit --quick --json --no-color > audit.json
+# exit code 0 — все проверки isolated/skipped, 1 — есть Not isolated
+```
+
+### Шифрованная переносимая песочница
+
+```sh
+$CLI create vault --encrypt --password 's3cret' --no-gui --net --ports 8080:80
+$CLI start vault
+$CLI stop vault                         # auto-lock → container/data.enc
+$CLI export vault vault.box --encrypt --password 'img-pw' --snapshots
+$CLI import vault.box --name vault-copy --password 'img-pw'
+```
+
+### Отладка сети
+
+```sh
+$CLI network demo
+$CLI connections demo
+$CLI exec demo -- 'ip -o addr show; ip route; cat /etc/resolv.conf; nft list ruleset'
+$CLI logs demo --lines 100
+```
+
+---
+
+## Ограничения и отложенное
+
+### Известные ограничения
+
+- **Namespace-бэкенд** использует общее ядро хоста; для границы по ядру нужен microVM.
+- **MicroVM** — headless; сеть только `isolated` или QEMU user-net NAT; nftables/DNS-политика/
+  transparent proxy/static IP (кроме `10.0.2.15`)/`incoming=allow`/порты `<1024` не поддерживаются;
+  шифрование контейнера отклоняется; `changes`/`commit` и tar-снапшоты не покрывают `root.img`;
+  `seccomp`/Landlock/audit/trace/`overlayPaths`/`rwPaths`/`roPaths` — только namespace-бэкенд.
+- **slirp4netns**: IPv4-only, фиксированный IP `10.0.2.100/24`, без `staticIp` и IPv6.
+- **Transparent proxy + TCP hostfwd:** TCP-ответы host→box port forward могут перехватываться
+  transparent proxy; для TCP-портфорварда используйте `proxyMode=env`/`off` или проверяйте
+  фактическую работу тестером.
+- **LD_PRELOAD audit/trace:** трассируются только libc-вызовы динамически слинкованных программ;
+  статические бинарники не трассируются (для файлов остаётся fallback по overlay).
+- **Landlock denylist:** Landlock не имеет прямых deny-правил; реализация перечисляет соседей
+  вдоль deny-пути (файлы внутри недоступны, но listing каталога может оставаться видимым).
+- **X11** небезопасен по своей природе (скриншоты/кейлоггинг/общий clipboard); для защиты
+  отключайте `--no-x11` и используйте nested Wayland + `--protect`.
+- **Secure erase** — best effort: CoW-ФС, SSD wear-leveling и снапшоты могут сохранять старые
+  блоки; для строгих гарантий нужно полнодисковое шифрование.
+- **Шифрованный контейнер:** пароль не хранится; после рестарта демона ключ нужно ввести снова;
+  остановленный после рестарта бокс остаётся разблокированным до lock/unlock с паролем
+  (auto-lock не может зашифровать без кэшированного master key).
+- **Порты `<1024` и privileged mode** требуют setuid `sandbox-privhelper`; veth — `sandbox-nethelper`.
+- **Native snapshots btrfs/zfs** требуют прав и подходящей ФС; иначе используйте incremental.
+- **Portable mode:** путь должен быть коротким (Unix socket ≈108 байт); namespaces/overlayfs
+  всё равно нужны на хосте.
+
+### Отложено по решению пользователя
+
+- группы/цвета/иконки песочниц;
+- кастомизация темы/шрифта;
+- уведомления и отдельный UI для trigger/recovery логов (вывод триггеров пока идёт в `log.txt`).
+
+---
+
+## Документация
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — подробная архитектура, RPC-методы, runtime,
+  сеть, desktop, audit, TUI.
+- [`docs/PLAN.md`](docs/PLAN.md) — локальный план и журнал выполненного.
+- [`docs/AGENTS.md`](docs/AGENTS.md) — контекст проекта для AI-агентов.
+- `./sandbox-audit --help` — справка по тестеру.
+- `bun run cli -- --help` / `bun run packages/cli/src/index.ts --help` — справка CLI.
