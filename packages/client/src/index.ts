@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { existsSync, mkdirSync, openSync, closeSync, renameSync, statSync, unlinkSync } from "node:fs";
-import type { RpcRequest, RpcResponse } from "@sandbox/shared";
+import type { EventFilter, PtyEvent, PtyOpenResult, RpcRequest, RpcResponse, TickEvent } from "@sandbox/shared";
 
 export function sandboxSocketPath(): string {
   if (process.env.SANDBOX_SOCKET) return process.env.SANDBOX_SOCKET;
@@ -58,6 +58,206 @@ export async function rpcCall<T = unknown>(method: string, params?: unknown, tim
     socket.on("error", (error) => {
       clearTimeout(timer);
       reject(error);
+    });
+  });
+}
+
+export interface EventStream {
+  close(): void;
+  setFilter(filter: EventFilter): void;
+}
+
+export function openEventStream(
+  handlers: { onEvent: (event: TickEvent) => void; onError?: (error: Error) => void },
+  initial: EventFilter = {},
+): Promise<EventStream> {
+  const sock = sandboxSocketPath();
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(sock);
+    let buffer = "";
+    let settled = false;
+    let closedByUser = false;
+    const subscribeId = nextId++;
+    const stream: EventStream = {
+      close() {
+        closedByUser = true;
+        try {
+          socket.end();
+        } catch {
+          /* ignore */
+        }
+        try {
+          socket.destroy();
+        } catch {
+          /* ignore */
+        }
+      },
+      setFilter(filter: EventFilter) {
+        if (socket.destroyed) return;
+        try {
+          socket.write(JSON.stringify({ id: nextId++, method: "events.setFilter", params: filter }) + "\n");
+        } catch {
+          /* ignore */
+        }
+      },
+    };
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ id: subscribeId, method: "events.subscribe", params: initial }) + "\n");
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.event === "tick") {
+          handlers.onEvent(msg.data as TickEvent);
+          continue;
+        }
+        if (msg.id === subscribeId) {
+          if (msg.error) {
+            if (!settled) {
+              settled = true;
+              reject(new Error(`${msg.error.code}: ${msg.error.message}`));
+            }
+            socket.destroy();
+          } else if (!settled) {
+            settled = true;
+            resolve(stream);
+          }
+        }
+      }
+    });
+    const fail = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      } else if (!closedByUser) {
+        handlers.onError?.(err);
+      }
+    };
+    socket.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+    socket.on("close", () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("Event stream closed"));
+      } else if (!closedByUser) {
+        handlers.onError?.(new Error("Event stream closed"));
+      }
+    });
+  });
+}
+
+export interface PtyStream {
+  id: string;
+  pid: number;
+  cols: number;
+  rows: number;
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  close(): void;
+}
+
+export function openPtyStream(
+  name: string,
+  opts: { command?: string; cols: number; rows: number },
+  onEvent: (event: PtyEvent) => void,
+): Promise<PtyStream> {
+  const sock = sandboxSocketPath();
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(sock);
+    let buffer = "";
+    let settled = false;
+    let closedByUser = false;
+    const openId = nextId++;
+    const send = (method: string, params: unknown) => {
+      if (socket.destroyed) return;
+      try {
+        socket.write(JSON.stringify({ id: nextId++, method, params }) + "\n");
+      } catch {
+        /* ignore */
+      }
+    };
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ id: openId, method: "pty.open", params: { name, ...opts } }) + "\n");
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.event === "pty") {
+          const ev: PtyEvent = { type: msg.type, data: msg.data, exitCode: msg.exitCode, signal: msg.signal };
+          onEvent(ev);
+          continue;
+        }
+        if (msg.id === openId) {
+          if (settled) continue;
+          if (msg.error) {
+            settled = true;
+            reject(new Error(`${msg.error.code}: ${msg.error.message}`));
+            socket.destroy();
+            continue;
+          }
+          settled = true;
+          const res = msg.result as PtyOpenResult;
+          const stream: PtyStream = {
+            id: res.id,
+            pid: res.pid,
+            cols: res.cols,
+            rows: res.rows,
+            write(data: string) {
+              send("pty.write", { id: res.id, data });
+            },
+            resize(cols: number, rows: number) {
+              send("pty.resize", { id: res.id, cols, rows });
+            },
+            close() {
+              closedByUser = true;
+              send("pty.close", { id: res.id });
+              try {
+                socket.end();
+              } catch {
+                /* ignore */
+              }
+            },
+          };
+          resolve(stream);
+        }
+      }
+    });
+    socket.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      } else if (!closedByUser) {
+        onEvent({ type: "exit", exitCode: null, signal: null });
+      }
+    });
+    socket.on("close", () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("PTY connection closed"));
+      } else if (!closedByUser) {
+        onEvent({ type: "exit", exitCode: null, signal: null });
+      }
     });
   });
 }

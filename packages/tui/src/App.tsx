@@ -1,14 +1,16 @@
-import { createSignal, For, Show, onMount, onCleanup, createMemo } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid";
-import { ensureDaemon, rpcCall } from "@sandbox/client";
+import { ensureDaemon, openEventStream, openPtyStream, rpcCall, type EventStream, type PtyStream } from "@sandbox/client";
 import type {
   BoxInfo,
   ChangeEntry,
+  ClipboardPolicy,
   ChangesResult,
   CommitResult,
   ConnectionEntry,
   ConnectionsResult,
   ContainerStatus,
+  EventFilter,
   FileActivity,
   FileGraphResult,
   FilesystemMode,
@@ -19,13 +21,16 @@ import type {
   ProcessNode,
   ProcessesResult,
   ProxyMode,
+  PtyEvent,
   SeccompMode,
   SnapshotFileEntry,
   SnapshotInfo,
+  TickEvent,
 } from "@sandbox/shared";
 import { theme, statusColor, statusDot } from "./theme";
 import { copyToClipboard } from "./clipboard";
 import { buildConnectionGraph, buildFileGraph } from "./graph";
+import { TerminalScreen, type TermSnapshot } from "./terminal";
 
 type View =
   | "main"
@@ -37,7 +42,8 @@ type View =
   | "confirm-delete"
   | "snapshots"
   | "snapshot-files"
-  | "password";
+  | "password"
+  | "terminal";
 type PreviewTab = "log" | "files" | "net";
 const PREVIEW_TABS: PreviewTab[] = ["log", "files", "net"];
 const SIDEBAR_WIDTH = 40;
@@ -47,6 +53,7 @@ const NET_MODES: NetworkMode[] = ["isolated", "host", "managed"];
 const NET_BACKENDS: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth"];
 const PROXY_MODES: ProxyMode[] = ["off", "env", "transparent", "both"];
 const SECCOMP_MODES: SeccompMode[] = ["deny", "allowlist"];
+const CLIPBOARD_POLICIES: ClipboardPolicy[] = ["host", "private", "none"];
 const FORM_FIELDS = [
   "name",
   "description",
@@ -65,7 +72,13 @@ const FORM_FIELDS = [
   "audio",
   "gpu",
   "dbus",
+  "dbusFilter",
+  "nestedWayland",
+  "clipboard",
+  "pulseOnly",
+  "protect",
   "security",
+  "seccomp",
   "seccompMode",
   "landlock",
   "maskSecrets",
@@ -91,6 +104,11 @@ const EDIT_FIELDS = [
   "audio",
   "gpu",
   "dbus",
+  "dbusFilter",
+  "nestedWayland",
+  "clipboard",
+  "pulseOnly",
+  "protect",
   "security",
   "seccomp",
   "seccompMode",
@@ -122,6 +140,11 @@ const EDIT_TOGGLES = [
   "audio",
   "gpu",
   "dbus",
+  "dbusFilter",
+  "nestedWayland",
+  "clipboard",
+  "pulseOnly",
+  "protect",
   "security",
   "seccomp",
   "seccompMode",
@@ -131,7 +154,7 @@ const EDIT_TOGGLES = [
   "audit",
   "trace",
 ] as const;
-const NEW_TOGGLES = ["ramDisk", "encrypt", "filesystem", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "security", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "audit", "trace"] as const;
+const NEW_TOGGLES = ["ramDisk", "encrypt", "filesystem", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect", "security", "seccomp", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "audit", "trace"] as const;
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -161,6 +184,52 @@ function flattenProcessTree(nodes: ProcessNode[], maxWidth: number): ProcessRow[
   };
   walk(nodes, []);
   return rows;
+}
+
+function terminalKeySequence(key: any): string {
+  const name = String(key.name ?? "");
+  if (key.ctrl) {
+    if (name.length === 1 && name >= "a" && name <= "z") return String.fromCharCode(name.charCodeAt(0) - 96);
+    if (name === "space" || name === " ") return "\x00";
+    if (name === "[") return "\x1b";
+    if (name === "\\") return "\x1c";
+    if (name === "^") return "\x1e";
+    if (name === "_") return "\x1f";
+    if (name === "backspace") return "\x08";
+  }
+  const map: Record<string, string> = {
+    return: "\r",
+    enter: "\r",
+    backspace: "\x7f",
+    escape: "\x1b",
+    tab: "\t",
+    space: " ",
+    up: "\x1b[A",
+    down: "\x1b[B",
+    right: "\x1b[C",
+    left: "\x1b[D",
+    home: "\x1b[H",
+    end: "\x1b[F",
+    delete: "\x1b[3~",
+    pageup: "\x1b[5~",
+    pagedown: "\x1b[6~",
+    insert: "\x1b[2~",
+    f1: "\x1bOP",
+    f2: "\x1bOQ",
+    f3: "\x1bOR",
+    f4: "\x1bOS",
+    f5: "\x1b[15~",
+    f6: "\x1b[17~",
+    f7: "\x1b[18~",
+    f8: "\x1b[19~",
+    f9: "\x1b[20~",
+    f11: "\x1b[23~",
+    f12: "\x1b[24~",
+  };
+  if (map[name]) return (key.meta ? "\x1b" : "") + map[name];
+  if (key.meta && key.sequence) return "\x1b" + key.sequence;
+  if (key.sequence && key.sequence.length > 0 && !key.ctrl) return key.sequence;
+  return "";
 }
 
 export function App() {
@@ -199,7 +268,13 @@ export function App() {
   const [fAudio, setFAudio] = createSignal(true);
   const [fGpu, setFGpu] = createSignal(true);
   const [fDbus, setFDbus] = createSignal(true);
+  const [fDbusFilter, setFDbusFilter] = createSignal(true);
+  const [fNestedWayland, setFNestedWayland] = createSignal(false);
+  const [fClipboard, setFClipboard] = createSignal<ClipboardPolicy>("host");
+  const [fPulseOnly, setFPulseOnly] = createSignal(false);
+  const [fProtect, setFProtect] = createSignal(false);
   const [fStrict, setFStrict] = createSignal(false);
+  const [fSeccomp, setFSeccomp] = createSignal(true);
   const [fSeccompMode, setFSeccompMode] = createSignal<SeccompMode>("deny");
   const [fLandlock, setFLandlock] = createSignal(false);
   const [fMaskSecrets, setFMaskSecrets] = createSignal(false);
@@ -225,6 +300,11 @@ export function App() {
   const [eAudio, setEAudio] = createSignal(true);
   const [eGpu, setEGpu] = createSignal(true);
   const [eDbus, setEDbus] = createSignal(true);
+  const [eDbusFilter, setEDbusFilter] = createSignal(true);
+  const [eNestedWayland, setENestedWayland] = createSignal(false);
+  const [eClipboard, setEClipboard] = createSignal<ClipboardPolicy>("host");
+  const [ePulseOnly, setEPulseOnly] = createSignal(false);
+  const [eProtect, setEProtect] = createSignal(false);
   const [eStrict, setEStrict] = createSignal(false);
   const [eSeccomp, setESeccomp] = createSignal(true);
   const [eSeccompMode, setESeccompMode] = createSignal<SeccompMode>("deny");
@@ -272,6 +352,21 @@ export function App() {
   const [passwordValue, setPasswordValue] = createSignal("");
   let passwordResolver: ((value: string | null) => void) | null = null;
   let passwordReturnView: View = "main";
+
+  // built-in PTY terminal
+  const [termVersion, setTermVersion] = createSignal(0);
+  const [termExited, setTermExited] = createSignal(false);
+  const [termExitText, setTermExitText] = createSignal("");
+  let terminalScreen: TerminalScreen | null = null;
+  let ptyStream: PtyStream | null = null;
+  let terminalBoxName = "";
+  let terminalCols = 80;
+  let terminalRows = 24;
+  const terminalSnapshot = createMemo<TermSnapshot | null>(() => {
+    termVersion();
+    if (!terminalScreen) return null;
+    return terminalScreen.snapshot(theme.text, theme.bg, theme.accent);
+  });
 
   function askPassword(title: string, hint: string): Promise<string | null> {
     if (passwordResolver) passwordResolver(null);
@@ -351,21 +446,6 @@ export function App() {
       .join("\n");
   }
 
-  async function refreshConnections(silent = true) {
-    const box = selectedBox();
-    if (!box) return;
-    const name = box.config.name;
-    try {
-      const res = await rpcCall<ConnectionsResult>("boxes.connections", { name });
-      if (selectedBox()?.config.name !== name) return;
-      setConnections(res.connections);
-      setTracedConnections(res.traced ?? []);
-      setNetRunning(res.running);
-    } catch (error) {
-      if (!silent) showToast("error", error instanceof Error ? error.message : String(error));
-    }
-  }
-
   const HELP_TEXT = `Sandbox — Linux-native isolation manager
 
 Keys:
@@ -375,6 +455,7 @@ Keys:
   s            stop running sandbox
   l            view full logs (y copies all)
   S            snapshots & container (create/restore/selective recovery, lock/unlock, backup key)
+  t            built-in PTY terminal in the running sandbox (F10 / Ctrl+] detach)
   Tab / Shift+Tab  switch preview tab: log / files / net
   g            toggle table / graph in the files or net tab
   Shift+↑/↓    scroll preview one line (log / files / net; mouse wheel too)
@@ -398,50 +479,114 @@ Esc clears the selection.
     return list[Math.min(selected(), list.length - 1)];
   });
 
-  let refreshing = false;
-  async function refresh(silent = true) {
-    if (refreshing) return;
-    refreshing = true;
-    try {
-      const list = await rpcCall<BoxInfo[]>("boxes.list");
-      setBoxes(list);
-      setConnected(true);
-      if (selected() >= list.length) setSelected(Math.max(0, list.length - 1));
-      const running = list.filter((b) => b.runtime.status === "running");
-      if (running.length > 0) {
-        const entries = await Promise.all(
-          running.map(async (b) => {
-            try {
-              const res = await rpcCall<ProcessesResult>("boxes.processes", { name: b.config.name });
-              return [b.config.name, res.processes] as const;
-            } catch {
-              return [b.config.name, [] as ProcessNode[]] as const;
-            }
-          }),
-        );
-        const map: Record<string, ProcessNode[]> = {};
-        for (const [name, procs] of entries) map[name] = procs;
-        setProcessTrees(map);
-      } else {
-        setProcessTrees({});
+  let eventStream: EventStream | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  let lastFilterKey = "";
+  let tickResolvers: Array<() => void> = [];
+
+  function desiredEventFilter(): EventFilter {
+    const box = selectedBox();
+    return { name: box?.config.name, tab: previewTab(), lines: 120, intervalMs: 700 };
+  }
+
+  function syncEventFilter(force = false) {
+    if (!eventStream) return;
+    const filter = desiredEventFilter();
+    const key = JSON.stringify(filter);
+    if (!force && key === lastFilterKey) return;
+    lastFilterKey = key;
+    eventStream.setFilter(filter);
+  }
+
+  function waitForTick(timeoutMs = 1200): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      tickResolvers.push(finish);
+      setTimeout(finish, timeoutMs);
+    });
+  }
+
+  function applyTick(data: TickEvent) {
+    setConnected(true);
+    const list = data.boxes ?? [];
+    setBoxes(list);
+    if (selected() >= list.length) setSelected(Math.max(0, list.length - 1));
+    setProcessTrees(data.processes ?? {});
+    const p = data.preview;
+    const box = list[Math.min(selected(), Math.max(0, list.length - 1))];
+    if (p && box && p.name === box.config.name && p.tab === previewTab() && view() === "main" && !p.error) {
+      if (p.tab === "log") {
+        setLogs(p.content ?? "");
+      } else if (p.tab === "files") {
+        setChanges(p.changes ?? []);
+        setChangesTotal(p.totalSize ?? 0);
+        setFileActivities(p.activities ?? []);
+        setFileAuditAvailable(Boolean(p.auditAvailable));
+        setFileTraceEnabled(Boolean(p.traceEnabled));
+      } else if (p.tab === "net") {
+        setConnections(p.connections ?? []);
+        setTracedConnections(p.traced ?? []);
+        setNetRunning(Boolean(p.running));
       }
-      const box = list[Math.min(selected(), list.length - 1)];
-      if (box && view() === "main") {
-        if (previewTab() === "log") {
-          const res = await rpcCall<LogsResult>("boxes.logs", { name: box.config.name, lines: 120 });
-          setLogs(res.content);
-        } else if (previewTab() === "files") {
-          await refreshChanges(true);
-        } else {
-          await refreshConnections(true);
-        }
-      }
-    } catch (error) {
-      setConnected(false);
-      if (!silent) showToast("error", error instanceof Error ? error.message : String(error));
-    } finally {
-      refreshing = false;
     }
+    const waiters = tickResolvers;
+    tickResolvers = [];
+    for (const w of waiters) w();
+    syncEventFilter();
+  }
+
+  function scheduleReconnect() {
+    if (disposed || reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      void connectEvents();
+    }, 1000);
+  }
+
+  async function connectEvents() {
+    if (disposed) return;
+    try {
+      await ensureDaemon();
+      const stream = await openEventStream(
+        {
+          onEvent: (ev) => applyTick(ev),
+          onError: () => {
+            eventStream = null;
+            setConnected(false);
+            scheduleReconnect();
+          },
+        },
+        {},
+      );
+      if (disposed) {
+        stream.close();
+        return;
+      }
+      eventStream = stream;
+      lastFilterKey = "";
+      setConnected(true);
+      syncEventFilter(true);
+    } catch {
+      setConnected(false);
+      eventStream = null;
+      scheduleReconnect();
+    }
+  }
+
+  async function refresh(silent = true) {
+    if (!eventStream) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (!eventStream) return;
+    const wait = waitForTick(1200);
+    syncEventFilter(true);
+    await wait;
   }
 
   async function refreshLogs() {
@@ -471,22 +616,70 @@ Esc clears the selection.
       void copyText(text, "selection");
     };
     (renderer as any).on?.("selection", onSelection);
-    try {
-      await ensureDaemon();
-      setConnected(true);
-      await refresh();
-    } catch (error) {
-      showToast("error", error instanceof Error ? error.message : String(error));
-    }
-    const timer = setInterval(() => {
-      void refresh();
-    }, 1500);
+    await connectEvents();
     onCleanup(() => {
-      clearInterval(timer);
+      disposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      eventStream?.close();
+      eventStream = null;
       if (toastTimer) clearTimeout(toastTimer);
       (renderer as any).off?.("selection", onSelection);
     });
   });
+
+  async function openTerminal() {
+    const box = selectedBox();
+    if (!box) return;
+    if (box.runtime.status !== "running") {
+      showToast("info", "Start the sandbox first (r)");
+      return;
+    }
+    const cols = Math.max(20, termWidth() - 6);
+    const rows = Math.max(5, termHeight() - 6);
+    setBusy(true);
+    try {
+      const screen = new TerminalScreen(cols, rows, (resp) => ptyStream?.write(resp));
+      terminalScreen = screen;
+      terminalCols = cols;
+      terminalRows = rows;
+      terminalBoxName = box.config.name;
+      setTermExited(false);
+      setTermExitText("");
+      const stream = await openPtyStream(box.config.name, { cols, rows }, (ev: PtyEvent) => {
+        if (ev.type === "snapshot" || ev.type === "data") {
+          if (ev.data) terminalScreen?.feed(ev.data);
+          setTermVersion((v) => v + 1);
+        } else if (ev.type === "exit") {
+          setTermExited(true);
+          setTermExitText(`process exited${ev.exitCode != null ? ` (code ${ev.exitCode})` : ""}`);
+          setTermVersion((v) => v + 1);
+        }
+      });
+      ptyStream = stream;
+      setView("terminal");
+      setTermVersion((v) => v + 1);
+    } catch (error) {
+      terminalScreen = null;
+      ptyStream = null;
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function closeTerminal() {
+    try {
+      ptyStream?.close();
+    } catch {
+      /* ignore */
+    }
+    ptyStream = null;
+    terminalScreen = null;
+    setTermExited(false);
+    setTermExitText("");
+    setView("main");
+    void refresh(false);
+  }
 
   function resetForm() {
     setField("name");
@@ -507,7 +700,13 @@ Esc clears the selection.
     setFAudio(true);
     setFGpu(true);
     setFDbus(true);
+    setFDbusFilter(true);
+    setFNestedWayland(false);
+    setFClipboard("host");
+    setFPulseOnly(false);
+    setFProtect(false);
     setFStrict(false);
+    setFSeccomp(true);
     setFSeccompMode("deny");
     setFLandlock(false);
     setFMaskSecrets(false);
@@ -556,9 +755,14 @@ Esc clears the selection.
             audio: fAudio(),
             gpu: fGpu(),
             dbus: fDbus(),
+            dbusFilter: fDbusFilter(),
+            nestedWayland: fNestedWayland(),
+            clipboard: fClipboard(),
+            audioPolicy: fPulseOnly() ? "pulse" : "full",
+            protect: fProtect(),
           },
           security: {
-            seccomp: true,
+            seccomp: fSeccomp(),
             seccompMode: fSeccompMode(),
             disableUserns: fStrict(),
             dropCaps: true,
@@ -614,6 +818,11 @@ Esc clears the selection.
     setEAudio(c.gui.enabled && c.gui.audio);
     setEGpu(c.gui.enabled && c.gui.gpu);
     setEDbus(c.gui.enabled && c.gui.dbus);
+    setEDbusFilter(c.gui.dbusFilter ?? true);
+    setENestedWayland(Boolean(c.gui.nestedWayland));
+    setEClipboard(c.gui.clipboard ?? "host");
+    setEPulseOnly(c.gui.audioPolicy === "pulse");
+    setEProtect(c.gui.protect);
     setEStrict(c.security.disableUserns);
     setESeccomp(c.security.seccomp);
     setESeccompMode(c.security.seccompMode);
@@ -645,12 +854,18 @@ Esc clears the selection.
       const pidsMax = parseLimitField(ePids(), "PIDs max");
       const cpuPercent = parseLimitField(eCpu(), "CPU %");
       const gui: GuiConfig = {
+        ...box.config.gui,
         enabled: eWayland() || eX11() || eAudio() || eGpu() || eDbus(),
         wayland: eWayland(),
         x11: eX11(),
         audio: eAudio(),
         gpu: eGpu(),
         dbus: eDbus(),
+        dbusFilter: eDbusFilter(),
+        nestedWayland: eNestedWayland(),
+        clipboard: eClipboard(),
+        audioPolicy: ePulseOnly() ? "pulse" : "full",
+        protect: eProtect(),
       };
       const proxy = eProxy().trim();
       const patch = {
@@ -759,37 +974,12 @@ Esc clears the selection.
     }
   }
 
-  async function loadFileData(name: string): Promise<boolean> {
-    const [res, fg] = await Promise.all([
-      rpcCall<ChangesResult>("boxes.changes", { name }),
-      rpcCall<FileGraphResult>("boxes.filegraph", { name }),
-    ]);
-    if (selectedBox()?.config.name !== name) return false;
-    setChanges(res.changes);
-    setChangesTotal(res.totalSize);
-    setFileActivities(fg.activities);
-    setFileAuditAvailable(fg.auditAvailable);
-    setFileTraceEnabled(Boolean(fg.traceEnabled));
-    return true;
-  }
-
-  async function refreshChanges(silent = true) {
-    const box = selectedBox();
-    if (!box) return;
-    try {
-      await loadFileData(box.config.name);
-    } catch (error) {
-      if (!silent) showToast("error", error instanceof Error ? error.message : String(error));
-    }
-  }
-
   function switchPreviewTab(tab: PreviewTab) {
     setPreviewTab(tab);
-    const box = selectedBox();
-    if (!box) return;
-    if (tab === "log") void refreshLogs();
-    else if (tab === "files") void refreshChanges(true);
-    else void refreshConnections(true);
+    if (tab === "log") setPreviewLogScroll(0);
+    else if (tab === "files") setChangesScroll(0);
+    else setNetScroll(0);
+    syncEventFilter(true);
   }
 
   function cyclePreviewTab(dir: 1 | -1 = 1) {
@@ -803,14 +993,12 @@ Esc clears the selection.
     if (previewTab() === "log") {
       setLogScroll(0);
       setPreviewLogScroll(0);
-      void refreshLogs();
     } else if (previewTab() === "files") {
       setChangesScroll(0);
-      void refreshChanges(true);
     } else {
       setNetScroll(0);
-      void refreshConnections(true);
     }
+    syncEventFilter(true);
   }
 
   function scrollPreviewBy(delta: number) {
@@ -865,7 +1053,6 @@ Esc clears the selection.
     try {
       const res = await rpcCall<CommitResult>("boxes.commit", { name: box.config.name });
       await refresh(false);
-      await refreshChanges(true);
       if (res.errors.length > 0) {
         showToast("error", `Committed ${res.committed}, deleted ${res.deleted}, errors: ${res.errors[0]}`);
       } else {
@@ -1259,7 +1446,12 @@ Esc clears the selection.
   }
 
   usePaste((event) => {
-    const text = new TextDecoder().decode(event.bytes).replace(/\r?\n/g, " ");
+    const raw = new TextDecoder().decode(event.bytes);
+    if (view() === "terminal") {
+      ptyStream?.write(raw);
+      return;
+    }
+    const text = raw.replace(/\r?\n/g, " ");
     if (view() === "password") {
       setPasswordValue(passwordValue() + text);
     } else if (view() === "new") {
@@ -1276,6 +1468,18 @@ Esc clears the selection.
   useKeyboard((key) => {
     if (key.eventType === "release") return;
     const name = key.name;
+
+    if (view() === "terminal") {
+      if ((key.ctrl && name === "]") || name === "f10") {
+        key.preventDefault?.();
+        key.stopPropagation?.();
+        closeTerminal();
+        return;
+      }
+      const seq = terminalKeySequence(key);
+      if (seq) ptyStream?.write(seq);
+      return;
+    }
 
     // Copy selected text (mouse drag) with Ctrl+C / Ctrl+Shift+C / Super+C / Ctrl+Insert.
     const isCopyCombo =
@@ -1547,6 +1751,33 @@ Esc clears the selection.
           case "dbus":
             setEDbus(!eDbus());
             return;
+          case "dbusFilter":
+            setEDbusFilter(!eDbusFilter());
+            return;
+          case "nestedWayland":
+            setENestedWayland(!eNestedWayland());
+            return;
+          case "clipboard": {
+            const idx = CLIPBOARD_POLICIES.indexOf(eClipboard());
+            const delta = name === "left" ? -1 : 1;
+            setEClipboard(CLIPBOARD_POLICIES[(idx + delta + CLIPBOARD_POLICIES.length) % CLIPBOARD_POLICIES.length]);
+            return;
+          }
+          case "pulseOnly":
+            setEPulseOnly(!ePulseOnly());
+            return;
+          case "protect": {
+            const next = !eProtect();
+            setEProtect(next);
+            if (next) {
+              setENestedWayland(true);
+              setEDbusFilter(true);
+              setEPulseOnly(true);
+              setEClipboard("private");
+              setEX11(false);
+            }
+            return;
+          }
           case "security":
             setEStrict(!eStrict());
             return;
@@ -1665,6 +1896,36 @@ Esc clears the selection.
             return;
           case "dbus":
             setFDbus(!fDbus());
+            return;
+          case "dbusFilter":
+            setFDbusFilter(!fDbusFilter());
+            return;
+          case "nestedWayland":
+            setFNestedWayland(!fNestedWayland());
+            return;
+          case "clipboard": {
+            const idx = CLIPBOARD_POLICIES.indexOf(fClipboard());
+            const delta = name === "left" ? -1 : 1;
+            setFClipboard(CLIPBOARD_POLICIES[(idx + delta + CLIPBOARD_POLICIES.length) % CLIPBOARD_POLICIES.length]);
+            return;
+          }
+          case "pulseOnly":
+            setFPulseOnly(!fPulseOnly());
+            return;
+          case "protect": {
+            const next = !fProtect();
+            setFProtect(next);
+            if (next) {
+              setFNestedWayland(true);
+              setFDbusFilter(true);
+              setFPulseOnly(true);
+              setFClipboard("private");
+              setFX11(false);
+            }
+            return;
+          }
+          case "seccomp":
+            setFSeccomp(!fSeccomp());
             return;
           case "security":
             setFStrict(!fStrict());
@@ -1819,6 +2080,10 @@ Esc clears the selection.
       setView("logs");
       return;
     }
+    if (name === "t") {
+      void openTerminal();
+      return;
+    }
     if (name === "y") {
       if (previewTab() === "files") {
         void copyText(filesMode() === "graph" || fileTraceEnabled() ? fileActivitiesAsText() : changesAsText(), "file list");
@@ -1855,6 +2120,19 @@ Esc clears the selection.
 
   const termWidth = () => dimensions().width;
   const termHeight = () => dimensions().height;
+  createEffect(() => {
+    const w = termWidth();
+    const h = termHeight();
+    if (view() !== "terminal") return;
+    const cols = Math.max(20, w - 6);
+    const rows = Math.max(5, h - 6);
+    if (cols === terminalCols && rows === terminalRows) return;
+    terminalCols = cols;
+    terminalRows = rows;
+    terminalScreen?.resize(cols, rows);
+    ptyStream?.resize(cols, rows);
+    setTermVersion((v) => v + 1);
+  });
   const previewInnerWidth = () => Math.max(20, termWidth() - SIDEBAR_WIDTH - 10);
   const allConnections = createMemo(() => [...connections(), ...tracedConnections()]);
   const previewActivities = createMemo(() => [...fileActivities()].sort((a, b) => b.ts - a.ts));
@@ -2145,6 +2423,9 @@ Esc clears the selection.
                       <text fg={theme.warning}>[s] stop</text>
                     </Show>
                     <text fg={theme.info}>[c] run cmd</text>
+                    <box onMouseDown={() => void openTerminal()}>
+                      <text fg={theme.info}>[t] term</text>
+                    </box>
                     <box onMouseDown={() => openEdit()}>
                       <text fg={theme.muted}>[e] edit</text>
                     </box>
@@ -2260,6 +2541,33 @@ Esc clears the selection.
                           : "off"}
                       </text>
                     </box>
+                    <Show
+                      when={
+                        box().config.gui.protect ||
+                        box().config.gui.dbusFilter ||
+                        box().config.gui.nestedWayland ||
+                        box().config.gui.clipboard !== "host" ||
+                        box().config.gui.audioPolicy === "pulse"
+                      }
+                    >
+                      <box flexDirection="row" gap={2}>
+                        <text fg={theme.dim}>desktop</text>
+                        <text fg={theme.muted}>
+                          {truncate(
+                            [
+                              box().config.gui.protect ? "protect" : null,
+                              box().config.gui.dbusFilter ? "dbus-filter" : null,
+                              box().config.gui.nestedWayland || box().config.gui.clipboard !== "host" ? "nested-wl" : null,
+                              box().config.gui.clipboard !== "host" ? `clip:${box().config.gui.clipboard}` : null,
+                              box().config.gui.audioPolicy === "pulse" ? "pulse-only" : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · "),
+                            28,
+                          )}
+                        </text>
+                      </box>
+                    </Show>
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>security</text>
                       <text fg={theme.muted}>
@@ -2652,7 +2960,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 34) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 36) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -2723,7 +3031,45 @@ Esc clears the selection.
             <ToggleRow label="X11" focused={eField() === "x11"} on={eX11()} onText="true" offText="false" note="weakens isolation" />
             <ToggleRow label="Audio" focused={eField() === "audio"} on={eAudio()} onText="true" offText="false" note="pipewire / pulse" />
             <ToggleRow label="GPU" focused={eField() === "gpu"} on={eGpu()} onText="true" offText="false" note="/dev/dri/renderD*" />
-            <ToggleRow label="D-Bus" focused={eField() === "dbus"} on={eDbus()} onText="true" offText="false" note="session bus" />
+            <ToggleRow label="D-Bus" focused={eField() === "dbus"} on={eDbus()} onText="true" offText="false" note="session bus socket" />
+            <ToggleRow
+              label="D-Bus filter"
+              focused={eField() === "dbusFilter"}
+              on={eDbusFilter()}
+              onText="true"
+              offText="false"
+              note="allow-list proxy; secrets/keyring blocked"
+            />
+            <ToggleRow
+              label="Nested WL"
+              focused={eField() === "nestedWayland"}
+              on={eNestedWayland()}
+              onText="true"
+              offText="false"
+              note="private compositor; no screencopy/data-control"
+            />
+            <ChoiceRow
+              label="Clipboard"
+              value={eClipboard()}
+              focused={eField() === "clipboard"}
+              note={eClipboard() === "host" ? "shared with host" : eClipboard() === "private" ? "in-sandbox only" : "disabled"}
+            />
+            <ToggleRow
+              label="Pulse only"
+              focused={eField() === "pulseOnly"}
+              on={ePulseOnly()}
+              onText="true"
+              offText="false"
+              note="no PipeWire (audio via PulseAudio only)"
+            />
+            <ToggleRow
+              label="Protect"
+              focused={eField() === "protect"}
+              on={eProtect()}
+              onText="true"
+              offText="false"
+              note="preset: nested WL · private clip · pulse · D-Bus filter · X11 off"
+            />
             <ToggleRow
               label="Hardening"
               focused={eField() === "security"}
@@ -2782,7 +3128,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 32) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 34) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -2856,7 +3202,45 @@ Esc clears the selection.
             <ToggleRow label="X11" focused={field() === "x11"} on={fX11()} onText="true" offText="false" note="weakens isolation" />
             <ToggleRow label="Audio" focused={field() === "audio"} on={fAudio()} onText="true" offText="false" note="pipewire / pulse" />
             <ToggleRow label="GPU" focused={field() === "gpu"} on={fGpu()} onText="true" offText="false" note="/dev/dri/renderD*" />
-            <ToggleRow label="D-Bus" focused={field() === "dbus"} on={fDbus()} onText="true" offText="false" note="session bus" />
+            <ToggleRow label="D-Bus" focused={field() === "dbus"} on={fDbus()} onText="true" offText="false" note="session bus socket" />
+            <ToggleRow
+              label="D-Bus filter"
+              focused={field() === "dbusFilter"}
+              on={fDbusFilter()}
+              onText="true"
+              offText="false"
+              note="allow-list proxy; secrets/keyring blocked"
+            />
+            <ToggleRow
+              label="Nested WL"
+              focused={field() === "nestedWayland"}
+              on={fNestedWayland()}
+              onText="true"
+              offText="false"
+              note="private compositor; no screencopy/data-control"
+            />
+            <ChoiceRow
+              label="Clipboard"
+              value={fClipboard()}
+              focused={field() === "clipboard"}
+              note={fClipboard() === "host" ? "shared with host" : fClipboard() === "private" ? "in-sandbox only" : "disabled"}
+            />
+            <ToggleRow
+              label="Pulse only"
+              focused={field() === "pulseOnly"}
+              on={fPulseOnly()}
+              onText="true"
+              offText="false"
+              note="no PipeWire (audio via PulseAudio only)"
+            />
+            <ToggleRow
+              label="Protect"
+              focused={field() === "protect"}
+              on={fProtect()}
+              onText="true"
+              offText="false"
+              note="preset: nested WL · private clip · pulse · D-Bus filter · X11 off"
+            />
             <ToggleRow
               label="Hardening"
               focused={field() === "security"}
@@ -2865,6 +3249,7 @@ Esc clears the selection.
               offText="compat"
               note={fStrict() ? "no nested userns; breaks Chromium" : "browser sandbox works"}
             />
+            <ToggleRow label="Seccomp" focused={field() === "seccomp"} on={fSeccomp()} onText="true" offText="false" note="syscall filter" />
             <ChoiceRow
               label="Seccomp mode"
               value={fSeccompMode()}
@@ -3037,6 +3422,7 @@ Esc clears the selection.
             <text fg={theme.text}>s            stop running sandbox</text>
             <text fg={theme.text}>l            view full logs</text>
             <text fg={theme.text}>S            snapshots / container (unlock, lock, backup key)</text>
+            <text fg={theme.text}>t            PTY terminal inside running sandbox (F10 / Ctrl+] detach)</text>
             <text fg={theme.text}>Tab          switch preview panel tab (log / files / net)</text>
             <text fg={theme.text}>g            toggle table / graph (files / net tab)</text>
             <text fg={theme.text}>Shift+↑↓/PgUp/PgDn scroll preview (all tabs; wheel too)</text>
@@ -3050,6 +3436,53 @@ Esc clears the selection.
             <text fg={theme.text}>q / Ctrl+C   quit</text>
           </box>
           <text fg={theme.dim}>Esc / Enter close · y copy help</text>
+        </box>
+      </Show>
+
+      <Show when={view() === "terminal"}>
+        <box
+          position="absolute"
+          left={0}
+          right={0}
+          top={0}
+          bottom={0}
+          flexDirection="column"
+          backgroundColor={theme.bg}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          gap={0}
+        >
+          <box flexDirection="row" justifyContent="space-between" height={1} flexShrink={0}>
+            <box flexDirection="row" gap={2}>
+              <text fg={theme.accent}>
+                <strong>Terminal — {terminalBoxName}</strong>
+              </text>
+              <text fg={theme.dim}>PTY shell inside sandbox</text>
+            </box>
+            <text fg={termExited() ? theme.warning : theme.success}>
+              {termExited() ? termExitText() || "exited" : "● live"}
+            </text>
+          </box>
+          <box flexDirection="column" flexGrow={1} minHeight={0} overflow="hidden">
+            <For each={terminalSnapshot()?.rows ?? []}>
+              {(row) => (
+                <box flexDirection="row" height={1} flexShrink={0}>
+                  <For each={row.spans}>
+                    {(span) => (
+                      <text fg={span.fg} bg={span.bg}>
+                        {span.bold ? <strong>{span.text}</strong> : span.text}
+                      </text>
+                    )}
+                  </For>
+                </box>
+              )}
+            </For>
+          </box>
+          <text fg={theme.dim} flexShrink={0}>
+            F10 / Ctrl+] detach · keys, Ctrl+C and paste go to the sandbox shell
+          </text>
         </box>
       </Show>
 

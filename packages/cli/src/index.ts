@@ -52,6 +52,9 @@ Usage:
                  [--fp-machine-id|--no-fp-machine-id] [--fp-passwd|--no-fp-passwd]
                  [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip]
                  [--encrypt] [--password <pw>] [--encrypt-snapshots] [--no-auto-lock] [--ram-disk]
+                 [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
+                 [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
+                 [--audio-policy full|pulse] [--clipboard host|private|none]
                  [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
                  [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
                  [--io-max "8:0 rbps=1048576 wbps=524288"] [--cpuset-cpus 0-3] [--cpuset-mems 0]
@@ -72,6 +75,9 @@ Usage:
                  [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip] [--no-gui] [--wayland-only]
                  [--encrypt|--no-encrypt] [--password <pw>] [--encrypt-snapshots|--no-encrypt-snapshots]
                  [--auto-lock|--no-auto-lock] [--ram-disk|--no-ram-disk]
+                 [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
+                 [--dbus-filter|--no-dbus-filter] [--dbus-allow ...] [--dbus-deny ...]
+                 [--audio-policy full|pulse] [--clipboard host|private|none]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--audit|--no-audit] [--trace|--no-trace]
                  [--memory MB] [--memory-high MB] [--swap-max MB] [--process-memory MB] [--pids N]
@@ -374,6 +380,37 @@ function passwordFlag(flags: Record<string, string | boolean>, envName: string):
   return env && env.length > 0 ? env : undefined;
 }
 
+function applyGuiPolicyFlags(gui: GuiConfig, flags: Record<string, string | boolean>): GuiConfig {
+  const next: GuiConfig = { ...gui, dbusAllow: [...gui.dbusAllow], dbusDeny: [...gui.dbusDeny] };
+  if (flags["--protect"] === true) {
+    // --protect is a preset: enable the protection toggles unless explicitly overridden below.
+    next.protect = true;
+    if (flags["--nested-wayland"] === undefined && flags["--no-nested-wayland"] === undefined) next.nestedWayland = true;
+    if (flags["--dbus-filter"] === undefined && flags["--no-dbus-filter"] === undefined) next.dbusFilter = true;
+    if (flags["--audio-policy"] === undefined) next.audioPolicy = "pulse";
+    if (flags["--clipboard"] === undefined) next.clipboard = "private";
+    if (flags["--x11"] === undefined) next.x11 = false;
+  }
+  if (flags["--no-protect"] === true) next.protect = false;
+  if (flags["--nested-wayland"] === true) next.nestedWayland = true;
+  if (flags["--no-nested-wayland"] === true) next.nestedWayland = false;
+  if (flags["--dbus-filter"] === true) next.dbusFilter = true;
+  if (flags["--no-dbus-filter"] === true) next.dbusFilter = false;
+  if (flags["--dbus-allow"] !== undefined) next.dbusAllow = splitList(flags["--dbus-allow"]);
+  if (flags["--dbus-deny"] !== undefined) next.dbusDeny = splitList(flags["--dbus-deny"]);
+  if (typeof flags["--audio-policy"] === "string") {
+    const v = flags["--audio-policy"];
+    if (v !== "full" && v !== "pulse") throw new Error(`Invalid --audio-policy: ${v} (use full|pulse)`);
+    next.audioPolicy = v;
+  }
+  if (typeof flags["--clipboard"] === "string") {
+    const v = flags["--clipboard"];
+    if (v !== "host" && v !== "private" && v !== "none") throw new Error(`Invalid --clipboard: ${v} (use host|private|none)`);
+    next.clipboard = v;
+  }
+  return next;
+}
+
 function applyEncryptionFlags(current: EncryptionInput, flags: Record<string, string | boolean>): EncryptionInput {
   const next: EncryptionInput = { ...current };
   if (flags["--encrypt"] === true) next.enabled = true;
@@ -437,14 +474,24 @@ async function main() {
         if (flags["--no-dbus"]) dbus = false;
         if (flags["--dbus"]) dbus = true;
       }
-      const gui: Partial<GuiConfig> = {
-        enabled: wayland || x11 || audio || gpu || dbus,
-        wayland,
-        x11,
-        audio,
-        gpu,
-        dbus,
-      };
+      const gui = applyGuiPolicyFlags(
+        {
+          enabled: wayland || x11 || audio || gpu || dbus,
+          wayland,
+          x11,
+          audio,
+          gpu,
+          dbus,
+          dbusFilter: true,
+          dbusAllow: [],
+          dbusDeny: [],
+          audioPolicy: "full",
+          clipboard: "host",
+          nestedWayland: false,
+          protect: false,
+        },
+        flags,
+      );
       const security = applySecurityFlags(normalizeSecurityConfig({}), flags);
       const privacy = applyPrivacyFlags(normalizePrivacyConfig({}), flags);
       const encryption = applyEncryptionFlags({}, flags);
@@ -535,7 +582,8 @@ async function main() {
         if (flags["--dbus"]) gui.dbus = true;
         if (flags["--no-dbus"]) gui.dbus = false;
         gui.enabled = gui.wayland || gui.x11 || gui.audio || gui.gpu || gui.dbus;
-        if (JSON.stringify(gui) !== JSON.stringify(box.config.gui)) patch.gui = gui;
+        const nextGui = applyGuiPolicyFlags(gui, flags);
+        if (JSON.stringify(nextGui) !== JSON.stringify(box.config.gui)) patch.gui = nextGui;
       }
       const security = applySecurityFlags(box.config.security, flags);
       if (JSON.stringify(security) !== JSON.stringify(box.config.security)) patch.security = security;

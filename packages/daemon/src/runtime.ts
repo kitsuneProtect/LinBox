@@ -50,6 +50,7 @@ import {
 import { rotateBoxLogs } from "./logs";
 import { autoLockContainer, containerStatus, prepareContainerForStart, requireContainerUnlocked } from "./container";
 import { closeRelays, startVethPortRelays, vethNames, type RelayHandle } from "./veth";
+import { cleanupDesktopHost, effectiveGuiPolicy, getActiveDesktop, prepareDesktopHost } from "./desktop";
 
 const children = new Map<string, ChildProcess>();
 const vethRelays = new Map<string, RelayHandle[]>();
@@ -522,14 +523,27 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
     LANG: process.env.LANG || "C.UTF-8",
   };
   if (config.gui.enabled) {
-    if (gui.runtimeDir) env.XDG_RUNTIME_DIR = gui.runtimeDir;
-    if (gui.wayland && config.gui.wayland) env.WAYLAND_DISPLAY = gui.wayland.name;
-    if (gui.x11Dir && gui.display && config.gui.x11) {
+    const desktop = getActiveDesktop(config.name);
+    const policy = effectiveGuiPolicy(config.gui);
+    const runtimeDir = desktop?.runtimeDir ?? gui.runtimeDir;
+    if (runtimeDir) env.XDG_RUNTIME_DIR = runtimeDir;
+    const waylandName =
+      desktop?.wayland?.displayName ?? (gui.wayland && config.gui.wayland && !policy.nestedWayland ? gui.wayland.name : undefined);
+    if (waylandName) env.WAYLAND_DISPLAY = waylandName;
+    const x11Allowed = desktop ? desktop.effectiveX11 : policy.x11;
+    if (x11Allowed && gui.x11Dir && gui.display) {
       env.DISPLAY = gui.display;
       if (gui.xauthority) env.XAUTHORITY = gui.xauthority;
     }
-    if (config.gui.audio && gui.runtimeDir) env.PIPEWIRE_RUNTIME_DIR = gui.runtimeDir;
-    if (config.gui.dbus && gui.dbus) env.DBUS_SESSION_BUS_ADDRESS = gui.dbus.address;
+    const audioPolicy = desktop?.audioPolicy ?? policy.audioPolicy;
+    if (config.gui.audio && runtimeDir && audioPolicy === "full") env.PIPEWIRE_RUNTIME_DIR = runtimeDir;
+    if (config.gui.audio && gui.pulseNative && audioPolicy === "pulse") {
+      env.PULSE_SERVER = `unix:${gui.pulseNative}`;
+    }
+    const dbusAddress =
+      desktop?.dbus?.address ??
+      (config.gui.dbus && gui.dbus && !policy.dbusFilter && !policy.protect ? gui.dbus.address : undefined);
+    if (dbusAddress) env.DBUS_SESSION_BUS_ADDRESS = dbusAddress;
   }
   Object.assign(env, config.env);
   const proxyMode = config.network.proxyMode;
@@ -755,6 +769,10 @@ function buildBwrapArgs(
   ensureDir(p.upper);
   ensureDir(p.work);
   const gui = getGuiHostInfo();
+  const desktop = getActiveDesktop(name);
+  const guiPolicy = effectiveGuiPolicy(config.gui);
+  const desktopRuntimeDir = desktop?.runtimeDir ?? gui.runtimeDir;
+  const insideRuntimeDir = desktopRuntimeDir || `/tmp/sandbox-runtime-${process.getuid?.() ?? 0}`;
   const netMode = config.network.mode;
 
   const args: string[] = ["--unshare-all", "--unshare-user", "--hostname", config.hostname || name, "--clearenv"];
@@ -782,26 +800,45 @@ function buildBwrapArgs(
   }
 
   // Never expose the host runtime directory wholesale; bind only explicitly allowed sockets below.
-  if (gui.runtimeDir) {
-    args.push("--tmpfs", gui.runtimeDir, "--chmod", "0700", gui.runtimeDir);
+  if (desktopRuntimeDir) {
+    args.push("--tmpfs", desktopRuntimeDir, "--chmod", "0700", desktopRuntimeDir);
+  } else if (desktop?.wayland?.nested || desktop?.dbus?.filtered) {
+    args.push("--dir", insideRuntimeDir, "--chmod", "0700", insideRuntimeDir);
   }
 
   if (config.gui.enabled) {
-    if (config.gui.wayland && gui.wayland) {
-      args.push("--bind", gui.wayland.path, gui.wayland.path);
+    const audioPolicy = desktop?.audioPolicy ?? guiPolicy.audioPolicy;
+    const x11Allowed = desktop ? desktop.effectiveX11 : guiPolicy.x11;
+    const clipboardHost = (desktop?.clipboard ?? guiPolicy.clipboard) === "host";
+    if (config.gui.wayland) {
+      if (desktop?.wayland) {
+        args.push("--bind", desktop.wayland.sourcePath, desktop.wayland.insidePath);
+      } else if (gui.wayland && !guiPolicy.nestedWayland && clipboardHost && !guiPolicy.protect) {
+        args.push("--bind", gui.wayland.path, gui.wayland.path);
+      }
     }
-    if (config.gui.x11 && gui.x11Dir) {
+    if (x11Allowed && gui.x11Dir && gui.display) {
       args.push("--dir", "/tmp/.X11-unix", "--chmod", "1777", "/tmp/.X11-unix", "--bind", gui.x11Dir, "/tmp/.X11-unix");
     }
     if (config.gui.audio) {
-      if (gui.pipewire) args.push("--bind", gui.pipewire, gui.pipewire);
-      if (gui.pipewireLock) args.push("--bind", gui.pipewireLock, gui.pipewireLock);
+      if (audioPolicy === "full") {
+        if (gui.pipewire) args.push("--bind", gui.pipewire, gui.pipewire);
+        if (gui.pipewireLock) args.push("--bind", gui.pipewireLock, gui.pipewireLock);
+      }
       if (gui.pulseNative) {
         args.push("--dir", path.dirname(gui.pulseNative), "--bind", gui.pulseNative, gui.pulseNative);
       }
     }
-    if (config.gui.dbus && gui.dbus) {
-      args.push("--bind", gui.dbus.path, gui.dbus.path);
+    if (config.gui.dbus) {
+      if (desktop?.dbus) {
+        if (desktop.dbus.filtered) {
+          args.push("--bind", desktop.dbus.sourcePath, desktop.dbus.insidePath);
+        } else if (gui.dbus) {
+          args.push("--bind", gui.dbus.path, gui.dbus.path);
+        }
+      } else if (gui.dbus && !guiPolicy.dbusFilter && !guiPolicy.protect) {
+        args.push("--bind", gui.dbus.path, gui.dbus.path);
+      }
     }
     if (config.gui.gpu && existsSync("/dev/dri")) {
       args.push("--dir", "/dev/dri");
@@ -1321,6 +1358,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
       void stopDnsServer(name);
       cleanupManagedFiles(name, config);
       rotateBoxLogs(name, config);
+      cleanupDesktopHost(name);
       writeRuntime(name, {
         ...prev,
         status: "exited",
@@ -1426,8 +1464,10 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
   const wasLocked = encBefore ? encBefore.locked || !encBefore.keyLoaded : false;
   prepareContainerForStart(name, config, password);
   try {
+    await prepareDesktopHost(name, config);
     return await startBoxInner(name, config, commandOverride);
   } catch (error) {
+    cleanupDesktopHost(name);
     if (wasLocked) autoLockContainer(name, config);
     throw error;
   }
@@ -1480,6 +1520,7 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
       });
       rotateBoxLogs(name, config);
       autoLockContainer(name, config);
+      cleanupDesktopHost(name);
     }
   });
   child.on("error", (err) => {
@@ -1576,6 +1617,7 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     exitCode: null,
     cgroup: undefined,
   });
+  cleanupDesktopHost(name);
   if (config) {
     rotateBoxLogs(name, config);
     autoLockContainer(name, config);
@@ -1840,21 +1882,27 @@ export async function execBox(
   env: Record<string, string> = {},
 ): Promise<ExecResult> {
   requireContainerUnlocked(config.name, config, "running commands");
-  if (config.network.mode === "managed") {
-    return execManagedBox(config, command, timeoutMs, env);
-  }
-  const seccompFd = config.security.seccomp ? openSync(ensureSeccompFile(config.name, config), "r") : undefined;
-  const args = buildBwrapArgs(config, command, seccompFd !== undefined ? 3 : undefined);
+  const hadDesktop = Boolean(getActiveDesktop(config.name));
+  if (!hadDesktop) await prepareDesktopHost(config.name, config);
   try {
-    return await runCollect(
-      "bwrap",
-      args,
-      { ...process.env, ...env } as Record<string, string>,
-      timeoutMs,
-      seccompFd !== undefined ? [seccompFd] : [],
-    );
+    if (config.network.mode === "managed") {
+      return await execManagedBox(config, command, timeoutMs, env);
+    }
+    const seccompFd = config.security.seccomp ? openSync(ensureSeccompFile(config.name, config), "r") : undefined;
+    const args = buildBwrapArgs(config, command, seccompFd !== undefined ? 3 : undefined);
+    try {
+      return await runCollect(
+        "bwrap",
+        args,
+        { ...process.env, ...env } as Record<string, string>,
+        timeoutMs,
+        seccompFd !== undefined ? [seccompFd] : [],
+      );
+    } finally {
+      if (seccompFd !== undefined) closeSync(seccompFd);
+    }
   } finally {
-    if (seccompFd !== undefined) closeSync(seccompFd);
+    if (!hadDesktop) cleanupDesktopHost(config.name);
   }
 }
 
@@ -1908,6 +1956,32 @@ function sandboxInnerCommand(config: BoxConfig, command: string): string[] {
     "--",
     ...commandPart,
   ];
+}
+
+export function buildRunningBoxCommand(
+  config: BoxConfig,
+  rootPid: number,
+  command: string,
+): { target: number; args: string[]; env: Record<string, string> } | null {
+  const target = findDescendantPid(rootPid);
+  if (!target) return null;
+  const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath();
+  const inner = sandboxInnerCommand(config, command);
+  const args = [
+    "-t",
+    String(target),
+    "-U",
+    "-m",
+    "-u",
+    "-i",
+    ...(config.network.mode === "host" ? [] : ["-n"]),
+    "-p",
+    "--preserve-credentials",
+    `--wd=${cwd}`,
+    "--",
+    ...inner,
+  ];
+  return { target, args, env: boxEnv(config, undefined, readRuntime(config.name).netProxyUrl) };
 }
 
 /**

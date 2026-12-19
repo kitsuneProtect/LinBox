@@ -70,6 +70,9 @@ export interface NetworkConfig {
   incoming: "deny" | "allow";
 }
 
+export type AudioPolicy = "full" | "pulse";
+export type ClipboardPolicy = "host" | "private" | "none";
+
 export interface GuiConfig {
   /** Bind display and audio sockets into the sandbox */
   enabled: boolean;
@@ -78,8 +81,68 @@ export interface GuiConfig {
   audio: boolean;
   /** Bind /dev/dri render nodes (hardware acceleration; weakens isolation) */
   gpu: boolean;
-  /** Bind the session D-Bus socket (portals, notifications, settings; shares the session bus) */
+  /** Bind the session D-Bus socket (portals, notifications, settings) */
   dbus: boolean;
+  /** Filter the session bus through the allow-list D-Bus proxy (default true) */
+  dbusFilter: boolean;
+  /** Extra allowed D-Bus bus-name patterns (exact or trailing *) */
+  dbusAllow: string[];
+  /** Denied D-Bus bus-name patterns (override allow; secrets/keyring are always denied in filtered mode) */
+  dbusDeny: string[];
+  /** Audio socket policy: full = PipeWire + Pulse; pulse = PulseAudio socket only (no PipeWire capture/device access) */
+  audioPolicy: AudioPolicy;
+  /** Clipboard isolation: host (direct host Wayland clipboard), private (nested compositor local), none */
+  clipboard: ClipboardPolicy;
+  /** Run Wayland clients through a nested wlroots compositor (hides host screencopy/data-control/virtual-keyboard protocols) */
+  nestedWayland: boolean;
+  /** Desktop protection: blocks screenshots/keylogging (forces nested Wayland, disables X11, filtered D-Bus, Pulse-only audio, private clipboard) */
+  protect: boolean;
+}
+
+export type GuiInput = Partial<GuiConfig>;
+
+export interface EventFilter {
+  name?: string;
+  tab?: "log" | "files" | "net";
+  lines?: number;
+  intervalMs?: number;
+}
+
+export interface PreviewEventData {
+  name?: string;
+  tab?: "log" | "files" | "net";
+  content?: string;
+  path?: string;
+  changes?: ChangeEntry[];
+  totalSize?: number;
+  activities?: FileActivity[];
+  auditAvailable?: boolean;
+  traceEnabled?: boolean;
+  connections?: ConnectionEntry[];
+  traced?: ConnectionEntry[];
+  running?: boolean;
+  error?: string;
+}
+
+export interface TickEvent {
+  boxes: BoxInfo[];
+  processes: Record<string, ProcessNode[]>;
+  preview?: PreviewEventData;
+  ts: number;
+}
+
+export interface PtyOpenResult {
+  id: string;
+  pid: number;
+  cols: number;
+  rows: number;
+}
+
+export interface PtyEvent {
+  type: "snapshot" | "data" | "exit";
+  data?: string;
+  exitCode?: number | null;
+  signal?: string | null;
 }
 
 export type SeccompMode = "deny" | "allowlist";
@@ -503,6 +566,29 @@ export function defaultCommand(): string {
   return "/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'";
 }
 
+export function normalizeGuiConfig(input?: GuiInput | null): GuiConfig {
+  const raw = input ?? {};
+  const list = (values: unknown): string[] =>
+    (Array.isArray(values) ? values : [])
+      .map((v) => String(v).trim())
+      .filter(Boolean);
+  return {
+    enabled: raw.enabled ?? true,
+    wayland: raw.wayland ?? true,
+    x11: raw.x11 ?? true,
+    audio: raw.audio ?? true,
+    gpu: raw.gpu ?? true,
+    dbus: raw.dbus ?? true,
+    dbusFilter: raw.dbusFilter ?? true,
+    dbusAllow: list(raw.dbusAllow),
+    dbusDeny: list(raw.dbusDeny),
+    audioPolicy: raw.audioPolicy === "pulse" ? "pulse" : "full",
+    clipboard: raw.clipboard === "private" || raw.clipboard === "none" ? raw.clipboard : "host",
+    nestedWayland: raw.nestedWayland ?? false,
+    protect: raw.protect ?? false,
+  };
+}
+
 export function normalizeDnsConfig(input?: Partial<NetworkDnsConfig> | null): NetworkDnsConfig {
   const allow = (input?.allow ?? []).map((s) => String(s).trim()).filter(Boolean);
   const deny = (input?.deny ?? []).map((s) => String(s).trim()).filter(Boolean);
@@ -698,14 +784,7 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
       staticMac: input.staticMac,
       incoming: input.incoming,
     }),
-    gui: {
-      enabled: input.gui?.enabled ?? true,
-      wayland: input.gui?.wayland ?? true,
-      x11: input.gui?.x11 ?? true,
-      audio: input.gui?.audio ?? true,
-      gpu: input.gui?.gpu ?? true,
-      dbus: input.gui?.dbus ?? true,
-    },
+    gui: normalizeGuiConfig(input.gui),
     security: normalizeSecurityConfig(input.security),
     privacy: normalizePrivacyConfig(input.privacy),
     encryption: normalizeEncryptionConfig(input.encryption),
@@ -733,7 +812,7 @@ export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
       ...rawNet,
       mode: legacyNetMode,
     }),
-    gui: { ...defaults.gui, ...(config.gui ?? {}) },
+    gui: normalizeGuiConfig({ ...defaults.gui, ...(config.gui ?? {}) }),
     security: normalizeSecurityConfig({ ...defaults.security, ...(config.security ?? {}) }),
     privacy: normalizePrivacyConfig(config.privacy ?? defaults.privacy),
     encryption: normalizeEncryptionConfig(config.encryption ?? defaults.encryption),

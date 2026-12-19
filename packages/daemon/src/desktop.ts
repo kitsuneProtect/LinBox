@@ -1,0 +1,389 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import type { AudioPolicy, BoxConfig, ClipboardPolicy } from "@sandbox/shared";
+import { boxPaths } from "./paths";
+import { RpcError } from "./store";
+
+export interface DesktopHost {
+  name: string;
+  dir: string;
+  runtimeDir: string | null;
+  protect: boolean;
+  effectiveX11: boolean;
+  audioPolicy: AudioPolicy;
+  clipboard: ClipboardPolicy;
+  wayland?: {
+    nested: boolean;
+    displayName: string;
+    sourcePath: string;
+    insidePath: string;
+    pid?: number;
+  };
+  dbus?: {
+    filtered: boolean;
+    address: string;
+    sourcePath: string;
+    insidePath: string;
+    pid?: number;
+  };
+  host: {
+    runtimeDir: string | null;
+    wayland: { name: string; path: string } | null;
+    x11Dir: string | null;
+    display: string | null;
+    xauthority: string | null;
+    pipewire: string | null;
+    pipewireLock: string | null;
+    pulseNative: string | null;
+    dbus: { address: string; path: string } | null;
+  };
+  cleanup(): void;
+}
+
+interface HostDesktopInfo {
+  runtimeDir: string | null;
+  wayland: { name: string; path: string } | null;
+  x11Dir: string | null;
+  display: string | null;
+  xauthority: string | null;
+  pipewire: string | null;
+  pipewireLock: string | null;
+  pulseNative: string | null;
+  dbus: { address: string; path: string } | null;
+}
+
+const activeHosts = new Map<string, DesktopHost>();
+
+function isSocketFile(file: string): boolean {
+  try {
+    return statSync(file).isSocket();
+  } catch {
+    return false;
+  }
+}
+
+function detectHostDesktop(): HostDesktopInfo {
+  const runtimeDir =
+    process.env.XDG_RUNTIME_DIR && existsSync(process.env.XDG_RUNTIME_DIR) ? process.env.XDG_RUNTIME_DIR : null;
+  let wayland: { name: string; path: string } | null = null;
+  if (runtimeDir) {
+    const candidates: string[] = [];
+    if (process.env.WAYLAND_DISPLAY) candidates.push(process.env.WAYLAND_DISPLAY);
+    try {
+      for (const f of readdirSync(runtimeDir)) {
+        if (/^wayland-[0-9]+$/.test(f)) candidates.push(f);
+      }
+    } catch {
+      /* ignore */
+    }
+    for (const name of candidates) {
+      const full = name.startsWith("/") ? name : path.join(runtimeDir, name);
+      if (isSocketFile(full)) {
+        wayland = { name, path: full };
+        break;
+      }
+    }
+  }
+  const display = process.env.DISPLAY || null;
+  const x11Dir = display && existsSync("/tmp/.X11-unix") ? "/tmp/.X11-unix" : null;
+  let xauthority: string | null = null;
+  const home = process.env.HOME || "/home";
+  for (const candidate of [process.env.XAUTHORITY, path.join(home, ".Xauthority")]) {
+    if (candidate && existsSync(candidate)) {
+      xauthority = candidate;
+      break;
+    }
+  }
+  const pipewire =
+    runtimeDir && isSocketFile(path.join(runtimeDir, "pipewire-0")) ? path.join(runtimeDir, "pipewire-0") : null;
+  const pipewireLock =
+    runtimeDir && existsSync(path.join(runtimeDir, "pipewire-0.lock")) ? path.join(runtimeDir, "pipewire-0.lock") : null;
+  const pulseNative =
+    runtimeDir && isSocketFile(path.join(runtimeDir, "pulse", "native")) ? path.join(runtimeDir, "pulse", "native") : null;
+  let dbus: { address: string; path: string } | null = null;
+  const busAddress = process.env.DBUS_SESSION_BUS_ADDRESS || "";
+  const busMatch = /^unix:path=([^,;]+)/.exec(busAddress);
+  const busPath = busMatch ? busMatch[1] : runtimeDir ? path.join(runtimeDir, "bus") : null;
+  if (busPath && isSocketFile(busPath)) {
+    dbus = {
+      address: busAddress && busMatch ? busAddress : `unix:path=${busPath}`,
+      path: busPath,
+    };
+  }
+  return { runtimeDir, wayland, x11Dir, display, xauthority, pipewire, pipewireLock, pulseNative, dbus };
+}
+
+function ensureDir(dir: string): void {
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+}
+
+function pkgConfigFlags(pkg: string): string[] {
+  const res = spawnSync("pkg-config", ["--cflags", "--libs", pkg], { encoding: "utf8" });
+  if (res.status !== 0) return [];
+  return (res.stdout || "").trim().split(/\s+/).filter(Boolean);
+}
+
+function ensureNativeBin(sourceName: string, binName: string, extraArgs: string[], pkg?: string): string | null {
+  const src = fileURLToPath(new URL(`../native/${sourceName}`, import.meta.url));
+  const bin = fileURLToPath(new URL(`../bin/${binName}`, import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const pkgArgs = pkg ? pkgConfigFlags(pkg) : [];
+      if (pkg && pkgArgs.length === 0) return null;
+      const res = spawnSync("gcc", [...extraArgs, "-o", bin, src, ...pkgArgs], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+export function ensureWaylandCompBin(): string | null {
+  return ensureNativeBin("sandbox-wayland-comp.c", "sandbox-wayland-comp", ["-O2", "-DWLR_USE_UNSTABLE"], "wlroots-0.20 wayland-server wayland-client xkbcommon");
+}
+
+export function ensureDbusProxyBin(): string | null {
+  return ensureNativeBin("sandbox-dbusproxy.c", "sandbox-dbusproxy", ["-O2"], "dbus-1");
+}
+
+async function waitForSocket(file: string, timeoutMs: number, child?: ChildProcess): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (isSocketFile(file)) return true;
+    if (child && child.exitCode !== null) return false;
+    await Bun.sleep(25);
+  }
+  return isSocketFile(file);
+}
+
+function killPid(pid?: number): void {
+  if (!pid) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const timer = setTimeout(() => {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* ignore */
+    }
+  }, 400);
+  try {
+    (timer as unknown as { unref?: () => void }).unref?.();
+  } catch {
+    /* ignore */
+  }
+}
+
+function tailFile(file: string, lines = 6): string {
+  try {
+    return readFileSync(file, "utf8").trim().split("\n").slice(-lines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+export function getActiveDesktop(name: string): DesktopHost | undefined {
+  return activeHosts.get(name);
+}
+
+export function effectiveGuiPolicy(gui: BoxConfig["gui"]): {
+  protect: boolean;
+  clipboard: ClipboardPolicy;
+  audioPolicy: AudioPolicy;
+  dbusFilter: boolean;
+  nestedWayland: boolean;
+  x11: boolean;
+} {
+  // Each feature is controlled by its own toggle. "protect" only enables the extra
+  // screenshot/keylogging portal denies in the D-Bus proxy; the TUI/CLI apply a preset
+  // of the individual toggles when it is switched on, but the user can override any of them.
+  const protect = Boolean(gui.protect);
+  const nestedWayland = Boolean(gui.wayland && (gui.nestedWayland || gui.clipboard !== "host"));
+  const clipboard: ClipboardPolicy = nestedWayland && gui.clipboard === "host" ? "private" : gui.clipboard;
+  const audioPolicy: AudioPolicy = gui.audioPolicy === "pulse" ? "pulse" : "full";
+  const dbusFilter = Boolean(gui.dbusFilter);
+  const x11 = Boolean(gui.x11);
+  return { protect, clipboard, audioPolicy, dbusFilter, nestedWayland, x11 };
+}
+
+export async function prepareDesktopHost(name: string, config: BoxConfig): Promise<DesktopHost> {
+  const existing = activeHosts.get(name);
+  if (existing) return existing;
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  ensureDir(p.root);
+  const dir = path.join(p.root, "desktop");
+  ensureDir(dir);
+  const host = detectHostDesktop();
+  const policy = effectiveGuiPolicy(config.gui);
+  const gui = config.gui;
+  const desktop: DesktopHost = {
+    name,
+    dir,
+    runtimeDir: host.runtimeDir,
+    protect: policy.protect,
+    effectiveX11: Boolean(gui.enabled && policy.x11),
+    audioPolicy: policy.audioPolicy,
+    clipboard: policy.clipboard,
+    host,
+    cleanup: () => {},
+  };
+  const pids: number[] = [];
+  const cleanup = () => {
+    for (const pid of pids) killPid(pid);
+    activeHosts.delete(name);
+  };
+  desktop.cleanup = cleanup;
+  try {
+    if (gui.enabled && gui.wayland && host.wayland) {
+      if (policy.nestedWayland) {
+        const bin = ensureWaylandCompBin();
+        if (!bin) {
+          throw new RpcError(
+            "DESKTOP_START_FAILED",
+            "Failed to build nested Wayland compositor (install wlroots 0.20 headers/libs and gcc)",
+          );
+        }
+        const sourcePath = path.join(dir, "wayland.sock");
+        try {
+          unlinkSync(sourcePath);
+        } catch {
+          /* ignore */
+        }
+        const displayName = `sandbox-wayland-${name}`;
+        const insideRuntimeDir = host.runtimeDir || `/tmp/sandbox-runtime-${process.getuid?.() ?? 0}`;
+        const insidePath = path.join(insideRuntimeDir, displayName);
+        const logPath = path.join(dir, "wayland-comp.log");
+        const logFd = openSync(logPath, "a");
+        let child: ChildProcess;
+        try {
+          child = spawn(
+            bin,
+            [
+              "--socket",
+              sourcePath,
+              "--width",
+              "1024",
+              "--height",
+              "720",
+              "--clipboard",
+              policy.clipboard === "none" ? "none" : "private",
+            ],
+            {
+              env: { ...process.env, WLR_BACKENDS: "wayland" },
+              stdio: ["ignore", logFd, logFd],
+            },
+          );
+        } finally {
+          closeSync(logFd);
+        }
+        if (!child.pid) {
+          throw new RpcError("DESKTOP_START_FAILED", "Failed to spawn nested Wayland compositor");
+        }
+        pids.push(child.pid);
+        const ok = await waitForSocket(sourcePath, 4000, child);
+        if (!ok) {
+          const tail = tailFile(logPath);
+          throw new RpcError(
+            "DESKTOP_START_FAILED",
+            `Nested Wayland compositor failed to start${tail ? `: ${tail}` : ""}`,
+          );
+        }
+        desktop.wayland = {
+          nested: true,
+          displayName,
+          sourcePath,
+          insidePath,
+          pid: child.pid,
+        };
+      } else {
+        desktop.wayland = {
+          nested: false,
+          displayName: host.wayland.name,
+          sourcePath: host.wayland.path,
+          insidePath: host.wayland.path,
+        };
+      }
+    }
+    if (gui.enabled && gui.dbus && host.dbus) {
+      if (policy.dbusFilter) {
+        const bin = ensureDbusProxyBin();
+        if (!bin) {
+          throw new RpcError(
+            "DESKTOP_START_FAILED",
+            "Failed to build filtering D-Bus proxy (install libdbus headers and gcc)",
+          );
+        }
+        const sourcePath = path.join(dir, "dbus.sock");
+        try {
+          unlinkSync(sourcePath);
+        } catch {
+          /* ignore */
+        }
+        const insideRuntimeDir = host.runtimeDir || `/tmp/sandbox-runtime-${process.getuid?.() ?? 0}`;
+        const insidePath = path.join(insideRuntimeDir, "sandbox-dbus");
+        const logPath = path.join(dir, "dbus-proxy.log");
+        const args = ["--listen", sourcePath, "--bus", host.dbus.address, "--log", logPath];
+        if (policy.protect) args.push("--protect");
+        for (const pat of gui.dbusAllow) args.push("--allow", pat);
+        for (const pat of gui.dbusDeny) args.push("--deny", pat);
+        const logFd = openSync(logPath, "a");
+        let child: ChildProcess;
+        try {
+          child = spawn(bin, args, { stdio: ["ignore", logFd, logFd] });
+        } finally {
+          closeSync(logFd);
+        }
+        if (!child.pid) {
+          throw new RpcError("DESKTOP_START_FAILED", "Failed to spawn D-Bus filtering proxy");
+        }
+        pids.push(child.pid);
+        const ok = await waitForSocket(sourcePath, 3000, child);
+        if (!ok) {
+          const tail = tailFile(logPath);
+          throw new RpcError("DESKTOP_START_FAILED", `D-Bus proxy failed to start${tail ? `: ${tail}` : ""}`);
+        }
+        desktop.dbus = {
+          filtered: true,
+          address: `unix:path=${insidePath}`,
+          sourcePath,
+          insidePath,
+          pid: child.pid,
+        };
+      } else {
+        desktop.dbus = {
+          filtered: false,
+          address: host.dbus.address,
+          sourcePath: host.dbus.path,
+          insidePath: host.dbus.path,
+        };
+      }
+    }
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  activeHosts.set(name, desktop);
+  return desktop;
+}
+
+export function cleanupDesktopHost(name: string): void {
+  const host = activeHosts.get(name);
+  if (!host) return;
+  try {
+    host.cleanup();
+  } catch {
+    activeHosts.delete(name);
+  }
+}
+
+export function cleanupAllDesktopHosts(): void {
+  for (const name of [...activeHosts.keys()]) cleanupDesktopHost(name);
+}

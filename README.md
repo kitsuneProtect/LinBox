@@ -2,7 +2,7 @@
 
 Linux-native process isolation manager with an OpenCode-style TUI.
 
-**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, encrypted containers (password, lock/unlock, master-key backup, auto-lock), full/incremental/native btrfs+zfs and encrypted snapshots, `.box` images, RAM-disk data paths, secure erase, CLI and TUI.
+**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, encrypted containers (password, lock/unlock, master-key backup, auto-lock), full/incremental/native btrfs+zfs and encrypted snapshots, `.box` images, RAM-disk data paths, secure erase, filtering D-Bus proxy, desktop protection with nested Wayland compositor, clipboard isolation, RPC event stream, built-in PTY terminal, CLI and TUI.
 
 ## Architecture
 
@@ -44,7 +44,10 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
   (`node:crypto`); no `gocryptfs`/`openssl` binary is required.
 - **gcc** and libc headers — build the native helpers automatically on first use:
   LD_PRELOAD audit/trace shim (`sandbox-audit.c`), `sandbox-launcher` (Landlock + RLIMIT),
-  `sandbox-transproxy` (transparent TCP/UDP proxy) and `sandbox-nethelper` (optional veth backend).
+  `sandbox-transproxy` (transparent TCP/UDP proxy), `sandbox-nethelper` (optional veth backend),
+  `sandbox-dbusproxy` (filtering D-Bus proxy) and `sandbox-wayland-comp` (nested Wayland compositor).
+- **libdbus-1 headers/libs** (`dbus` / `libdbus-1-dev`) — build `sandbox-dbusproxy`, used by default
+  when `gui.dbus = true` (`gui.dbusFilter = true`). Without it, use `--no-dbus-filter` or disable D-Bus.
 - **cgroup v2** mounted at `/sys/fs/cgroup` with delegated controllers — optional, used for
   memory / PID / CPU limits. On systemd systems the user session normally provides `app.slice`;
   without cgroup v2 boxes still run, limits are skipped.
@@ -65,6 +68,11 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
   The helper validates all arguments, only accepts `sandboxN` bridges and `sbx<hash>`/`sbxp<hash>`/
   `sbxv<hash>` names derived from the box name, and refuses to touch namespaces of other users.
   `SANDBOX_VETH_BRIDGE` overrides the bridge name (must match `sandbox[0-9]{0,2}`).
+- **wlroots 0.20 + wayland-server/client + xkbcommon headers** (`wlroots0.20 wayland wayland-protocols
+  libxkbcommon` on Arch, `libwlroots-0.20-dev libwayland-dev libxkbcommon-dev` on Debian/Ubuntu where
+  available) — build `sandbox-wayland-comp` for the nested Wayland compositor. Required when
+  `gui.nestedWayland`, `gui.protect` or `gui.clipboard != "host"` with Wayland enabled; host
+  compositor must be Wayland (Hyprland/Sway/etc.).
 - **btrfs-progs** (`btrfs`) or **ZFS** (`zfs`) — optional native snapshots
   (`snapshot create --native`). btrfs requires the box `upper` directory to be a btrfs subvolume
   and `CAP_SYS_ADMIN` (root/privileged helper); zfs requires snapshot permission on the dataset.
@@ -80,18 +88,18 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
 
    Arch Linux:
    ```sh
-   sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard
+   sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard dbus wlroots0.20 wayland-protocols libxkbcommon
    ```
 
    Debian / Ubuntu:
    ```sh
    sudo apt update
-   sudo apt install -y bubblewrap passt gcc libc6-dev util-linux tar wl-clipboard
+   sudo apt install -y bubblewrap passt gcc libc6-dev util-linux tar wl-clipboard libdbus-1-dev libwayland-dev libxkbcommon-dev
    ```
 
    Fedora:
    ```sh
-   sudo dnf install -y bubblewrap passt gcc glibc-devel util-linux tar wl-clipboard
+   sudo dnf install -y bubblewrap passt gcc glibc-devel util-linux tar wl-clipboard dbus-devel wayland-devel libxkbcommon-devel
    ```
 
    `wl-clipboard` is optional; install `xclip` instead if you use X11. Install `slirp4netns`
@@ -199,8 +207,8 @@ bun run packages/cli/src/index.ts export demo demo.box [--snapshots] [--encrypt 
 bun run packages/cli/src/index.ts import demo.box --name demo-copy [--password 'img-pw']
 ```
 
-TUI keys: `n` new (filesystem/network/GUI/hardening/proxy, RAM disk, encrypted container), `e` edit selected sandbox settings,
-`r` start (prompts for the container password when the encrypted container is locked/keyless), `s` stop, `c` run command (joins a running box via nsenter), `S` opens Snapshots & Container (create full/incremental/native/encrypted snapshots, restore, file list with Space-selection for selective recovery, delete, unlock/lock container, backup master key), `Tab`/`Shift+Tab` switches
+TUI keys: `n` new (filesystem/network/GUI/hardening/proxy, RAM disk, encrypted container, desktop protection), `e` edit selected sandbox settings,
+`r` start (prompts for the container password when the encrypted container is locked/keyless), `s` stop, `c` run command (joins a running box via nsenter), `t` opens the built-in PTY terminal in a running sandbox (`F10` or `Ctrl+]` detaches; ANSI colors, alt-screen, cursor keys, paste and `Ctrl+C` are forwarded; terminal emulator in `packages/tui/src/terminal.ts`), `S` opens Snapshots & Container (create full/incremental/native/encrypted snapshots, restore, file list with Space-selection for selective recovery, delete, unlock/lock container, backup master key), `Tab`/`Shift+Tab` switches
 the bottom preview panel between clickable `log` / `files` / `net` tabs. Sidebar shows a live
 process tree under each running sandbox (box → child processes with name and UID, nested
 recursively via `boxes.processes`). In all tabs:
@@ -208,11 +216,16 @@ recursively via `boxes.processes`). In all tabs:
 top/bottom, mouse wheel scrolls the panel; `y` copies the active tab. In `files` / `net`:
 `g` toggles table ↔ graph, `Shift+C` commits changed files to host (`files` tab). `l` opens full logs.
 Edit/new forms include network mode / net backend / proxy mode, seccomp mode (`deny`/`allowlist`),
-Landlock, `Mask secrets` and `Anti-fingerprint` toggles; advanced Landlock paths/ports, custom mask
+Landlock, `Mask secrets`, `Anti-fingerprint`, and individual desktop toggles `D-Bus filter`,
+`Nested WL`, `Clipboard` (`host`/`private`/`none`), `Pulse only`, `Protect` (preset + portal
+screenshot/input denies), plus `Seccomp` in the new form; advanced Landlock paths/ports, custom mask
 paths, per-part fingerprint toggles and cgroup limits are available via CLI flags
 (`--landlock-*`, `--mask-secrets`, `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id`,
 `--fp-passwd`, `--fp-mac`, `--fp-ip`, `--process-memory`, `--memory-high`, `--swap-max`,
 `--cpu-weight`, `--io-weight`, `--io-max`, `--cpuset-cpus`, `--cpuset-mems`).
+The TUI receives live data from the daemon **event stream** (`events.subscribe`/`events.setFilter`
+pushing `tick` notifications with boxes, process trees and the active preview) — there is no
+polling timer in the TUI; on disconnect it reconnects automatically.
 `net` table shows live connections + trace events; graph is app → endpoint boxes with labelled
 edges and shared endpoints. `files` table shows changes or trace activities; graph is provenance
 `process chain → file` (create/modify/delete/rename/read/exec, shared files, parent→child chain).
@@ -267,6 +280,9 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
     --ports 8080:80 --proxy socks5://127.0.0.1:9050 --proxy-mode transparent
   bun run packages/cli/src/index.ts create legacy --net --net-backend slirp4netns
   bun run packages/cli/src/index.ts create routed --net --net-backend veth
+  bun run packages/cli/src/index.ts create secured --protect   # nested Wayland, no X11, filtered D-Bus, pulse audio, private clipboard
+  bun run packages/cli/src/index.ts update secured --clipboard private --audio-policy pulse
+  bun run packages/cli/src/index.ts update secured --dbus-allow org.example.App --dbus-deny org.example.Bad
   bun run packages/cli/src/index.ts network web          # mode/backend, identity, proxy, DNS stats, nft
   bun run packages/cli/src/index.ts network web --reset  # reset cached DNS statistics
   ```
@@ -274,6 +290,14 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
   restarts), include `cacheHits`/`cacheMisses` from the TTL-aware DNS response cache (512 entries,
   TTL capped at 1h, negative cache 30s), and can be reset via `sandbox network <name> --reset`
   (RPC `boxes.resetDnsStats`).
+- RPC event stream (`events.subscribe` + `events.setFilter`, notifications `{event:"tick", data:{boxes, processes, preview, ts}}`):
+  the TUI receives boxes, process trees and active preview (log/files/net) pushed by the daemon;
+  no client-side polling interval. `openEventStream()` in `packages/client`.
+- Built-in PTY terminal: `pty.open` (running box, nsenter into its namespaces + `Bun.Terminal` PTY),
+  `pty.write`, `pty.resize`, `pty.close`; notifications `{event:"pty", type:"snapshot"|"data"|"exit"}`.
+  TUI key `t`; the emulator supports SGR colors (16/256/truecolor), cursor movement, erase/insert/
+  delete, scroll regions, alternate screen, DSR replies and UTF-8 output. Shell = `$SHELL` from
+  `config.env` or `/bin/bash`/`/bin/sh`; the box must be running (press `r` first).
 - logs: `log.txt`, `audit.log` and `trace.log` are rotated by size on box start/stop/exit
   (`log.txt.1`, `audit.log.1`, ...); `daemon.log` is rotated when the daemon is (re)started.
   Configure with `SANDBOX_LOG_MAX_MB` (default `10`) and `SANDBOX_LOG_KEEP` (default `3`;
@@ -282,8 +306,49 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
   and `dbus` toggles (`true`/`false` in TUI create/edit forms and CLI `--wayland/--no-wayland`,
   `--x11/--no-x11`, `--audio/--no-audio`, `--gpu/--no-gpu`, `--dbus/--no-dbus`). Only selected
   sockets are bound: Wayland socket, `/tmp/.X11-unix`, PipeWire/Pulse, `/dev/dri/renderD*`,
-  session D-Bus socket. X11 breaks isolation between X clients and the session bus is shared with
-  the host — disable them for untrusted apps.
+  session D-Bus socket.
+  - **Filtering D-Bus proxy** (`gui.dbusFilter`, default `true`; `--dbus-filter/--no-dbus-filter`):
+    `sandbox-dbusproxy` listens on a per-box socket (`<box>/desktop/dbus.sock`, bound inside as
+    `$XDG_RUNTIME_DIR/sandbox-dbus`) and relays each client over its own upstream connection to
+    the real session bus, so unique names and normal D-Bus semantics work. Default allow-list:
+    `org.freedesktop.DBus`, `org.freedesktop.portal.*`, `org.freedesktop.Notifications`,
+    `org.freedesktop.FileManager1`, `org.freedesktop.ScreenSaver`,
+    `org.kde.StatusNotifierWatcher`/`StatusNotifierItem-*`; extra names via `--dbus-allow` /
+    `gui.dbusAllow`, explicit denies via `--dbus-deny` / `gui.dbusDeny`. Always denied in filtered
+    mode: `org.freedesktop.secrets*`, `org.gnome.keyring*`, `org.kde.kwalletd*`,
+    `org.freedesktop.impl.portal.*` and secret interfaces (`org.freedesktop.portal.Secret`,
+    `org.freedesktop.Secret`, `org.kde.KWallet`, `org.gnome.keyring`); denied calls get
+    `org.freedesktop.DBus.Error.AccessDenied`. Denials are logged to `<box>/desktop/dbus-proxy.log`.
+    `--no-dbus-filter` binds the full session bus directly (old behavior).
+  - **Audio policy** (`gui.audioPolicy` = `full|pulse`, `--audio-policy`): `full` binds PipeWire +
+    Pulse sockets (existing behavior); `pulse` binds only `$XDG_RUNTIME_DIR/pulse/native` and sets
+    `PULSE_SERVER`, so PipeWire screen-capture/device access is unavailable while audio still works.
+  - **Nested Wayland compositor & screenshot/keylogging protection** (`gui.nestedWayland`,
+    `--nested-wayland`; `gui.protect`, `--protect`): `sandbox-wayland-comp` (wlroots 0.20) is a
+    private nested compositor exposing only safe globals (`wl_compositor`, `wl_subcompositor`,
+    `xdg_wm_base`, `wl_seat`, `wl_output`, `wl_shm`, optional `wl_data_device_manager`); there is
+    no `wlr-screencopy`, `ext-image-copy-capture`, `wlr-data-control`, `zwp-virtual-keyboard`,
+    input-capture or foreign-toplevel protocol. Clients connect to
+    `WAYLAND_DISPLAY=sandbox-wayland-<name>` under the private `$XDG_RUNTIME_DIR`.
+  - **Desktop protection toggle** (`gui.protect`, TUI `Protect`, CLI `--protect`): enables extra
+    screenshot/keylogging portal denies in the filtered D-Bus proxy (`ScreenCast`, `Screenshot`,
+    `RemoteDesktop`, `InputCapture`, `GlobalShortcuts`, `Camera`, `Location`). In the TUI toggling
+    `Protect` on applies a preset to the individual rows (`Nested WL` on, `Clipboard` private,
+    `Pulse only` on, `D-Bus filter` on, `X11` off), but every row can then be changed independently
+    before saving. CLI `--protect` applies the same preset unless explicitly overridden
+    (`--x11`, `--clipboard host`, `--audio-policy full`, `--no-dbus-filter`,
+    `--no-nested-wayland`). At runtime `protect` only adds the portal denies; all other features
+    follow their own fields. GPU render nodes remain available for rendering (`--no-gpu` disables
+    them). Limitations: the nested window is still visible to the host compositor; X11 is
+    inherently keylogging/screenshot-capable — turn it off for protection.
+  - **Clipboard isolation** (`gui.clipboard` = `host|private|none`, `--clipboard`): `host` keeps
+    the direct host Wayland socket (shared host clipboard, default compatibility mode); `private`
+    and `none` use the nested compositor — `private` provides an in-sandbox clipboard shared only
+    between sandbox clients (`wl-copy`/`wl-paste` work inside the box, host clipboard is untouched),
+    `none` does not advertise `wl_data_device_manager` at all. With the nested compositor,
+    clipboard is never bridged to the host (even if `nestedWayland` is on while `clipboard=host`,
+    the effective Wayland clipboard is private). X11 is an independent toggle: if X11 is enabled it
+    still shares the host X11 clipboard/selection, so disable X11 for complete clipboard isolation.
 - hardening: seccomp-bpf filter with two modes — `seccompMode: "deny"` (default deny-list:
   bpf, perf_event_open, mount, setns, io_uring, keyctl, ...) and `seccompMode: "allowlist"`
   (only explicitly allowed syscalls, everything else returns EPERM; for untrusted code);
@@ -356,11 +421,13 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 ## Storage
 
 - configs: `~/.config/sandbox/boxes/<name>.json`
-- state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,audit.log,trace.log,dns-stats.json,netns.json,runtime.json,snapshots,container,seccomp.bpf,landlock.conf,machine-id,passwd,group,hostname,mask-empty}`
+- state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,audit.log,trace.log,dns-stats.json,netns.json,runtime.json,snapshots,container,desktop,seccomp.bpf,landlock.conf,machine-id,passwd,group,hostname,mask-empty}`
   - `snapshots/` holds `*.tar.gz`, `*.tar.gz.enc`, `*.json` metadata, `.incremental.snar` chain state
     and native `*.btrfs` snapshot directories;
   - `container/` holds `header.json` (KDF params + wrapped master key), `state.json`,
     `data.enc` (locked upper) and optional `master-key.backup`;
+  - `desktop/` holds per-run `wayland.sock` (nested compositor), `dbus.sock` (filtering proxy),
+    `wayland-comp.log` and `dbus-proxy.log` (sockets removed on stop);
   - with `ramDisk: true` the same layout lives under `/dev/shm/sandbox-<uid>/boxes/<name>/`;
   (rotated logs keep `.1`..`.N`; `slirp4netns` API sockets live under `/tmp/sandbox-net-<uid>/`)
   (shown as `data path` in TUI; override per box with `--data-dir <path>` / `Data dir` field; changing it

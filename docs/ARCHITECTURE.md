@@ -48,6 +48,12 @@ Long-running per-user daemon listening on a Unix socket
 | `snapshots.restore` | `{name, id, paths?, password?}` | `{restored, id, paths?}` — full or selective (upper-relative paths) |
 | `snapshots.listFiles` | `{name, id, password?}` | `SnapshotFileEntry[]` — materialized file tree for selective recovery |
 | `snapshots.delete` | `{name, id}` | `{deleted}` — refuses to delete a parent with incremental children |
+| `events.subscribe` | `{name?, tab?, lines?, intervalMs?}` | `{subscribed:true}` then server-pushed notifications `{event:"tick", data:{boxes, processes, preview, ts}}` until socket closes |
+| `events.setFilter` | `{name?, tab?, lines?, intervalMs?}` | `{updated:true}` — updates the subscription filter and triggers an immediate tick |
+| `pty.open` | `{name, command?, cols?, rows?}` | `{id, pid, cols, rows}` — opens a PTY shell inside a running box; same connection receives `{event:"pty", type:"snapshot"\|"data"\|"exit"}` |
+| `pty.write` | `{id, data}` | `{ok:true}` — writes raw input to the PTY |
+| `pty.resize` | `{id, cols, rows}` | `{ok:true}` — resizes the PTY (TIOCSWINSZ) |
+| `pty.close` | `{id}` | `{ok:true}` — closes the PTY session and terminates the shell |
 
 The daemon treats all RPC input as untrusted: box names are validated, paths are only
 accepted from the trusted user-owned config, and the socket lives in a `0700` runtime dir
@@ -155,6 +161,51 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
     fingerprinting is enabled (netlink still exposes the managed netns identity). MAC/IP values
     come from `deriveNetworkIdentity` (derived or static) in managed mode; in host mode the
     kernel shares the host netns, so MAC/IP spoofing is not possible (documented limitation).
+- Desktop isolation (`packages/daemon/src/desktop.ts`, native `sandbox-dbusproxy.c`,
+  `sandbox-wayland-comp.c`): prepared per box start (and per one-shot `execBox`) before
+  `buildBwrapArgs`, cleaned on stop/exit/failure; sockets live in `<box>/desktop/` and are bound
+  into the box's private `$XDG_RUNTIME_DIR`.
+  - Policy resolution (`effectiveGuiPolicy`): each toggle is honored independently — `x11`,
+    `dbusFilter`, `audioPolicy`, `nestedWayland`; `clipboard != "host"` (or `nestedWayland`)
+    requires the nested compositor, and a nested compositor with `clipboard="host"` effectively
+    uses a private clipboard (no host bridge). `protect` only enables the extra D-Bus portal
+    denies; the TUI/CLI apply a preset of the individual fields when `protect` is switched on
+    (TUI: Nested WL on, Clipboard private, Pulse only on, D-Bus filter on, X11 off; CLI
+    `--protect` same unless overridden by explicit flags). `dbusFilter` defaults true.
+  - `sandbox-dbusproxy.c` (libdbus-1): Unix socket server implementing D-Bus SASL EXTERNAL auth
+    (handles `AUTH` → `REJECTED EXTERNAL`, `AUTH EXTERNAL` → `DATA`/`OK`, `BEGIN`); each client
+    connection opens a private upstream connection to the real bus with its own auth, so the
+    client's `Hello` is forwarded and the upstream unique name is what the client sees. Frames are
+    parsed with `dbus_message_demarshal` (header padded to 8-byte boundary + body) and relayed
+    verbatim; method calls are filtered by destination bus name (default allow-list + extra
+    `--allow`/`--deny` patterns) and interface deny-list (secrets/keyring/portal backend always;
+    with `--protect` also ScreenCast, Screenshot, RemoteDesktop, InputCapture, GlobalShortcuts,
+    Camera, Location). Denied calls get a synthesized `AccessDenied` error; denials are appended to
+    `desktop/dbus-proxy.log`.
+  - `sandbox-wayland-comp.c` (wlroots 0.20, compiled with `-DWLR_USE_UNSTABLE`): nested Wayland
+    compositor using the Wayland backend; creates only `wl_compositor`, `wl_subcompositor`,
+    `xdg_wm_base`, `wl_seat` (keyboard/pointer forwarding), `wl_output`, `wl_shm`/dmabuf and
+    optional `wl_data_device_manager` (private clipboard; `--clipboard none` omits it). Clipboard
+    selection requests are accepted via `seat.events.request_set_selection` and stay local to the
+    nested compositor; no host clipboard bridge and no screencopy/data-control/virtual-keyboard/
+    input-capture/foreign-toplevel globals are created. Socket path is explicit (`--socket`).
+  - Audio: `audioPolicy = "full"` binds PipeWire + Pulse sockets; `"pulse"` binds only
+    `pulse/native` and sets `PULSE_SERVER`. `boxEnv`/`buildBwrapArgs` consult the active
+    `DesktopHost` map (`getActiveDesktop`) so `nsenter` commands use the same WAYLAND_DISPLAY/
+    DBUS_SESSION_BUS_ADDRESS/XDG_RUNTIME_DIR.
+- Event stream (`packages/daemon/src/events.ts`): `createEventSubscription(send, filter)` runs a
+  server-side timer (default 700ms, clamp 250..5000ms; unref'ed) plus immediate ticks on
+  subscribe/setFilter, computing `boxes.list`, process trees for running boxes, and preview data
+  for the filtered box/tab (`log` → logs tail, `files` → changes + fileGraph, `net` → live
+  connections + trace). Server keeps one subscription per client socket; notifications are NDJSON
+  lines without `id`. Client `openEventStream` handles subscribe response + tick notifications;
+  TUI reconnects after 1s on close/error and sends `events.setFilter` when selection/tab changes.
+- PTY (`packages/daemon/src/pty.ts`): uses Bun's native `Bun.Terminal` + `Bun.spawn(..., {terminal})`.
+  `pty.open` requires a running box, builds the same `nsenter` + sandbox inner command as
+  `execInRunningBox` (`buildRunningBoxCommand`), joins the box cgroup, and streams decoded UTF-8
+  chunks as `{event:"pty", type:"data"}` (200KB replay buffer for late attach; snapshot on attach;
+  exit event from `proc.exited`). Closing the client socket closes all PTY sessions opened on it
+  (SIGHUP then SIGKILL fallback); stopping the box kills the nsenter process via cgroup.
 - Storage & encryption:
   - `crypto.ts`: SBXENC1 streaming file format (`magic | 4-byte header length | JSON header | iv(12) |
     ciphertext | tag(16)`, AES-256-GCM with header as AAD); scrypt KDF (N=32768, r=8, p=1,
@@ -206,7 +257,10 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
 ### Client (packages/client)
 
 NDJSON JSON-RPC over Unix socket with timeouts, plus `ensureDaemon()` which spawns
-`sandboxd` detached and waits for `ping`.
+`sandboxd` detached and waits for `ping`. `openEventStream(handlers, filter)` opens a persistent
+socket for `events.subscribe`/`events.setFilter` and dispatches `tick` events with reconnect handled
+by the caller; `openPtyStream(name, opts, onEvent)` opens a dedicated socket for `pty.open` and
+returns `write`/`resize`/`close` methods while delivering snapshot/data/exit events.
 
 ### CLI (packages/cli)
 
@@ -214,7 +268,9 @@ NDJSON JSON-RPC over Unix socket with timeouts, plus `ensureDaemon()` which spaw
 `create`/`update` accept `--net-backend auto|pasta|slirp4netns|veth`, `--mask-secrets`,
 `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` (and `--no-*`),
 `--encrypt/--no-encrypt`, `--password`, `--encrypt-snapshots/--no-encrypt-snapshots`,
-`--auto-lock/--no-auto-lock`, `--ram-disk/--no-ram-disk`;
+`--auto-lock/--no-auto-lock`, `--ram-disk/--no-ram-disk`, `--protect/--no-protect`,
+`--nested-wayland/--no-nested-wayland`, `--dbus-filter/--no-dbus-filter`,
+`--dbus-allow a,b`, `--dbus-deny a,b`, `--audio-policy full|pulse`, `--clipboard host|private|none`;
 `start` accepts `--password` (or `SANDBOX_CONTAINER_PASSWORD`); `snapshot create` accepts
 `--incremental|--native|--encrypt|--no-encrypt|--password|--note`; `snapshot restore` accepts
 `--path a,b` and `--password`; `container <name> status|init|unlock|lock|backup-key`; `erase`
@@ -235,8 +291,14 @@ Screens:
   nested children), selected box details + preview panel tabs; `Tab` switches tabs, `g` toggles
   table/graph in files/net, `Shift+↑`/`Shift+↓`/`PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll
   the active tab, `Shift+C` commits files, `y` copies active tab
-- `n`: new sandbox form (name, description, command, data dir, RAM disk, encrypted container, filesystem mode, network mode, net backend, proxy mode, hardening, mask secrets, anti-fingerprint)
-- `e`: edit sandbox settings (network mode, net backend, proxy mode, GUI toggles, hardening, mask secrets, anti-fingerprint, audit/trace, RAM disk, limits)
+- `n`: new sandbox form (name, description, command, data dir, RAM disk, encrypted container, filesystem mode, network mode, net backend, proxy mode, GUI toggles, individual desktop toggles `D-Bus filter` / `Nested WL` / `Clipboard` / `Pulse only` / `Protect` (preset), `Seccomp`, hardening, mask secrets, anti-fingerprint)
+- `e`: edit sandbox settings (network mode, net backend, proxy mode, GUI toggles, `D-Bus filter` / `Nested WL` / `Clipboard` / `Pulse only` / `Protect` (preset), hardening, mask secrets, anti-fingerprint, audit/trace, RAM disk, limits)
+- `t`: built-in PTY terminal (`terminal` view) for the selected running box. Uses `TerminalScreen`
+  (`packages/tui/src/terminal.ts`): VT parser (CSI cursor/erase/insert/delete/scroll region/SGR
+  colors 16/256/truecolor, alternate screen `?1049`, DSR replies, OSC title) rendering grouped
+  spans per row with theme colors and a highlighted cursor; keys/paste/`Ctrl+C` are forwarded raw
+  to the PTY (`terminalKeySequence`), dimensions are forwarded on resize, and `F10`/`Ctrl+]`
+  detaches. An exit event leaves the final screen visible with an exited status.
 - `S`: snapshots & container modal — container status line, snapshot list, create full (`c`) /
   incremental (`i`) / native (`n`) / encrypted (`x`), restore (`r`), file list (`v`/Enter) with
   Space-selection and Enter selective recovery, delete (`d`), unlock (`u`) / lock (`l`) container,
@@ -246,6 +308,11 @@ Screens:
 - `l`: full-screen log viewer
 - `d`: delete confirmation
 - `?`: help
+
+The TUI no longer polls with `setInterval`: `onMount` opens `openEventStream`, applies `tick`
+events (boxes, process trees, active preview) via `applyTick`, updates the filter on selection/tab
+changes (`syncEventFilter`), and reconnects on stream errors. One-shot `refresh()` calls from
+actions request an immediate tick via `events.setFilter` and wait for it.
 
 ## Design principles
 

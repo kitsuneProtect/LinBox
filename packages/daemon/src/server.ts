@@ -38,6 +38,9 @@ import {
 } from "./container";
 import { secureEraseBox } from "./maintenance";
 import { exportBox, importBox } from "./image";
+import { cleanupAllDesktopHosts, cleanupDesktopHost } from "./desktop";
+import { createEventSubscription, type EventSubscription } from "./events";
+import { attachPtyListener, closeAllPty, closePty, createPtySession, resizePty, writePty } from "./pty";
 
 async function dispatch(method: string, params: any): Promise<unknown> {
   switch (method) {
@@ -75,6 +78,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
           /* best effort */
         }
       }
+      cleanupDesktopHost(params.name);
       deleteBox(params?.name, params?.purge !== false);
       clearDnsStats(params.name);
       forgetContainer(params.name);
@@ -191,6 +195,15 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     }
     case "boxes.import":
       return importBox({ path: params?.path, name: params?.name, password: params?.password });
+    case "pty.write":
+      writePty(String(params?.id ?? ""), String(params?.data ?? ""));
+      return { ok: true };
+    case "pty.resize":
+      resizePty(String(params?.id ?? ""), Number(params?.cols), Number(params?.rows));
+      return { ok: true };
+    case "pty.close":
+      closePty(String(params?.id ?? ""));
+      return { ok: true };
     case "snapshots.list":
       return listSnapshots(params?.name);
     case "snapshots.create": {
@@ -234,6 +247,21 @@ export function startServer() {
 
   const server = net.createServer((socket) => {
     let buffer = "";
+    let eventSub: EventSubscription | null = null;
+    const ptyIds: string[] = [];
+    const writeLine = (obj: unknown) => {
+      if (socket.destroyed) return;
+      try {
+        socket.write(JSON.stringify(obj) + "\n");
+      } catch {
+        /* ignore */
+      }
+    };
+    const cleanup = () => {
+      eventSub?.close();
+      eventSub = null;
+      for (const id of ptyIds.splice(0)) closePty(id);
+    };
     socket.setEncoding("utf8");
     socket.on("data", async (chunk) => {
       buffer += chunk;
@@ -246,7 +274,43 @@ export function startServer() {
         try {
           req = JSON.parse(line) as RpcRequest;
         } catch {
-          socket.write(JSON.stringify({ id: 0, error: { code: "BAD_JSON", message: "Invalid JSON" } }) + "\n");
+          writeLine({ id: 0, error: { code: "BAD_JSON", message: "Invalid JSON" } });
+          continue;
+        }
+        if (req.method === "events.subscribe") {
+          eventSub?.close();
+          eventSub = createEventSubscription(writeLine, (req.params ?? {}) as any);
+          writeLine({ id: req.id, result: { subscribed: true } });
+          eventSub.start();
+          continue;
+        }
+        if (req.method === "events.setFilter") {
+          eventSub?.update((req.params ?? {}) as any);
+          writeLine({ id: req.id, result: { updated: true } });
+          continue;
+        }
+        if (req.method === "pty.open") {
+          try {
+            const pp = (req.params ?? {}) as any;
+            const box = getBox(pp.name);
+            const res = createPtySession(box.config.name, box.config, {
+              command: pp.command,
+              cols: pp.cols,
+              rows: pp.rows,
+            });
+            ptyIds.push(res.id);
+            writeLine({ id: req.id, result: res });
+            const detach = attachPtyListener(res.id, (ev) => {
+              writeLine({ event: "pty", id: res.id, ...ev });
+            });
+            socket.once("close", detach);
+          } catch (error) {
+            const err =
+              error instanceof RpcError
+                ? { code: error.code, message: error.message }
+                : { code: "INTERNAL", message: error instanceof Error ? error.message : String(error) };
+            writeLine({ id: req.id, error: err });
+          }
           continue;
         }
         let response: RpcResponse;
@@ -260,10 +324,19 @@ export function startServer() {
               : { code: "INTERNAL", message: error instanceof Error ? error.message : String(error) };
           response = { id: req.id, error: err };
         }
-        socket.write(JSON.stringify(response) + "\n");
+        writeLine(response);
       }
     });
-    socket.on("error", () => {});
+    socket.on("close", cleanup);
+    socket.on("end", () => {
+      cleanup();
+      try {
+        socket.end();
+      } catch {
+        /* ignore */
+      }
+    });
+    socket.on("error", cleanup);
   });
 
   server.listen(sock, () => {
@@ -276,6 +349,8 @@ export function startServer() {
   });
 
   const shutdown = () => {
+    cleanupAllDesktopHosts();
+    closeAllPty();
     server.close();
     try {
       unlinkSync(sock);
