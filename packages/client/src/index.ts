@@ -5,13 +5,24 @@ import { fileURLToPath } from "node:url";
 import { existsSync, mkdirSync, openSync, closeSync, renameSync, statSync, unlinkSync } from "node:fs";
 import type { EventFilter, PtyEvent, PtyOpenResult, RpcRequest, RpcResponse, TickEvent } from "@sandbox/shared";
 
+export function portableHome(): string | null {
+  const raw = process.env.SANDBOX_HOME?.trim();
+  if (!raw) return null;
+  const expanded = raw === "~" || raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(1)) : raw;
+  return path.resolve(expanded);
+}
+
 export function sandboxSocketPath(): string {
   if (process.env.SANDBOX_SOCKET) return process.env.SANDBOX_SOCKET;
+  const portable = portableHome();
+  if (portable) return path.join(portable, "run", "sandboxd.sock");
   const base = process.env.XDG_RUNTIME_DIR || path.join("/tmp", `sandbox-${process.getuid?.() ?? "user"}`);
   return path.join(base, "sandbox", "sandboxd.sock");
 }
 
 export function sandboxDataDir(): string {
+  const portable = portableHome();
+  if (portable) return path.join(portable, "data");
   return process.env.XDG_DATA_HOME
     ? path.join(process.env.XDG_DATA_HOME, "sandbox")
     : path.join(os.homedir(), ".local", "share", "sandbox");

@@ -83,6 +83,22 @@ function readProc(pid: number): RawProc | null {
 export function listProcesses(config: BoxConfig): ProcessesResult {
   const runtime = readRuntime(config.name);
   if (runtime.status !== "running" || !runtime.pid) return { processes: [], running: false };
+  if (runtime.backend === "microvm" || (!runtime.backend && config.isolation?.backend === "microvm")) {
+    // Guest processes live inside a separate kernel and are not visible in host /proc.
+    // Expose the QEMU/KVM process that hosts the microVM.
+    return {
+      processes: [
+        {
+          pid: runtime.pid,
+          ppid: 0,
+          name: "qemu-microvm",
+          uid: typeof process.getuid === "function" ? process.getuid() : 0,
+          children: [],
+        },
+      ],
+      running: true,
+    };
+  }
   const pids = collectBoxPids(runtime);
   if (pids.length === 0) return { processes: [], running: true };
 

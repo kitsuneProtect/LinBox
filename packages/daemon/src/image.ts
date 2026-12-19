@@ -117,11 +117,120 @@ function resolvePath(raw: string): string {
   return path.resolve(expanded);
 }
 
+export type BoxArchiveFormat = "box" | "tar" | "tar.gz" | "tar.xz" | "7z";
+
 export interface ExportBoxOptions {
   path?: string;
   encrypt?: boolean;
   password?: string;
   snapshots?: boolean;
+  format?: BoxArchiveFormat | string;
+}
+
+function normalizeArchiveFormat(raw?: string): BoxArchiveFormat | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === "box" || v === ".box") return "box";
+  if (v === "tar" || v === ".tar") return "tar";
+  if (v === "tar.gz" || v === "tgz" || v === "tar-gz") return "tar.gz";
+  if (v === "tar.xz" || v === "txz" || v === "tar-xz") return "tar.xz";
+  if (v === "7z" || v === ".7z") return "7z";
+  throw new RpcError("INVALID_ARGUMENT", `Unsupported archive format "${raw}" (use box|tar|tar.gz|tar.xz|7z)`);
+}
+
+function inferArchiveFormat(filePath: string): BoxArchiveFormat {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".tar.xz") || lower.endsWith(".txz")) return "tar.xz";
+  if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) return "tar.gz";
+  if (lower.endsWith(".tar")) return "tar";
+  if (lower.endsWith(".7z")) return "7z";
+  return "box";
+}
+
+function defaultExtension(format: BoxArchiveFormat): string {
+  switch (format) {
+    case "tar":
+      return ".tar";
+    case "tar.gz":
+      return ".tar.gz";
+    case "tar.xz":
+      return ".tar.xz";
+    case "7z":
+      return ".7z";
+    default:
+      return ".box";
+  }
+}
+
+function findBsdtar(): string | null {
+  try {
+    return Bun.which("bsdtar") || null;
+  } catch {
+    return null;
+  }
+}
+
+function find7zBinary(): string | null {
+  try {
+    return Bun.which("7z") || Bun.which("7zz") || Bun.which("7za") || null;
+  } catch {
+    return null;
+  }
+}
+
+function validateArchiveEntries(entries: string[]): string | null {
+  for (const entry of entries) {
+    const clean = entry.replace(/^\.\//, "").trim();
+    if (!clean || clean === ".") continue;
+    if (clean.startsWith("/") || clean.split("/").includes("..")) return entry;
+  }
+  return null;
+}
+
+function listArchiveEntries(format: BoxArchiveFormat, file: string): { entries: string[]; error?: string } {
+  if (format === "7z") {
+    const bsdtar = findBsdtar();
+    if (bsdtar) {
+      const res = spawnSync(bsdtar, ["-tf", file], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      if (res.status !== 0) return { entries: [], error: (res.stderr || res.stdout || "bsdtar list failed").trim() };
+      return { entries: (res.stdout || "").split("\n").filter(Boolean) };
+    }
+    const seven = find7zBinary();
+    if (seven) {
+      const res = spawnSync(seven, ["l", "-slt", file], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      if (res.status !== 0) return { entries: [], error: (res.stderr || res.stdout || "7z list failed").trim() };
+      const entries: string[] = [];
+      for (const line of (res.stdout || "").split("\n")) {
+        const m = /^Path = (.+)$/.exec(line.trim());
+        if (m && m[1] !== file) entries.push(m[1]);
+      }
+      return { entries };
+    }
+    return { entries: [], error: "7z archive support requires bsdtar or 7z/7zz/7za" };
+  }
+  const args = format === "tar" ? ["-tf", file] : format === "tar.xz" ? ["-tJf", file] : ["-tzf", file];
+  const res = spawnSync("tar", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (res.status !== 0) return { entries: [], error: (res.stderr || res.stdout || "tar list failed").trim() };
+  return { entries: (res.stdout || "").split("\n").filter(Boolean) };
+}
+
+function extractArchive(format: BoxArchiveFormat, file: string, dest: string): { error?: string } {
+  if (format === "7z") {
+    const bsdtar = findBsdtar();
+    if (bsdtar) {
+      const res = spawnSync(bsdtar, ["-xf", file, "-C", dest], { encoding: "utf8" });
+      return res.status === 0 ? {} : { error: (res.stderr || res.stdout || "bsdtar extract failed").trim() };
+    }
+    const seven = find7zBinary();
+    if (seven) {
+      const res = spawnSync(seven, ["x", "-y", `-o${dest}`, file], { encoding: "utf8" });
+      return res.status === 0 ? {} : { error: (res.stderr || res.stdout || "7z extract failed").trim() };
+    }
+    return { error: "7z archive support requires bsdtar or 7z/7zz/7za" };
+  }
+  const args = format === "tar" ? ["-xf", file, "-C", dest] : format === "tar.xz" ? ["-xJf", file, "-C", dest] : ["-xzf", file, "-C", dest];
+  const res = spawnSync("tar", args, { encoding: "utf8" });
+  return res.status === 0 ? {} : { error: (res.stderr || res.stdout || "tar extract failed").trim() };
 }
 
 export function exportBox(name: string, opts: ExportBoxOptions = {}): BoxExportResult {
@@ -133,11 +242,20 @@ export function exportBox(name: string, opts: ExportBoxOptions = {}): BoxExportR
   }
   const p = boxPaths(name, cfg.storagePath, cfg.ramDisk);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
+  const requestedFormat = normalizeArchiveFormat(opts.format);
   let outPath: string;
   if (opts.path && opts.path.trim()) {
     outPath = resolvePath(opts.path);
   } else {
-    outPath = path.join(dataDir(), "images", `${name}-${stamp}.box`);
+    const fmt = requestedFormat ?? "box";
+    outPath = path.join(dataDir(), "images", `${name}-${stamp}${defaultExtension(fmt)}`);
+  }
+  const format: BoxArchiveFormat = requestedFormat ?? inferArchiveFormat(outPath);
+  if (format !== "box" && opts.encrypt) {
+    throw new RpcError("INVALID_ARGUMENT", "Encryption is only supported for .box images; tar/7z archives are plain (use a .box image for encrypted export)");
+  }
+  if (format === "7z" && !findBsdtar() && !find7zBinary()) {
+    throw new RpcError("UNSUPPORTED", "7z archive export requires bsdtar or 7z/7zz/7za");
   }
   ensureDir(path.dirname(outPath));
   const staging = path.join(os.tmpdir(), `sandbox-box-export-${process.pid}-${randomBytes(4).toString("hex")}`);
@@ -157,6 +275,7 @@ export function exportBox(name: string, opts: ExportBoxOptions = {}): BoxExportR
           exportedAt: new Date().toISOString(),
           includesSnapshots: Boolean(opts.snapshots),
           encrypted: Boolean(opts.encrypt),
+          archiveFormat: format,
           config: exportCfg,
         },
         null,
@@ -178,35 +297,60 @@ export function exportBox(name: string, opts: ExportBoxOptions = {}): BoxExportR
         copyInto(path.join(containerDir, entry), path.join(cDst, entry));
       }
     }
+    const microvmDir = path.join(p.root, "microvm");
+    if (existsSync(microvmDir)) {
+      const mDst = path.join(dataStaging, "microvm");
+      ensureDir(mDst);
+      for (const entry of readdirSync(microvmDir)) {
+        if (entry.endsWith(".log") || entry.endsWith(".sock")) continue;
+        copyInto(path.join(microvmDir, entry), path.join(mDst, entry));
+      }
+    }
     if (opts.snapshots && existsSync(path.join(p.root, "snapshots"))) {
       copyInto(path.join(p.root, "snapshots"), path.join(dataStaging, "snapshots"));
     }
-    const tarRes = spawnSync("tar", ["-czf", tmpTar, "-C", staging, "."], { encoding: "utf8" });
-    if (tarRes.status !== 0) {
-      throw new RpcError("EXPORT_FAILED", (tarRes.stderr || tarRes.stdout || "tar failed").trim());
-    }
-    if (opts.encrypt) {
-      const password = opts.password || process.env.SANDBOX_BOX_PASSWORD || "";
-      if (!password) {
-        throw new RpcError("PASSWORD_REQUIRED", "Encrypted .box image requires a password (--password / SANDBOX_BOX_PASSWORD)");
+    if (format === "box") {
+      const tarRes = spawnSync("tar", ["-czf", tmpTar, "-C", staging, "."], { encoding: "utf8" });
+      if (tarRes.status !== 0) {
+        throw new RpcError("EXPORT_FAILED", (tarRes.stderr || tarRes.stdout || "tar failed").trim());
       }
-      const kdf = passwordKdf(password);
-      writeEncryptedFile(tmpTar, outPath, kdf.key, {
-        ...kdf.header,
-        meta: { type: "box-image", box: name },
-      });
+      if (opts.encrypt) {
+        const password = opts.password || process.env.SANDBOX_BOX_PASSWORD || "";
+        if (!password) {
+          throw new RpcError("PASSWORD_REQUIRED", "Encrypted .box image requires a password (--password / SANDBOX_BOX_PASSWORD)");
+        }
+        const kdf = passwordKdf(password);
+        writeEncryptedFile(tmpTar, outPath, kdf.key, {
+          ...kdf.header,
+          meta: { type: "box-image", box: name },
+        });
+      } else {
+        copyFileWithMagic(tmpTar, outPath, MAGIC_PLAIN);
+      }
+    } else if (format === "7z") {
+      const bsdtar = findBsdtar();
+      if (bsdtar) {
+        const res = spawnSync(bsdtar, ["-a", "-cf", outPath, "-C", staging, "."], { encoding: "utf8" });
+        if (res.status !== 0) throw new RpcError("EXPORT_FAILED", (res.stderr || res.stdout || "bsdtar failed").trim());
+      } else {
+        const seven = find7zBinary()!;
+        const res = spawnSync(seven, ["a", "-t7z", "-y", outPath, "."], { cwd: staging, encoding: "utf8" });
+        if (res.status !== 0) throw new RpcError("EXPORT_FAILED", (res.stderr || res.stdout || "7z failed").trim());
+      }
     } else {
-      copyFileWithMagic(tmpTar, outPath, MAGIC_PLAIN);
+      const flag = format === "tar" ? "-cf" : format === "tar.xz" ? "-cJf" : "-czf";
+      const res = spawnSync("tar", [flag, outPath, "-C", staging, "."], { encoding: "utf8" });
+      if (res.status !== 0) throw new RpcError("EXPORT_FAILED", (res.stderr || res.stdout || "tar failed").trim());
     }
     try {
       chmodSync(outPath, 0o600);
     } catch {
       /* ignore */
     }
-    return { path: outPath, size: statSync(outPath).size, encrypted: Boolean(opts.encrypt) };
+    return { path: outPath, size: statSync(outPath).size, encrypted: Boolean(opts.encrypt && format === "box") };
   } catch (error) {
     try {
-      if (existsSync(outPath) && !(error instanceof RpcError)) unlinkSync(outPath);
+      if (existsSync(outPath)) unlinkSync(outPath);
     } catch {
       /* ignore */
     }
@@ -236,14 +380,15 @@ export function importBox(opts: ImportBoxOptions): BoxImportResult {
   const tmpTar = `${staging}.tar.gz`;
   try {
     const fd = openSync(imagePath, "r");
-    let magic = Buffer.alloc(8);
+    let magic = Buffer.alloc(512);
     try {
-      const n = readSync(fd, magic, 0, 8, 0);
+      const n = readSync(fd, magic, 0, 512, 0);
       magic = magic.subarray(0, n);
     } finally {
       closeSync(fd);
     }
-    if (magic.equals(MAGIC_ENC)) {
+    const first8 = magic.subarray(0, 8);
+    if (first8.equals(MAGIC_ENC)) {
       let header;
       try {
         header = readEncryptedHeader(imagePath).header;
@@ -266,28 +411,33 @@ export function importBox(opts: ImportBoxOptions): BoxImportResult {
       } catch {
         throw new RpcError("BAD_PASSWORD", "Invalid image password or corrupted image");
       }
-    } else if (magic.equals(MAGIC_PLAIN)) {
+    } else if (first8.equals(MAGIC_PLAIN)) {
       copyRangeToFile(imagePath, tmpTar, MAGIC_PLAIN.length);
-    } else if (magic.length >= 2 && magic[0] === 0x1f && magic[1] === 0x8b) {
-      copyFileSync(imagePath, tmpTar);
+      ensureDir(staging);
+      const listing = listArchiveEntries("tar.gz", tmpTar);
+      const bad = validateArchiveEntries(listing.entries);
+      if (bad) throw new RpcError("INVALID_IMAGE", `Unsafe path in image archive: ${bad}`);
+      const ext = extractArchive("tar.gz", tmpTar, staging);
+      if (ext.error) throw new RpcError("INVALID_IMAGE", ext.error);
     } else {
-      throw new RpcError("INVALID_IMAGE", "Not a Sandbox .box image");
-    }
-    const listRes = spawnSync("tar", ["-tzf", tmpTar], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-    if (listRes.status !== 0) {
-      throw new RpcError("INVALID_IMAGE", (listRes.stderr || listRes.stdout || "invalid tar archive").trim());
-    }
-    for (const entry of (listRes.stdout || "").split("\n")) {
-      const clean = entry.replace(/^\.\//, "").trim();
-      if (!clean || clean === ".") continue;
-      if (clean.startsWith("/") || clean.split("/").includes("..")) {
-        throw new RpcError("INVALID_IMAGE", `Unsafe path in image archive: ${entry}`);
-      }
-    }
-    ensureDir(staging);
-    const extractRes = spawnSync("tar", ["-xzf", tmpTar, "-C", staging], { encoding: "utf8" });
-    if (extractRes.status !== 0) {
-      throw new RpcError("INVALID_IMAGE", (extractRes.stderr || extractRes.stdout || "tar extraction failed").trim());
+      const lower = imagePath.toLowerCase();
+      const is7zMagic = magic.length >= 6 && magic[0] === 0x37 && magic[1] === 0x7a && magic[2] === 0xbc && magic[3] === 0xaf && magic[4] === 0x27 && magic[5] === 0x1c;
+      const isXzMagic = magic.length >= 6 && magic[0] === 0xfd && magic[1] === 0x37 && magic[2] === 0x7a && magic[3] === 0x58 && magic[4] === 0x5a && magic[5] === 0x00;
+      const isGzipMagic = magic.length >= 2 && magic[0] === 0x1f && magic[1] === 0x8b;
+      const isTarMagic = magic.length >= 262 && magic.subarray(257, 262).toString("utf8") === "ustar";
+      let fmt: BoxArchiveFormat | null = null;
+      if (is7zMagic || lower.endsWith(".7z")) fmt = "7z";
+      else if (isXzMagic || lower.endsWith(".tar.xz") || lower.endsWith(".txz")) fmt = "tar.xz";
+      else if (isGzipMagic || lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) fmt = "tar.gz";
+      else if (isTarMagic || lower.endsWith(".tar")) fmt = "tar";
+      if (!fmt) throw new RpcError("INVALID_IMAGE", "Not a Sandbox .box image or supported archive (tar / tar.gz / tar.xz / 7z)");
+      const listing = listArchiveEntries(fmt, imagePath);
+      if (listing.error) throw new RpcError("INVALID_IMAGE", listing.error);
+      const bad = validateArchiveEntries(listing.entries);
+      if (bad) throw new RpcError("INVALID_IMAGE", `Unsafe path in image archive: ${bad}`);
+      ensureDir(staging);
+      const ext = extractArchive(fmt, imagePath, staging);
+      if (ext.error) throw new RpcError("INVALID_IMAGE", ext.error);
     }
     const readJsonFile = (file: string): any | null => {
       try {
@@ -327,6 +477,7 @@ export function importBox(opts: ImportBoxOptions): BoxImportResult {
     };
     copyData("upper", target.upper);
     copyData("container", path.join(target.root, "container"));
+    copyData("microvm", path.join(target.root, "microvm"));
     copyData("snapshots", path.join(target.root, "snapshots"));
     const snapshotsDir = path.join(target.root, "snapshots");
     if (existsSync(snapshotsDir)) {

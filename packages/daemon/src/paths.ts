@@ -1,25 +1,41 @@
 import os from "node:os";
 import path from "node:path";
 
+export function portableHome(): string | null {
+  const raw = process.env.SANDBOX_HOME?.trim();
+  if (!raw) return null;
+  const expanded = raw === "~" || raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(1)) : raw;
+  return path.resolve(expanded);
+}
+
 export function configDir(): string {
+  const portable = portableHome();
+  if (portable) return path.join(portable, "config");
   return process.env.XDG_CONFIG_HOME
     ? path.join(process.env.XDG_CONFIG_HOME, "sandbox")
     : path.join(os.homedir(), ".config", "sandbox");
 }
 
 export function dataDir(): string {
+  const portable = portableHome();
+  if (portable) return path.join(portable, "data");
   return process.env.XDG_DATA_HOME
     ? path.join(process.env.XDG_DATA_HOME, "sandbox")
     : path.join(os.homedir(), ".local", "share", "sandbox");
 }
 
 export function runtimeDir(): string {
+  const portable = portableHome();
+  if (portable) return path.join(portable, "run");
   const base = process.env.XDG_RUNTIME_DIR || path.join("/tmp", `sandbox-${process.getuid?.() ?? "user"}`);
   return path.join(base, "sandbox");
 }
 
 export function socketPath(): string {
-  return process.env.SANDBOX_SOCKET || path.join(runtimeDir(), "sandboxd.sock");
+  if (process.env.SANDBOX_SOCKET) return process.env.SANDBOX_SOCKET;
+  const portable = portableHome();
+  if (portable) return path.join(portable, "run", "sandboxd.sock");
+  return path.join(runtimeDir(), "sandboxd.sock");
 }
 
 export function boxesConfigDir(): string {

@@ -40,6 +40,11 @@ import { secureEraseBox } from "./maintenance";
 import { exportBox, importBox } from "./image";
 import { cleanupAllDesktopHosts, cleanupDesktopHost } from "./desktop";
 import { createEventSubscription, type EventSubscription } from "./events";
+import { runTriggers } from "./triggers";
+import { applyAddon, listAddons } from "./addons";
+import { privilegedStatus } from "./privileged";
+import { microVmStatus } from "./microvm";
+import { applyPreset, PRESETS } from "@sandbox/shared";
 import { attachPtyListener, closeAllPty, closePty, createPtySession, resizePty, writePty } from "./pty";
 
 async function dispatch(method: string, params: any): Promise<unknown> {
@@ -61,6 +66,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
           throw error;
         }
       }
+      await runTriggers(config.name, "init", config);
       return config;
     }
     case "boxes.update": {
@@ -154,7 +160,9 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     }
     case "boxes.commit": {
       const box = getBox(params?.name);
-      return commitChanges(box.config, params?.paths, params?.deleteOnHost !== false);
+      const result = commitChanges(box.config, params?.paths, params?.deleteOnHost !== false);
+      await runTriggers(box.config.name, "recovery", box.config);
+      return result;
     }
     case "boxes.container": {
       const box = getBox(params?.name);
@@ -193,8 +201,38 @@ async function dispatch(method: string, params: any): Promise<unknown> {
         snapshots: params?.snapshots,
       });
     }
-    case "boxes.import":
-      return importBox({ path: params?.path, name: params?.name, password: params?.password });
+    case "boxes.import": {
+      const result = importBox({ path: params?.path, name: params?.name, password: params?.password });
+      await runTriggers(result.name, "init", result.config);
+      return result;
+    }
+    case "presets.list":
+      return PRESETS;
+    case "boxes.applyPreset": {
+      const box = getBox(params?.name);
+      const next = applyPreset(box.config, String(params?.preset ?? ""));
+      return updateBox(box.config.name, {
+        gui: next.gui,
+        security: next.security,
+        privacy: next.privacy,
+        network: next.network,
+        audit: next.audit,
+        trace: next.trace,
+        preset: next.preset,
+      });
+    }
+    case "addons.list":
+      return listAddons();
+    case "addons.apply": {
+      const boxName = params?.box ?? params?.name;
+      const addonName = params?.addon ?? params?.addonName;
+      if (!boxName || !addonName) throw new RpcError("INVALID_ARGUMENT", "box and addon are required");
+      return applyAddon(String(boxName), String(addonName));
+    }
+    case "privileged.status":
+      return privilegedStatus();
+    case "microvm.status":
+      return microVmStatus();
     case "pty.write":
       writePty(String(params?.id ?? ""), String(params?.data ?? ""));
       return { ok: true };
@@ -218,10 +256,12 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     }
     case "snapshots.restore": {
       const box = getBox(params?.name);
-      return restoreSnapshot(box.config.name, params?.id, {
+      const result = restoreSnapshot(box.config.name, params?.id, {
         paths: params?.paths,
         password: params?.password,
       });
+      await runTriggers(box.config.name, "recovery", box.config);
+      return result;
     }
     case "snapshots.delete":
       return deleteSnapshot(params?.name, params?.id);
@@ -293,7 +333,7 @@ export function startServer() {
           try {
             const pp = (req.params ?? {}) as any;
             const box = getBox(pp.name);
-            const res = createPtySession(box.config.name, box.config, {
+            const res = await createPtySession(box.config.name, box.config, {
               command: pp.command,
               cols: pp.cols,
               rows: pp.rows,

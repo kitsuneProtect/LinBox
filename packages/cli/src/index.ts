@@ -1,7 +1,16 @@
 #!/usr/bin/env bun
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDaemon, rpcCall } from "@sandbox/client";
-import { normalizePrivacyConfig, normalizeSecurityConfig } from "@sandbox/shared";
+import {
+  normalizeIsolationConfig,
+  normalizePrivacyConfig,
+  normalizePrivilegedConfig,
+  normalizeProgramsConfig,
+  normalizeSecurityConfig,
+  normalizeTriggersConfig,
+} from "@sandbox/shared";
 import type {
   BoxConfig,
   BoxExportResult,
@@ -15,7 +24,10 @@ import type {
   EncryptionInput,
   ExecResult,
   GuiConfig,
+  IsolationBackend,
+  IsolationConfig,
   LogsResult,
+  MicroVmStatus,
   NetworkBackend,
   NetworkConfig,
   NetworkMode,
@@ -23,17 +35,22 @@ import type {
   NetworkStatus,
   PortForward,
   PrivacyConfig,
+  PrivilegedConfig,
+  ProgramsConfig,
   ProxyMode,
   SecureEraseResult,
   SecurityConfig,
   SnapshotFileEntry,
   SnapshotInfo,
+  TriggerEvent,
+  TriggersConfig,
 } from "@sandbox/shared";
 
 function usage(): never {
   console.log(`Sandbox CLI 0.1.0
 
 Usage:
+  sandbox [--portable <dir>] <command> ...
   sandbox list
   sandbox create <name> [--command <cmd>] [--data-dir <path>] [--net] [--net-mode isolated|host|managed]
                  [--net-backend auto|pasta|slirp4netns|veth]
@@ -55,6 +72,13 @@ Usage:
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
+                 [--preset compat-chromium|compat-firefox|compat-headless|privacy|security]
+                 [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]... [--trigger-exit CMD]...
+                 [--trigger-recovery CMD]... [--trigger-timeout MS]
+                 [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--privileged|--no-privileged]
+                 [--priv-uid N] [--priv-gid N]
+                 [--isolation namespace|microvm] [--microvm|--no-microvm]
+                 [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH]
                  [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
                  [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
                  [--io-max "8:0 rbps=1048576 wbps=524288"] [--cpuset-cpus 0-3] [--cpuset-mems 0]
@@ -78,6 +102,12 @@ Usage:
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow ...] [--dbus-deny ...]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
+                 [--preset ...] [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]...
+                 [--trigger-exit CMD]... [--trigger-recovery CMD]... [--trigger-timeout MS] [--no-triggers]
+                 [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--no-programs]
+                 [--privileged|--no-privileged] [--priv-uid N] [--priv-gid N]
+                 [--isolation namespace|microvm] [--microvm|--no-microvm]
+                 [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH|--no-vm-kernel]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--audit|--no-audit] [--trace|--no-trace]
                  [--memory MB] [--memory-high MB] [--swap-max MB] [--process-memory MB] [--pids N]
@@ -100,8 +130,16 @@ Usage:
   sandbox snapshot delete <name> <id>
   sandbox container <name> status|init|unlock|lock|backup-key [--password <pw>] [--out <file>]
   sandbox erase <name> [--snapshots] [--logs] [--passes N]
-  sandbox export <name> [file.box] [--encrypt] [--password <pw>] [--snapshots]
-  sandbox import <file.box> [--name <new>] [--password <pw>]
+  sandbox export <name> [file.box] [--format box|tar|tar.gz|tar.xz|7z] [--encrypt] [--password <pw>] [--snapshots]
+  sandbox import <file> [--name <new>] [--password <pw>]
+  sandbox archive export <name> <file> [--format ...] [--snapshots]
+  sandbox archive import <file> [--name <new>] [--password <pw>]
+  sandbox presets
+  sandbox addons
+  sandbox addon apply <box> <addon>
+  sandbox privileged
+  sandbox microvm
+  sandbox launch -- <command...>
   sandbox rm <name> [--keep-data]
   sandbox tui
 `);
@@ -111,6 +149,7 @@ Usage:
 function parseFlags(args: string[]) {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const repeated: Record<string, string[]> = {};
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") {
@@ -121,6 +160,9 @@ function parseFlags(args: string[]) {
       const next = args[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
         flags[a] = next;
+        if (/^--trigger-(init|start|stop|exit|recovery)$/.test(a)) {
+          (repeated[a] ??= []).push(next);
+        }
         i++;
       } else {
         flags[a] = true;
@@ -129,7 +171,26 @@ function parseFlags(args: string[]) {
       positional.push(a);
     }
   }
-  return { positional, flags };
+  return { positional, flags, repeated };
+}
+
+function applyPortableArgs(args: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--portable") {
+      const dir = args[i + 1];
+      if (!dir) {
+        console.error("--portable requires a directory");
+        process.exit(1);
+      }
+      const expanded = dir === "~" || dir.startsWith("~/") ? path.join(os.homedir(), dir.slice(1)) : dir;
+      process.env.SANDBOX_HOME = path.resolve(expanded);
+      i++;
+      continue;
+    }
+    out.push(args[i]);
+  }
+  return out;
 }
 
 function splitList(value: string | boolean | undefined): string[] {
@@ -374,6 +435,154 @@ function applyLimitFlags(limits: Record<string, unknown>, flags: Record<string, 
   if (typeof flags["--cpuset-mems"] === "string") limits.cpusetMems = flags["--cpuset-mems"].trim() || undefined;
 }
 
+const TRIGGER_EVENTS: TriggerEvent[] = ["init", "start", "stop", "exit", "recovery"];
+
+function applyTriggerFlags(
+  current: TriggersConfig,
+  flags: Record<string, string | boolean>,
+  repeated: Record<string, string[]>,
+): TriggersConfig {
+  const next = normalizeTriggersConfig(current);
+  let touched = false;
+  if (flags["--no-triggers"] === true) {
+    for (const event of TRIGGER_EVENTS) next[event] = [];
+    touched = true;
+  }
+  for (const event of TRIGGER_EVENTS) {
+    const key = `--trigger-${event}`;
+    if (repeated[key] && repeated[key].length > 0) {
+      next[event] = repeated[key].map((s) => s.trim()).filter(Boolean);
+      touched = true;
+    } else if (flags[key] !== undefined) {
+      if (typeof flags[key] !== "string") throw new Error(`${key} requires a command argument`);
+      next[event] = [String(flags[key]).trim()].filter(Boolean);
+      touched = true;
+    }
+  }
+  if (flags["--trigger-timeout"] !== undefined) {
+    if (typeof flags["--trigger-timeout"] !== "string") throw new Error("--trigger-timeout requires milliseconds");
+    const n = Number(flags["--trigger-timeout"]);
+    if (!Number.isFinite(n) || n < 100 || n > 120000) throw new Error("--trigger-timeout must be 100..120000 ms");
+    next.timeoutMs = Math.floor(n);
+    touched = true;
+  }
+  return touched ? next : current;
+}
+
+function applyProgramFlags(current: ProgramsConfig, flags: Record<string, string | boolean>): ProgramsConfig {
+  const next = normalizeProgramsConfig(current);
+  let touched = false;
+  if (flags["--no-programs"] === true) {
+    next.force = [];
+    next.start = [];
+    touched = true;
+  }
+  for (const [flag, key] of [
+    ["--force-programs", "force"],
+    ["--start-programs", "start"],
+  ] as const) {
+    if (flags[flag] !== undefined) {
+      if (typeof flags[flag] !== "string") throw new Error(`${flag} requires a comma-separated list`);
+      next[key] = splitList(flags[flag] as string);
+      touched = true;
+    }
+  }
+  return touched ? next : current;
+}
+
+function applyPrivilegedFlags(current: PrivilegedConfig, flags: Record<string, string | boolean>): PrivilegedConfig {
+  const next = normalizePrivilegedConfig(current);
+  let touched = false;
+  if (flags["--privileged"] === true) {
+    next.enabled = true;
+    touched = true;
+  }
+  if (flags["--no-privileged"] === true) {
+    next.enabled = false;
+    touched = true;
+  }
+  for (const [flag, key] of [
+    ["--priv-uid", "uid"],
+    ["--priv-gid", "gid"],
+  ] as const) {
+    if (flags[`--no-${flag.slice(2)}`] === true) {
+      next[key] = undefined;
+      touched = true;
+    }
+    if (flags[flag] !== undefined) {
+      if (typeof flags[flag] !== "string") throw new Error(`${flag} requires a numeric id`);
+      const n = Number(flags[flag]);
+      if (!Number.isInteger(n) || n < 0 || n > 4294967294) throw new Error(`${flag}: invalid id`);
+      next[key] = n;
+      touched = true;
+    }
+  }
+  return touched ? next : current;
+}
+
+function parseIsolationBackend(value: string | boolean | undefined): IsolationBackend | undefined {
+  if (value === undefined) return undefined;
+  if (value === true) return undefined;
+  if (value === "namespace" || value === "microvm") return value;
+  throw new Error(`Invalid --isolation: ${value} (use namespace|microvm)`);
+}
+
+function applyIsolationFlags(current: IsolationConfig, flags: Record<string, string | boolean>): IsolationConfig {
+  const next = normalizeIsolationConfig(current);
+  let touched = false;
+  const backend = parseIsolationBackend(flags["--isolation"]);
+  if (backend) {
+    next.backend = backend;
+    touched = true;
+  }
+  if (flags["--microvm"] === true) {
+    next.backend = "microvm";
+    touched = true;
+  }
+  if (flags["--no-microvm"] === true) {
+    next.backend = "namespace";
+    touched = true;
+  }
+  const vmInt = (flag: string, key: "vcpus" | "memoryMb" | "diskMb", min: number, max: number) => {
+    const raw = flags[flag];
+    if (raw === undefined) return;
+    if (typeof raw !== "string") throw new Error(`${flag} requires a number`);
+    const n = Number(raw);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+      throw new Error(`${flag} must be an integer in ${min}..${max}`);
+    }
+    next.microvm[key] = n;
+    touched = true;
+  };
+  vmInt("--vm-cpus", "vcpus", 1, 64);
+  vmInt("--vm-memory", "memoryMb", 128, 262144);
+  vmInt("--vm-disk", "diskMb", 256, 1048576);
+  if (typeof flags["--vm-kernel"] === "string") {
+    next.microvm.kernel = flags["--vm-kernel"].trim() || undefined;
+    touched = true;
+  }
+  if (flags["--no-vm-kernel"] === true) {
+    next.microvm.kernel = undefined;
+    touched = true;
+  }
+  return touched ? next : current;
+}
+
+function globRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`);
+}
+
+function programMatches(pattern: string, command: string): boolean {
+  const pat = pattern.trim();
+  const cmd = command.trim();
+  if (!pat || !cmd) return false;
+  const exe = cmd.split(/\s+/)[0] ?? "";
+  const base = exe.split("/").pop() ?? "";
+  const re = globRegex(pat);
+  return re.test(cmd) || re.test(exe) || re.test(base);
+}
+
 function passwordFlag(flags: Record<string, string | boolean>, envName: string): string | undefined {
   if (typeof flags["--password"] === "string") return flags["--password"];
   const env = process.env[envName];
@@ -423,12 +632,12 @@ function applyEncryptionFlags(current: EncryptionInput, flags: Record<string, st
 }
 
 async function main() {
-  const argv = process.argv.slice(2);
+  const argv = applyPortableArgs(process.argv.slice(2));
   const cmd = argv[0];
   if (!cmd || cmd === "-h" || cmd === "--help") usage();
 
   await ensureDaemon();
-  const { positional, flags } = parseFlags(argv.slice(1));
+  const { positional, flags, repeated } = parseFlags(argv.slice(1));
 
   switch (cmd) {
     case "list": {
@@ -437,13 +646,15 @@ async function main() {
         console.log("No sandboxes yet. Create one: sandbox create mybox");
         break;
       }
-      console.log("NAME".padEnd(20) + "STATUS".padEnd(10) + "PID".padEnd(8) + "NET".padEnd(9) + "FS".padEnd(10) + "DESCRIPTION");
+      console.log("NAME".padEnd(20) + "STATUS".padEnd(10) + "PID".padEnd(8) + "ISO".padEnd(10) + "NET".padEnd(9) + "FS".padEnd(10) + "DESCRIPTION");
       for (const b of boxes) {
         const netLabel = b.config.network.mode === "isolated" ? "off" : b.config.network.mode;
+        const isoLabel = b.config.isolation?.backend === "microvm" ? "microvm" : "namespace";
         console.log(
           b.config.name.padEnd(20) +
             b.runtime.status.padEnd(10) +
             String(b.runtime.pid ?? "-").padEnd(8) +
+            isoLabel.padEnd(10) +
             netLabel.padEnd(9) +
             b.config.filesystem.mode.padEnd(10) +
             b.config.description,
@@ -498,6 +709,10 @@ async function main() {
       if (encryption.enabled && !passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD")) {
         throw new Error("--encrypt requires --password or SANDBOX_CONTAINER_PASSWORD");
       }
+      const triggers = applyTriggerFlags(normalizeTriggersConfig({}), flags, repeated);
+      const programs = applyProgramFlags(normalizeProgramsConfig({}), flags);
+      const privileged = applyPrivilegedFlags(normalizePrivilegedConfig({}), flags);
+      const isolation = applyIsolationFlags(normalizeIsolationConfig({}), flags);
       const limits: Record<string, unknown> = {};
       applyLimitFlags(limits, flags);
       const netModeFlag = parseNetworkMode(flags["--net-mode"]);
@@ -533,6 +748,11 @@ async function main() {
         privacy,
         encryption,
         ramDisk: flags["--ram-disk"] === true,
+        triggers,
+        programs,
+        privileged,
+        isolation,
+        preset: typeof flags["--preset"] === "string" && flags["--preset"] !== "none" ? flags["--preset"] : undefined,
         containerPassword: passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD"),
         audit: flags["--no-audit"] ? false : flags["--audit"] ? true : undefined,
         trace: flags["--no-trace"] ? false : flags["--trace"] ? true : undefined,
@@ -551,7 +771,13 @@ async function main() {
     case "update": {
       const name = positional[0];
       if (!name) usage();
-      const box = await rpcCall<BoxInfo>("boxes.get", { name });
+      let box = await rpcCall<BoxInfo>("boxes.get", { name });
+      let presetApplied = false;
+      if (typeof flags["--preset"] === "string" && flags["--preset"] !== "none") {
+        await rpcCall("boxes.applyPreset", { name, preset: flags["--preset"] });
+        box = await rpcCall<BoxInfo>("boxes.get", { name });
+        presetApplied = true;
+      }
       const patch: Record<string, unknown> = {};
       if (typeof flags["--description"] === "string") patch.description = flags["--description"];
       if (typeof flags["--command"] === "string") patch.command = flags["--command"];
@@ -596,8 +822,21 @@ async function main() {
       const limits: Record<string, unknown> = { ...box.config.limits };
       applyLimitFlags(limits, flags);
       if (JSON.stringify(limits) !== JSON.stringify(box.config.limits)) patch.limits = limits;
+      const triggers = applyTriggerFlags(box.config.triggers, flags, repeated);
+      if (JSON.stringify(triggers) !== JSON.stringify(box.config.triggers)) patch.triggers = triggers;
+      const programs = applyProgramFlags(box.config.programs, flags);
+      if (JSON.stringify(programs) !== JSON.stringify(box.config.programs)) patch.programs = programs;
+      const privileged = applyPrivilegedFlags(box.config.privileged, flags);
+      if (JSON.stringify(privileged) !== JSON.stringify(box.config.privileged)) patch.privileged = privileged;
+      const isolation = applyIsolationFlags(box.config.isolation, flags);
+      if (JSON.stringify(isolation) !== JSON.stringify(box.config.isolation)) patch.isolation = isolation;
       if (Object.keys(patch).length === 0) {
-        console.log("No changes");
+        if (presetApplied) {
+          console.log(`Updated sandbox "${name}" (preset ${flags["--preset"]})`);
+          console.log(JSON.stringify(box.config, null, 2));
+        } else {
+          console.log("No changes");
+        }
         break;
       }
       const updated = await rpcCall("boxes.update", { name, patch });
@@ -872,6 +1111,7 @@ async function main() {
       const res = await rpcCall<BoxExportResult>("boxes.export", {
         name,
         path: positional[1],
+        format: typeof flags["--format"] === "string" ? flags["--format"] : undefined,
         encrypt: flags["--encrypt"] === true,
         password: passwordFlag(flags, "SANDBOX_BOX_PASSWORD"),
         snapshots: flags["--snapshots"] === true,
@@ -889,6 +1129,90 @@ async function main() {
       });
       console.log(`Imported sandbox "${res.name}"`);
       console.log(JSON.stringify(res.config, null, 2));
+      break;
+    }
+    case "archive": {
+      const action = positional[0];
+      if (action === "export") {
+        const name = positional[1];
+        const file = positional[2];
+        if (!name || !file) usage();
+        const res = await rpcCall<BoxExportResult>("boxes.export", {
+          name,
+          path: file,
+          format: typeof flags["--format"] === "string" ? flags["--format"] : undefined,
+          snapshots: flags["--snapshots"] === true,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (action === "import") {
+        const file = positional[1];
+        if (!file) usage();
+        const res = await rpcCall<BoxImportResult>("boxes.import", {
+          path: file,
+          name: typeof flags["--name"] === "string" ? flags["--name"] : undefined,
+          password: passwordFlag(flags, "SANDBOX_BOX_PASSWORD"),
+        });
+        console.log(`Imported sandbox "${res.name}"`);
+        console.log(JSON.stringify(res.config, null, 2));
+      } else usage();
+      break;
+    }
+    case "presets": {
+      const list = await rpcCall<Array<{ name: string; label: string; description: string }>>("presets.list");
+      for (const p of list) console.log(`${p.name.padEnd(18)} ${p.label.padEnd(20)} ${p.description}`);
+      break;
+    }
+    case "addons": {
+      const list = await rpcCall<Array<{ name: string; description?: string; builtin?: boolean }>>("addons.list");
+      if (list.length === 0) {
+        console.log("No addons");
+        break;
+      }
+      for (const a of list) console.log(`${a.name.padEnd(20)} ${a.builtin ? "[builtin]" : "[user]   "} ${a.description ?? ""}`);
+      break;
+    }
+    case "addon": {
+      const action = positional[0];
+      if (action === "apply" && positional[1] && positional[2]) {
+        const res = await rpcCall("addons.apply", { box: positional[1], addon: positional[2] });
+        console.log(`Applied addon "${positional[2]}" to "${positional[1]}"`);
+        console.log(JSON.stringify(res, null, 2));
+      } else if (action === "list") {
+        const list = await rpcCall<Array<{ name: string; description?: string; builtin?: boolean }>>("addons.list");
+        for (const a of list) console.log(`${a.name.padEnd(20)} ${a.builtin ? "[builtin]" : "[user]   "} ${a.description ?? ""}`);
+      } else usage();
+      break;
+    }
+    case "privileged": {
+      const res = await rpcCall("privileged.status");
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+    case "microvm": {
+      const res = await rpcCall<MicroVmStatus>("microvm.status");
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+    case "launch": {
+      const command = typeof flags["--"] === "string" ? flags["--"] : positional.join(" ");
+      if (!command.trim()) usage();
+      const boxes = await rpcCall<BoxInfo[]>("boxes.list");
+      let match: { box: BoxInfo; pattern: string } | undefined;
+      for (const box of boxes) {
+        for (const pattern of box.config.programs?.force ?? []) {
+          if (programMatches(pattern, command)) {
+            match = { box, pattern };
+            break;
+          }
+        }
+        if (match) break;
+      }
+      if (!match) {
+        console.error(`No force rule matches "${command}"`);
+        process.exit(1);
+      }
+      const res = await rpcCall("boxes.spawn", { name: match.box.config.name, command });
+      console.log(`Launched in "${match.box.config.name}" (force rule "${match.pattern}"):`, res);
       break;
     }
     case "rm": {

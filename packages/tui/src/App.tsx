@@ -15,11 +15,13 @@ import type {
   FileGraphResult,
   FilesystemMode,
   GuiConfig,
+  IsolationBackend,
   LogsResult,
   NetworkBackend,
   NetworkMode,
   ProcessNode,
   ProcessesResult,
+  PresetDefinition,
   ProxyMode,
   PtyEvent,
   SeccompMode,
@@ -29,6 +31,7 @@ import type {
 } from "@sandbox/shared";
 import { theme, statusColor, statusDot } from "./theme";
 import { copyToClipboard } from "./clipboard";
+import { PRESET_NAMES, PRESETS } from "@sandbox/shared";
 import { buildConnectionGraph, buildFileGraph } from "./graph";
 import { TerminalScreen, type TermSnapshot } from "./terminal";
 
@@ -43,7 +46,8 @@ type View =
   | "snapshots"
   | "snapshot-files"
   | "password"
-  | "terminal";
+  | "terminal"
+  | "search";
 type PreviewTab = "log" | "files" | "net";
 const PREVIEW_TABS: PreviewTab[] = ["log", "files", "net"];
 const SIDEBAR_WIDTH = 40;
@@ -54,6 +58,7 @@ const NET_BACKENDS: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth"];
 const PROXY_MODES: ProxyMode[] = ["off", "env", "transparent", "both"];
 const SECCOMP_MODES: SeccompMode[] = ["deny", "allowlist"];
 const CLIPBOARD_POLICIES: ClipboardPolicy[] = ["host", "private", "none"];
+const ISOLATION_BACKENDS: IsolationBackend[] = ["namespace", "microvm"];
 const FORM_FIELDS = [
   "name",
   "description",
@@ -62,6 +67,7 @@ const FORM_FIELDS = [
   "ramDisk",
   "encrypt",
   "filesystem",
+  "preset",
   "network",
   "netMode",
   "netBackend",
@@ -83,6 +89,21 @@ const FORM_FIELDS = [
   "landlock",
   "maskSecrets",
   "antiFingerprint",
+  "triggerInit",
+  "triggerStart",
+  "triggerStop",
+  "triggerExit",
+  "triggerRecovery",
+  "programForce",
+  "programStart",
+  "privileged",
+  "privUid",
+  "privGid",
+  "isolationBackend",
+  "vmCpus",
+  "vmMemory",
+  "vmDisk",
+  "vmKernel",
   "audit",
   "trace",
 ] as const;
@@ -94,6 +115,7 @@ const EDIT_FIELDS = [
   "dataDir",
   "ramDisk",
   "filesystem",
+  "preset",
   "network",
   "netMode",
   "netBackend",
@@ -115,6 +137,21 @@ const EDIT_FIELDS = [
   "landlock",
   "maskSecrets",
   "antiFingerprint",
+  "triggerInit",
+  "triggerStart",
+  "triggerStop",
+  "triggerExit",
+  "triggerRecovery",
+  "programForce",
+  "programStart",
+  "privileged",
+  "privUid",
+  "privGid",
+  "isolationBackend",
+  "vmCpus",
+  "vmMemory",
+  "vmDisk",
+  "vmKernel",
   "audit",
   "trace",
   "memory",
@@ -131,6 +168,7 @@ function truncate(s: string, max: number): string {
 const EDIT_TOGGLES = [
   "ramDisk",
   "filesystem",
+  "preset",
   "network",
   "netMode",
   "netBackend",
@@ -151,12 +189,14 @@ const EDIT_TOGGLES = [
   "landlock",
   "maskSecrets",
   "antiFingerprint",
+  "privileged",
+  "isolationBackend",
   "audit",
   "trace",
 ] as const;
-const NEW_TOGGLES = ["ramDisk", "encrypt", "filesystem", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect", "security", "seccomp", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "audit", "trace"] as const;
+const NEW_TOGGLES = ["ramDisk", "encrypt", "filesystem", "preset", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect", "security", "seccomp", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "privileged", "isolationBackend", "audit", "trace"] as const;
 
-type GroupId = "network" | "gui" | "protect" | "hardening" | "privacy" | "audit" | "limits";
+type GroupId = "network" | "gui" | "protect" | "hardening" | "privacy" | "triggers" | "programs" | "privileged" | "isolation" | "audit" | "limits";
 type GroupKey = `group:${GroupId}`;
 type AllFormField = FormField | EditField;
 type FormNode = AllFormField | GroupKey;
@@ -172,6 +212,10 @@ const GROUP_LABELS: Record<GroupId, string> = {
   protect: "Protect",
   hardening: "Hardening",
   privacy: "Privacy",
+  triggers: "Triggers",
+  programs: "Programs",
+  privileged: "Privileged",
+  isolation: "Isolation",
   audit: "Audit",
   limits: "Limits",
 };
@@ -182,6 +226,10 @@ const GROUP_CHILDREN: Record<GroupId, FormNode[]> = {
   protect: ["protect", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly"],
   hardening: ["security", "seccomp", "seccompMode", "landlock"],
   privacy: ["maskSecrets", "antiFingerprint"],
+  triggers: ["triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery"],
+  programs: ["programForce", "programStart"],
+  privileged: ["privileged", "privUid", "privGid"],
+  isolation: ["isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel"],
   audit: ["audit", "trace"],
   limits: ["memory", "pids", "cpu"],
 };
@@ -194,11 +242,16 @@ const NEW_TREE: FormNode[] = [
   "ramDisk",
   "encrypt",
   "filesystem",
+  "preset",
   "group:network",
   "group:gui",
   "group:protect",
   "group:hardening",
   "group:privacy",
+  "group:triggers",
+  "group:programs",
+  "group:privileged",
+  "group:isolation",
   "group:audit",
 ];
 
@@ -209,11 +262,16 @@ const EDIT_TREE: FormNode[] = [
   "dataDir",
   "ramDisk",
   "filesystem",
+  "preset",
   "group:network",
   "group:gui",
   "group:protect",
   "group:hardening",
   "group:privacy",
+  "group:triggers",
+  "group:programs",
+  "group:privileged",
+  "group:isolation",
   "group:audit",
   "group:limits",
 ];
@@ -240,6 +298,92 @@ function visibleFormRows(tree: FormNode[], expanded: Set<GroupId>): VisibleFormR
   walk(tree, 0);
   return out;
 }
+
+interface SearchableField {
+  id: AllFormField;
+  depth: number;
+  groups: GroupId[];
+}
+
+function allFormFields(tree: FormNode[]): SearchableField[] {
+  const out: SearchableField[] = [];
+  const walk = (nodes: FormNode[], depth: number, groups: GroupId[]) => {
+    for (const node of nodes) {
+      if (isGroupKey(node)) {
+        const gid = groupIdFromKey(node);
+        walk(GROUP_CHILDREN[gid], depth + 1, [...groups, gid]);
+      } else {
+        out.push({ id: node, depth, groups });
+      }
+    }
+  };
+  walk(tree, 0, []);
+  return out;
+}
+
+function splitCmdList(value: string): string[] {
+  return value
+    .split(" ;; ")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function joinCmdList(values: string[] | undefined): string {
+  return (values ?? []).join(" ;; ");
+}
+
+const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
+  name: "Name",
+  description: "Description",
+  command: "Command",
+  hostname: "Hostname",
+  dataDir: "Data dir",
+  ramDisk: "RAM disk",
+  encrypt: "Encrypt",
+  filesystem: "Filesystem",
+  preset: "Preset",
+  network: "Network",
+  netMode: "Net mode",
+  netBackend: "Net backend",
+  proxy: "Proxy",
+  proxyMode: "Proxy mode",
+  wayland: "Wayland",
+  x11: "X11",
+  audio: "Audio",
+  gpu: "GPU",
+  dbus: "D-Bus",
+  protect: "Portal deny",
+  dbusFilter: "D-Bus filter",
+  nestedWayland: "Nested WL",
+  clipboard: "Clipboard",
+  pulseOnly: "Pulse only",
+  security: "Strict",
+  seccomp: "Seccomp",
+  seccompMode: "Seccomp mode",
+  landlock: "Landlock",
+  maskSecrets: "Mask secrets",
+  antiFingerprint: "Anti-fingerprint",
+  triggerInit: "Trigger init",
+  triggerStart: "Trigger start",
+  triggerStop: "Trigger stop",
+  triggerExit: "Trigger exit",
+  triggerRecovery: "Trigger recovery",
+  programForce: "Force programs",
+  programStart: "Start programs",
+  privileged: "Privileged mode",
+  privUid: "Privileged UID",
+  privGid: "Privileged GID",
+  isolationBackend: "Isolation backend",
+  vmCpus: "VM vCPUs",
+  vmMemory: "VM memory MB",
+  vmDisk: "VM disk MB",
+  vmKernel: "VM kernel",
+  audit: "Audit",
+  trace: "Trace",
+  memory: "Memory MB",
+  pids: "PIDs max",
+  cpu: "CPU %",
+};
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -365,6 +509,22 @@ export function App() {
   const [fLandlock, setFLandlock] = createSignal(false);
   const [fMaskSecrets, setFMaskSecrets] = createSignal(false);
   const [fAntiFingerprint, setFAntiFingerprint] = createSignal(false);
+  const [fPreset, setFPreset] = createSignal("none");
+  const [fTrigInit, setFTrigInit] = createSignal("");
+  const [fTrigStart, setFTrigStart] = createSignal("");
+  const [fTrigStop, setFTrigStop] = createSignal("");
+  const [fTrigExit, setFTrigExit] = createSignal("");
+  const [fTrigRecovery, setFTrigRecovery] = createSignal("");
+  const [fProgramForce, setFProgramForce] = createSignal("");
+  const [fProgramStart, setFProgramStart] = createSignal("");
+  const [fPrivileged, setFPrivileged] = createSignal(false);
+  const [fPrivUid, setFPrivUid] = createSignal("");
+  const [fPrivGid, setFPrivGid] = createSignal("");
+  const [fIsolationBackend, setFIsolationBackend] = createSignal<IsolationBackend>("namespace");
+  const [fVmCpus, setFVmCpus] = createSignal("2");
+  const [fVmMemory, setFVmMemory] = createSignal("1024");
+  const [fVmDisk, setFVmDisk] = createSignal("2048");
+  const [fVmKernel, setFVmKernel] = createSignal("");
   const [fAudit, setFAudit] = createSignal(true);
   const [fTrace, setFTrace] = createSignal(false);
 
@@ -398,6 +558,22 @@ export function App() {
   const [eLandlock, setELandlock] = createSignal(false);
   const [eMaskSecrets, setEMaskSecrets] = createSignal(false);
   const [eAntiFingerprint, setEAntiFingerprint] = createSignal(false);
+  const [ePreset, setEPreset] = createSignal("none");
+  const [eTrigInit, setETrigInit] = createSignal("");
+  const [eTrigStart, setETrigStart] = createSignal("");
+  const [eTrigStop, setETrigStop] = createSignal("");
+  const [eTrigExit, setETrigExit] = createSignal("");
+  const [eTrigRecovery, setETrigRecovery] = createSignal("");
+  const [eProgramForce, setEProgramForce] = createSignal("");
+  const [eProgramStart, setEProgramStart] = createSignal("");
+  const [ePrivileged, setEPrivileged] = createSignal(false);
+  const [ePrivUid, setEPrivUid] = createSignal("");
+  const [ePrivGid, setEPrivGid] = createSignal("");
+  const [eIsolationBackend, setEIsolationBackend] = createSignal<IsolationBackend>("namespace");
+  const [eVmCpus, setEVmCpus] = createSignal("2");
+  const [eVmMemory, setEVmMemory] = createSignal("1024");
+  const [eVmDisk, setEVmDisk] = createSignal("2048");
+  const [eVmKernel, setEVmKernel] = createSignal("");
   const [eAudit, setEAudit] = createSignal(true);
   const [eTrace, setETrace] = createSignal(false);
   const [eMem, setEMem] = createSignal("");
@@ -422,6 +598,11 @@ export function App() {
 
   // run-command form
   const [runCommand, setRunCommand] = createSignal("");
+
+  // search modal (Ctrl+F)
+  const [searchMode, setSearchMode] = createSignal<"boxes" | "new" | "edit">("boxes");
+  const [searchQuery, setSearchQuery] = createSignal("");
+  const [searchIndex, setSearchIndex] = createSignal(0);
 
   // snapshots modal
   const [snapshots, setSnapshots] = createSignal<SnapshotInfo[]>([]);
@@ -511,6 +692,31 @@ export function App() {
         return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fLandlock() ? " · landlock" : ""} · ${fStrict() ? "strict" : "compat"}`;
       case "privacy":
         return [fMaskSecrets() ? "mask" : null, fAntiFingerprint() ? "fingerprint" : null].filter(Boolean).join(" · ") || "off";
+      case "triggers": {
+        const parts = [
+          splitCmdList(fTrigInit()).length ? `init:${splitCmdList(fTrigInit()).length}` : null,
+          splitCmdList(fTrigStart()).length ? `start:${splitCmdList(fTrigStart()).length}` : null,
+          splitCmdList(fTrigStop()).length ? `stop:${splitCmdList(fTrigStop()).length}` : null,
+          splitCmdList(fTrigExit()).length ? `exit:${splitCmdList(fTrigExit()).length}` : null,
+          splitCmdList(fTrigRecovery()).length ? `recovery:${splitCmdList(fTrigRecovery()).length}` : null,
+        ].filter(Boolean);
+        return parts.length ? parts.join(" · ") : "off";
+      }
+      case "programs": {
+        const parts = [
+          splitCmdList(fProgramForce()).length ? `force:${splitCmdList(fProgramForce()).length}` : null,
+          splitCmdList(fProgramStart()).length ? `start:${splitCmdList(fProgramStart()).length}` : null,
+        ].filter(Boolean);
+        return parts.length ? parts.join(" · ") : "off";
+      }
+      case "privileged":
+        return fPrivileged()
+          ? `on${fPrivUid().trim() ? ` · uid ${fPrivUid().trim()}` : ""}${fPrivGid().trim() ? ` · gid ${fPrivGid().trim()}` : ""}`
+          : "off";
+      case "isolation":
+        return fIsolationBackend() === "microvm"
+          ? `microvm · ${fVmCpus() || "2"} vCPU · ${fVmMemory() || "1024"} MB`
+          : "namespace (shared host kernel)";
       case "audit":
         return [fAudit() ? "audit" : null, fTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
@@ -538,6 +744,31 @@ export function App() {
         return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eLandlock() ? " · landlock" : ""} · ${eStrict() ? "strict" : "compat"}`;
       case "privacy":
         return [eMaskSecrets() ? "mask" : null, eAntiFingerprint() ? "fingerprint" : null].filter(Boolean).join(" · ") || "off";
+      case "triggers": {
+        const parts = [
+          splitCmdList(eTrigInit()).length ? `init:${splitCmdList(eTrigInit()).length}` : null,
+          splitCmdList(eTrigStart()).length ? `start:${splitCmdList(eTrigStart()).length}` : null,
+          splitCmdList(eTrigStop()).length ? `stop:${splitCmdList(eTrigStop()).length}` : null,
+          splitCmdList(eTrigExit()).length ? `exit:${splitCmdList(eTrigExit()).length}` : null,
+          splitCmdList(eTrigRecovery()).length ? `recovery:${splitCmdList(eTrigRecovery()).length}` : null,
+        ].filter(Boolean);
+        return parts.length ? parts.join(" · ") : "off";
+      }
+      case "programs": {
+        const parts = [
+          splitCmdList(eProgramForce()).length ? `force:${splitCmdList(eProgramForce()).length}` : null,
+          splitCmdList(eProgramStart()).length ? `start:${splitCmdList(eProgramStart()).length}` : null,
+        ].filter(Boolean);
+        return parts.length ? parts.join(" · ") : "off";
+      }
+      case "privileged":
+        return ePrivileged()
+          ? `on${ePrivUid().trim() ? ` · uid ${ePrivUid().trim()}` : ""}${ePrivGid().trim() ? ` · gid ${ePrivGid().trim()}` : ""}`
+          : "off";
+      case "isolation":
+        return eIsolationBackend() === "microvm"
+          ? `microvm · ${eVmCpus() || "2"} vCPU · ${eVmMemory() || "1024"} MB`
+          : "namespace (shared host kernel)";
       case "audit":
         return [eAudit() ? "audit" : null, eTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
@@ -651,6 +882,7 @@ Keys:
   n            create new sandbox
   d            delete selected sandbox
   Shift+R      refresh now
+  Ctrl+F       search boxes or settings in the current form
   ? / h        this help (y copies help)
   q / Ctrl+C   quit
 
@@ -897,6 +1129,22 @@ Esc clears the selection.
     setFLandlock(false);
     setFMaskSecrets(false);
     setFAntiFingerprint(false);
+    setFPreset("none");
+    setFTrigInit("");
+    setFTrigStart("");
+    setFTrigStop("");
+    setFTrigExit("");
+    setFTrigRecovery("");
+    setFProgramForce("");
+    setFProgramStart("");
+    setFPrivileged(false);
+    setFPrivUid("");
+    setFPrivGid("");
+    setFIsolationBackend("namespace");
+    setFVmCpus("2");
+    setFVmMemory("1024");
+    setFVmDisk("2048");
+    setFVmKernel("");
     setFAudit(true);
     setFTrace(false);
   }
@@ -905,6 +1153,16 @@ Esc clears the selection.
     const name = fName().trim();
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(name)) {
       showToast("error", "Name: [a-zA-Z0-9][a-zA-Z0-9._-]{0,47}");
+      return;
+    }
+    try {
+      parseOptionalId(fPrivUid(), "Privileged UID");
+      parseOptionalId(fPrivGid(), "Privileged GID");
+      parseVmInt(fVmCpus(), "VM vCPUs", 1, 64, 2);
+      parseVmInt(fVmMemory(), "VM memory MB", 128, 262144, 1024);
+      parseVmInt(fVmDisk(), "VM disk MB", 256, 1048576, 2048);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
       return;
     }
     let containerPassword: string | undefined;
@@ -928,6 +1186,32 @@ Esc clears the selection.
             encryptSnapshots: false,
           },
           containerPassword,
+          triggers: {
+            init: splitCmdList(fTrigInit()),
+            start: splitCmdList(fTrigStart()),
+            stop: splitCmdList(fTrigStop()),
+            exit: splitCmdList(fTrigExit()),
+            recovery: splitCmdList(fTrigRecovery()),
+            timeoutMs: 10000,
+          },
+          programs: {
+            force: splitCmdList(fProgramForce()),
+            start: splitCmdList(fProgramStart()),
+          },
+          privileged: {
+            enabled: fPrivileged(),
+            uid: fPrivUid().trim() ? Number(fPrivUid().trim()) : undefined,
+            gid: fPrivGid().trim() ? Number(fPrivGid().trim()) : undefined,
+          },
+          isolation: {
+            backend: fIsolationBackend(),
+            microvm: {
+              vcpus: parseVmInt(fVmCpus(), "VM vCPUs", 1, 64, 2),
+              memoryMb: parseVmInt(fVmMemory(), "VM memory MB", 128, 262144, 1024),
+              diskMb: parseVmInt(fVmDisk(), "VM disk MB", 256, 1048576, 2048),
+              kernel: fVmKernel().trim() || undefined,
+            },
+          },
           filesystemMode: fMode(),
           networkEnabled: fNetMode() !== "isolated",
           networkMode: fNetMode(),
@@ -1015,6 +1299,22 @@ Esc clears the selection.
     setELandlock(c.security.landlock.enabled);
     setEMaskSecrets(c.privacy.maskSecrets);
     setEAntiFingerprint(c.privacy.antiFingerprint);
+    setEPreset(c.preset && (PRESET_NAMES as readonly string[]).includes(c.preset) ? c.preset : "none");
+    setETrigInit(joinCmdList(c.triggers?.init));
+    setETrigStart(joinCmdList(c.triggers?.start));
+    setETrigStop(joinCmdList(c.triggers?.stop));
+    setETrigExit(joinCmdList(c.triggers?.exit));
+    setETrigRecovery(joinCmdList(c.triggers?.recovery));
+    setEProgramForce(joinCmdList(c.programs?.force));
+    setEProgramStart(joinCmdList(c.programs?.start));
+    setEPrivileged(Boolean(c.privileged?.enabled));
+    setEPrivUid(c.privileged?.uid !== undefined ? String(c.privileged.uid) : "");
+    setEPrivGid(c.privileged?.gid !== undefined ? String(c.privileged.gid) : "");
+    setEIsolationBackend(c.isolation?.backend === "microvm" ? "microvm" : "namespace");
+    setEVmCpus(String(c.isolation?.microvm?.vcpus ?? 2));
+    setEVmMemory(String(c.isolation?.microvm?.memoryMb ?? 1024));
+    setEVmDisk(String(c.isolation?.microvm?.diskMb ?? 2048));
+    setEVmKernel(c.isolation?.microvm?.kernel ?? "");
     setEAudit(c.audit ?? true);
     setETrace(c.trace ?? false);
     setEMem(c.limits.memoryMb ? String(c.limits.memoryMb) : "");
@@ -1023,6 +1323,118 @@ Esc clears the selection.
     setEField("description");
     setEExpanded(new Set<GroupId>());
     setView("edit");
+  }
+
+  function parseOptionalId(value: string, label: string): number | undefined {
+    const v = value.trim();
+    if (!v) return undefined;
+    if (!/^\d+$/.test(v)) throw new Error(`${label}: non-negative integer or empty`);
+    const n = Number(v);
+    if (!Number.isSafeInteger(n) || n > 4294967294) throw new Error(`${label}: id out of range`);
+    return n;
+  }
+
+  function parseVmInt(value: string, label: string, min: number, max: number, fallback: number): number {
+    const v = value.trim();
+    if (!v) return fallback;
+    if (!/^\d+$/.test(v)) throw new Error(`${label}: integer ${min}..${max}`);
+    const n = Number(v);
+    if (!Number.isSafeInteger(n) || n < min || n > max) throw new Error(`${label}: integer ${min}..${max}`);
+    return n;
+  }
+
+  function applyPresetToNew(name: string) {
+    const preset = PRESETS.find((p) => p.name === name);
+    if (!preset) return;
+    const patch = preset.patch;
+    if (patch.gui) {
+      if (patch.gui.enabled === false) {
+        setFWayland(false);
+        setFX11(false);
+        setFAudio(false);
+        setFGpu(false);
+        setFDbus(false);
+      }
+      if (patch.gui.wayland !== undefined) setFWayland(patch.gui.wayland);
+      if (patch.gui.x11 !== undefined) setFX11(patch.gui.x11);
+      if (patch.gui.audio !== undefined) setFAudio(patch.gui.audio);
+      if (patch.gui.gpu !== undefined) setFGpu(patch.gui.gpu);
+      if (patch.gui.dbus !== undefined) setFDbus(patch.gui.dbus);
+      if (patch.gui.dbusFilter !== undefined) setFDbusFilter(patch.gui.dbusFilter);
+      if (patch.gui.nestedWayland !== undefined) setFNestedWayland(patch.gui.nestedWayland);
+      if (patch.gui.clipboard !== undefined) setFClipboard(patch.gui.clipboard);
+      if (patch.gui.audioPolicy !== undefined) setFPulseOnly(patch.gui.audioPolicy === "pulse");
+      if (patch.gui.protect !== undefined) setFProtect(patch.gui.protect);
+    }
+    if (patch.security) {
+      if (patch.security.seccomp !== undefined) setFSeccomp(patch.security.seccomp);
+      if (patch.security.seccompMode !== undefined) setFSeccompMode(patch.security.seccompMode);
+      if (patch.security.disableUserns !== undefined) setFStrict(patch.security.disableUserns);
+      if (patch.security.landlock?.enabled !== undefined) setFLandlock(patch.security.landlock.enabled);
+    }
+    if (patch.privacy) {
+      if (patch.privacy.maskSecrets !== undefined) setFMaskSecrets(patch.privacy.maskSecrets);
+      const fp = patch.privacy.fingerprint;
+      if (patch.privacy.antiFingerprint !== undefined) setFAntiFingerprint(patch.privacy.antiFingerprint);
+      else if (fp && Object.values(fp).some((v) => v === true)) setFAntiFingerprint(true);
+    }
+    if (patch.network) {
+      if (patch.network.mode !== undefined) {
+        setFNetMode(patch.network.mode);
+        setFNet(patch.network.mode !== "isolated");
+      }
+      if (patch.network.proxy !== undefined) setFProxy(patch.network.proxy ?? "");
+      if (patch.network.proxyMode !== undefined) setFProxyMode(patch.network.proxyMode);
+    }
+    if (patch.audit !== undefined) setFAudit(patch.audit);
+    if (patch.trace !== undefined) setFTrace(patch.trace);
+  }
+
+  function applyPresetToEdit(name: string) {
+    const preset = PRESETS.find((p) => p.name === name);
+    if (!preset) return;
+    const patch = preset.patch;
+    if (patch.gui) {
+      if (patch.gui.enabled === false) {
+        setEWayland(false);
+        setEX11(false);
+        setEAudio(false);
+        setEGpu(false);
+        setEDbus(false);
+      }
+      if (patch.gui.wayland !== undefined) setEWayland(patch.gui.wayland);
+      if (patch.gui.x11 !== undefined) setEX11(patch.gui.x11);
+      if (patch.gui.audio !== undefined) setEAudio(patch.gui.audio);
+      if (patch.gui.gpu !== undefined) setEGpu(patch.gui.gpu);
+      if (patch.gui.dbus !== undefined) setEDbus(patch.gui.dbus);
+      if (patch.gui.dbusFilter !== undefined) setEDbusFilter(patch.gui.dbusFilter);
+      if (patch.gui.nestedWayland !== undefined) setENestedWayland(patch.gui.nestedWayland);
+      if (patch.gui.clipboard !== undefined) setEClipboard(patch.gui.clipboard);
+      if (patch.gui.audioPolicy !== undefined) setEPulseOnly(patch.gui.audioPolicy === "pulse");
+      if (patch.gui.protect !== undefined) setEProtect(patch.gui.protect);
+    }
+    if (patch.security) {
+      if (patch.security.seccomp !== undefined) setESeccomp(patch.security.seccomp);
+      if (patch.security.seccompMode !== undefined) setESeccompMode(patch.security.seccompMode);
+      if (patch.security.disableUserns !== undefined) setEStrict(patch.security.disableUserns);
+      if (patch.security.landlock?.enabled !== undefined) setELandlock(patch.security.landlock.enabled);
+    }
+    if (patch.privacy) {
+      if (patch.privacy.maskSecrets !== undefined) setEMaskSecrets(patch.privacy.maskSecrets);
+      const fp = patch.privacy.fingerprint;
+      if (patch.privacy.antiFingerprint !== undefined) setEAntiFingerprint(patch.privacy.antiFingerprint);
+      else if (fp && Object.values(fp).some((v) => v === true)) setEAntiFingerprint(true);
+    }
+    if (patch.network) {
+      if (patch.network.mode !== undefined) {
+        setENetMode(patch.network.mode);
+        setENet(patch.network.mode !== "isolated");
+      }
+      if (patch.network.proxy !== undefined) setEProxy(patch.network.proxy ?? "");
+      if (patch.network.proxyMode !== undefined) setEProxyMode(patch.network.proxyMode);
+    }
+    if (patch.audit !== undefined) setEAudit(patch.audit);
+    if (patch.trace !== undefined) setETrace(patch.trace);
   }
 
   function parseLimitField(value: string, label: string): number | undefined {
@@ -1040,6 +1452,11 @@ Esc clears the selection.
       const memoryMb = parseLimitField(eMem(), "Memory MB");
       const pidsMax = parseLimitField(ePids(), "PIDs max");
       const cpuPercent = parseLimitField(eCpu(), "CPU %");
+      const privUid = parseOptionalId(ePrivUid(), "Privileged UID");
+      const privGid = parseOptionalId(ePrivGid(), "Privileged GID");
+      const vmCpus = parseVmInt(eVmCpus(), "VM vCPUs", 1, 64, 2);
+      const vmMemory = parseVmInt(eVmMemory(), "VM memory MB", 128, 262144, 1024);
+      const vmDisk = parseVmInt(eVmDisk(), "VM disk MB", 256, 1048576, 2048);
       const gui: GuiConfig = {
         ...box.config.gui,
         enabled: eWayland() || eX11() || eAudio() || eGpu() || eDbus(),
@@ -1087,6 +1504,28 @@ Esc clears the selection.
             eAntiFingerprint() === box.config.privacy.antiFingerprint
               ? { ...box.config.privacy.fingerprint }
               : { machineId: eAntiFingerprint(), passwd: eAntiFingerprint(), mac: eAntiFingerprint(), ip: eAntiFingerprint() },
+        },
+        triggers: {
+          init: splitCmdList(eTrigInit()),
+          start: splitCmdList(eTrigStart()),
+          stop: splitCmdList(eTrigStop()),
+          exit: splitCmdList(eTrigExit()),
+          recovery: splitCmdList(eTrigRecovery()),
+          timeoutMs: box.config.triggers?.timeoutMs ?? 10000,
+        },
+        programs: {
+          force: splitCmdList(eProgramForce()),
+          start: splitCmdList(eProgramStart()),
+        },
+        privileged: { enabled: ePrivileged(), uid: privUid, gid: privGid },
+        isolation: {
+          backend: eIsolationBackend(),
+          microvm: {
+            vcpus: vmCpus,
+            memoryMb: vmMemory,
+            diskMb: vmDisk,
+            kernel: eVmKernel().trim() || undefined,
+          },
         },
         audit: eAudit(),
         trace: eTrace(),
@@ -1592,6 +2031,32 @@ Esc clears the selection.
         return { get: fDataDir, set: setFDataDir };
       case "proxy":
         return { get: fProxy, set: setFProxy };
+      case "triggerInit":
+        return { get: fTrigInit, set: setFTrigInit };
+      case "triggerStart":
+        return { get: fTrigStart, set: setFTrigStart };
+      case "triggerStop":
+        return { get: fTrigStop, set: setFTrigStop };
+      case "triggerExit":
+        return { get: fTrigExit, set: setFTrigExit };
+      case "triggerRecovery":
+        return { get: fTrigRecovery, set: setFTrigRecovery };
+      case "programForce":
+        return { get: fProgramForce, set: setFProgramForce };
+      case "programStart":
+        return { get: fProgramStart, set: setFProgramStart };
+      case "privUid":
+        return { get: fPrivUid, set: setFPrivUid };
+      case "privGid":
+        return { get: fPrivGid, set: setFPrivGid };
+      case "vmCpus":
+        return { get: fVmCpus, set: setFVmCpus };
+      case "vmMemory":
+        return { get: fVmMemory, set: setFVmMemory };
+      case "vmDisk":
+        return { get: fVmDisk, set: setFVmDisk };
+      case "vmKernel":
+        return { get: fVmKernel, set: setFVmKernel };
       default:
         return undefined;
     }
@@ -1623,6 +2088,32 @@ Esc clears the selection.
         return { get: ePids, set: setEPids };
       case "cpu":
         return { get: eCpu, set: setECpu };
+      case "triggerInit":
+        return { get: eTrigInit, set: setETrigInit };
+      case "triggerStart":
+        return { get: eTrigStart, set: setETrigStart };
+      case "triggerStop":
+        return { get: eTrigStop, set: setETrigStop };
+      case "triggerExit":
+        return { get: eTrigExit, set: setETrigExit };
+      case "triggerRecovery":
+        return { get: eTrigRecovery, set: setETrigRecovery };
+      case "programForce":
+        return { get: eProgramForce, set: setEProgramForce };
+      case "programStart":
+        return { get: eProgramStart, set: setEProgramStart };
+      case "privUid":
+        return { get: ePrivUid, set: setEPrivUid };
+      case "privGid":
+        return { get: ePrivGid, set: setEPrivGid };
+      case "vmCpus":
+        return { get: eVmCpus, set: setEVmCpus };
+      case "vmMemory":
+        return { get: eVmMemory, set: setEVmMemory };
+      case "vmDisk":
+        return { get: eVmDisk, set: setEVmDisk };
+      case "vmKernel":
+        return { get: eVmKernel, set: setEVmKernel };
       default:
         return undefined;
     }
@@ -1643,6 +2134,11 @@ Esc clears the selection.
       return;
     }
     const text = raw.replace(/\r?\n/g, " ");
+    if (view() === "search") {
+      setSearchQuery((q) => q + text);
+      setSearchIndex(0);
+      return;
+    }
     if (view() === "password") {
       setPasswordValue(passwordValue() + text);
     } else if (view() === "new") {
@@ -1711,6 +2207,36 @@ Esc clears the selection.
       }
       if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
         setPasswordValue((v) => v + key.sequence);
+        return;
+      }
+      return;
+    }
+
+    if (view() === "search") {
+      if (name === "escape") {
+        closeSearch();
+        return;
+      }
+      if (name === "backspace") {
+        setSearchQuery((q) => q.slice(0, -1));
+        setSearchIndex(0);
+        return;
+      }
+      if (name === "up" || name === "k") {
+        setSearchIndex((i) => Math.max(0, i - 1));
+        return;
+      }
+      if (name === "down" || name === "j") {
+        setSearchIndex((i) => Math.min(Math.max(0, searchResults().length - 1), i + 1));
+        return;
+      }
+      if (name === "return" || name === "enter") {
+        applySearchSelection();
+        return;
+      }
+      if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+        setSearchQuery((q) => q + key.sequence);
+        setSearchIndex(0);
         return;
       }
       return;
@@ -1879,6 +2405,10 @@ Esc clears the selection.
         void saveEdit();
         return;
       }
+      if (key.ctrl && name === "f") {
+        openSearch("edit");
+        return;
+      }
       if (name === "tab" || name === "down") {
         cycleEditField(1);
         return;
@@ -1908,6 +2438,23 @@ Esc clears the selection.
           case "ramDisk":
             setERamDisk(!eRamDisk());
             return;
+          case "preset": {
+            const idx = (PRESET_NAMES as readonly string[]).indexOf(ePreset());
+            const delta = name === "left" ? -1 : 1;
+            const next = PRESET_NAMES[(idx + delta + PRESET_NAMES.length) % PRESET_NAMES.length];
+            setEPreset(next);
+            if (next !== "none") applyPresetToEdit(next);
+            return;
+          }
+          case "privileged":
+            setEPrivileged(!ePrivileged());
+            return;
+          case "isolationBackend": {
+            const idx = ISOLATION_BACKENDS.indexOf(eIsolationBackend());
+            const delta = name === "left" ? -1 : 1;
+            setEIsolationBackend(ISOLATION_BACKENDS[(idx + delta + ISOLATION_BACKENDS.length) % ISOLATION_BACKENDS.length]);
+            return;
+          }
           case "filesystem": {
             const idx = FS_MODES.indexOf(eMode());
             const delta = name === "left" ? -1 : 1;
@@ -2029,7 +2576,11 @@ Esc clears the selection.
           return;
         }
         if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
-          if ((eField() === "memory" || eField() === "pids" || eField() === "cpu") && !/[0-9]/.test(key.sequence)) return;
+          if (
+            (eField() === "memory" || eField() === "pids" || eField() === "cpu" || eField() === "privUid" || eField() === "privGid" || eField() === "vmCpus" || eField() === "vmMemory" || eField() === "vmDisk") &&
+            !/[0-9]/.test(key.sequence)
+          )
+            return;
           tf.set(tf.get() + key.sequence);
           return;
         }
@@ -2038,6 +2589,10 @@ Esc clears the selection.
     }
 
     if (view() === "new") {
+      if (key.ctrl && name === "f") {
+        openSearch("new");
+        return;
+      }
       if (name === "tab" || name === "down") {
         cycleField(1);
         return;
@@ -2070,6 +2625,23 @@ Esc clears the selection.
           case "encrypt":
             setFEncrypt(!fEncrypt());
             return;
+          case "preset": {
+            const idx = (PRESET_NAMES as readonly string[]).indexOf(fPreset());
+            const delta = name === "left" ? -1 : 1;
+            const next = PRESET_NAMES[(idx + delta + PRESET_NAMES.length) % PRESET_NAMES.length];
+            setFPreset(next);
+            if (next !== "none") applyPresetToNew(next);
+            return;
+          }
+          case "privileged":
+            setFPrivileged(!fPrivileged());
+            return;
+          case "isolationBackend": {
+            const idx = ISOLATION_BACKENDS.indexOf(fIsolationBackend());
+            const delta = name === "left" ? -1 : 1;
+            setFIsolationBackend(ISOLATION_BACKENDS[(idx + delta + ISOLATION_BACKENDS.length) % ISOLATION_BACKENDS.length]);
+            return;
+          }
           case "filesystem": {
             const idx = FS_MODES.indexOf(fMode());
             const delta = name === "left" ? -1 : 1;
@@ -2191,6 +2763,11 @@ Esc clears the selection.
           return;
         }
         if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+          if (
+            (field() === "privUid" || field() === "privGid" || field() === "vmCpus" || field() === "vmMemory" || field() === "vmDisk") &&
+            !/[0-9]/.test(key.sequence)
+          )
+            return;
           tf.set(tf.get() + key.sequence);
           return;
         }
@@ -2215,6 +2792,10 @@ Esc clears the selection.
     }
 
     // main view
+    if (key.ctrl && name === "f") {
+      openSearch("boxes");
+      return;
+    }
     if (name === "q" || (key.ctrl && name === "c")) {
       process.exit(0);
     }
@@ -2475,6 +3056,178 @@ Esc clears the selection.
     return { start, lines: list.slice(start, start + h) };
   };
 
+  function searchFieldValue(field: AllFormField, mode: "new" | "edit"): string {
+    const isNew = mode === "new";
+    const b = (v: boolean) => (v ? "true" : "false");
+    switch (field) {
+      case "name":
+        return isNew ? fName() : "";
+      case "description":
+        return isNew ? fDesc() : eDesc();
+      case "command":
+        return isNew ? fCommand() : eCommand();
+      case "hostname":
+        return eHostname();
+      case "dataDir":
+        return isNew ? fDataDir() : eDataDir();
+      case "ramDisk":
+        return b(isNew ? fRamDisk() : eRamDisk());
+      case "encrypt":
+        return b(fEncrypt());
+      case "filesystem":
+        return isNew ? fMode() : eMode();
+      case "preset":
+        return isNew ? fPreset() : ePreset();
+      case "network":
+        return b(isNew ? fNet() : eNet());
+      case "netMode":
+        return isNew ? fNetMode() : eNetMode();
+      case "netBackend":
+        return isNew ? fNetBackend() : eNetBackend();
+      case "proxy":
+        return isNew ? fProxy() : eProxy();
+      case "proxyMode":
+        return isNew ? fProxyMode() : eProxyMode();
+      case "wayland":
+        return b(isNew ? fWayland() : eWayland());
+      case "x11":
+        return b(isNew ? fX11() : eX11());
+      case "audio":
+        return b(isNew ? fAudio() : eAudio());
+      case "gpu":
+        return b(isNew ? fGpu() : eGpu());
+      case "dbus":
+        return b(isNew ? fDbus() : eDbus());
+      case "protect":
+        return b(isNew ? fProtect() : eProtect());
+      case "dbusFilter":
+        return b(isNew ? fDbusFilter() : eDbusFilter());
+      case "nestedWayland":
+        return b(isNew ? fNestedWayland() : eNestedWayland());
+      case "clipboard":
+        return isNew ? fClipboard() : eClipboard();
+      case "pulseOnly":
+        return b(isNew ? fPulseOnly() : ePulseOnly());
+      case "security":
+        return (isNew ? fStrict() : eStrict()) ? "strict" : "compat";
+      case "seccomp":
+        return b(isNew ? fSeccomp() : eSeccomp());
+      case "seccompMode":
+        return isNew ? fSeccompMode() : eSeccompMode();
+      case "landlock":
+        return b(isNew ? fLandlock() : eLandlock());
+      case "maskSecrets":
+        return b(isNew ? fMaskSecrets() : eMaskSecrets());
+      case "antiFingerprint":
+        return b(isNew ? fAntiFingerprint() : eAntiFingerprint());
+      case "triggerInit":
+        return isNew ? fTrigInit() : eTrigInit();
+      case "triggerStart":
+        return isNew ? fTrigStart() : eTrigStart();
+      case "triggerStop":
+        return isNew ? fTrigStop() : eTrigStop();
+      case "triggerExit":
+        return isNew ? fTrigExit() : eTrigExit();
+      case "triggerRecovery":
+        return isNew ? fTrigRecovery() : eTrigRecovery();
+      case "programForce":
+        return isNew ? fProgramForce() : eProgramForce();
+      case "programStart":
+        return isNew ? fProgramStart() : eProgramStart();
+      case "privileged":
+        return b(isNew ? fPrivileged() : ePrivileged());
+      case "privUid":
+        return isNew ? fPrivUid() : ePrivUid();
+      case "privGid":
+        return isNew ? fPrivGid() : ePrivGid();
+      case "isolationBackend":
+        return isNew ? fIsolationBackend() : eIsolationBackend();
+      case "vmCpus":
+        return isNew ? fVmCpus() : eVmCpus();
+      case "vmMemory":
+        return isNew ? fVmMemory() : eVmMemory();
+      case "vmDisk":
+        return isNew ? fVmDisk() : eVmDisk();
+      case "vmKernel":
+        return isNew ? fVmKernel() : eVmKernel();
+      case "audit":
+        return b(isNew ? fAudit() : eAudit());
+      case "trace":
+        return b(isNew ? fTrace() : eTrace());
+      case "memory":
+        return eMem();
+      case "pids":
+        return ePids();
+      case "cpu":
+        return eCpu();
+    }
+  }
+
+  const searchResults = createMemo(() => {
+    const q = searchQuery().trim().toLowerCase();
+    if (searchMode() === "boxes") {
+      return boxes()
+        .map((box, index) => ({
+          kind: "box" as const,
+          index,
+          box,
+          text: `${box.config.name} ${box.config.description ?? ""} ${box.runtime.status} ${JSON.stringify(box.config)}`.toLowerCase(),
+        }))
+        .filter((r) => !q || r.text.includes(q));
+    }
+    const mode = searchMode() === "new" ? "new" : "edit";
+    const tree = mode === "new" ? NEW_TREE : EDIT_TREE;
+    return allFormFields(tree)
+      .map((f) => ({
+        kind: "field" as const,
+        field: f,
+        label: FIELD_LABELS[f.id] ?? f.id,
+        value: searchFieldValue(f.id, mode),
+        path: f.groups.map((g) => GROUP_LABELS[g]).join(" › "),
+      }))
+      .filter((r) => !q || `${r.label} ${r.path} ${r.value}`.toLowerCase().includes(q));
+  });
+
+  function openSearch(mode: "boxes" | "new" | "edit") {
+    setSearchMode(mode);
+    setSearchQuery("");
+    setSearchIndex(0);
+    setView("search");
+  }
+
+  function closeSearch() {
+    setView(searchMode() === "boxes" ? "main" : (searchMode() as View));
+  }
+
+  function applySearchSelection() {
+    const results = searchResults();
+    if (results.length === 0) return;
+    const res = results[Math.min(searchIndex(), results.length - 1)];
+    if (res.kind === "box") {
+      setSelected(res.index);
+      setView("main");
+      refreshActivePreview();
+      return;
+    }
+    if (searchMode() === "new") {
+      setFExpanded((prev) => {
+        const next = new Set(prev);
+        for (const g of res.field.groups) next.add(g);
+        return next;
+      });
+      setField(res.field.id);
+      setView("new");
+    } else {
+      setEExpanded((prev) => {
+        const next = new Set(prev);
+        for (const g of res.field.groups) next.add(g);
+        return next;
+      });
+      setEField(res.field.id);
+      setView("edit");
+    }
+  }
+
   function renderNewRow(row: VisibleFormRow) {
     const indent = row.depth * 2;
     if (isGroupKey(row.id)) {
@@ -2510,6 +3263,16 @@ Esc clears the selection.
         return <ToggleRow indent={indent} label="RAM disk" focused={field() === "ramDisk"} on={fRamDisk()} note="tmpfs data path (/dev/shm)" />;
       case "encrypt":
         return <ToggleRow indent={indent} label="Encrypt" focused={field() === "encrypt"} on={fEncrypt()} note="encrypted container (asks password)" />;
+      case "preset":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Preset"
+            value={fPreset()}
+            focused={field() === "preset"}
+            note={truncate(PRESETS.find((p) => p.name === fPreset())?.description ?? "manual settings", 34)}
+          />
+        );
       case "filesystem":
         return (
           <box flexDirection="row" gap={1} paddingLeft={indent}>
@@ -2620,6 +3383,44 @@ Esc clears the selection.
         return <ToggleRow indent={indent} label="Mask secrets" focused={field() === "maskSecrets"} on={fMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
       case "antiFingerprint":
         return <ToggleRow indent={indent} label="Anti-fingerprint" focused={field() === "antiFingerprint"} on={fAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
+      case "triggerInit":
+        return <FormTextRow indent={indent} label="Init cmd" value={fTrigInit()} focused={field() === "triggerInit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerStart":
+        return <FormTextRow indent={indent} label="Start cmd" value={fTrigStart()} focused={field() === "triggerStart"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerStop":
+        return <FormTextRow indent={indent} label="Stop cmd" value={fTrigStop()} focused={field() === "triggerStop"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerExit":
+        return <FormTextRow indent={indent} label="Exit cmd" value={fTrigExit()} focused={field() === "triggerExit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerRecovery":
+        return <FormTextRow indent={indent} label="Recovery" value={fTrigRecovery()} focused={field() === "triggerRecovery"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "programForce":
+        return <FormTextRow indent={indent} label="Force cmds" value={fProgramForce()} focused={field() === "programForce"} placeholder="firefox ;; code (patterns)" />;
+      case "programStart":
+        return <FormTextRow indent={indent} label="Start cmds" value={fProgramStart()} focused={field() === "programStart"} placeholder="firefox ;; xterm (in box)" />;
+      case "privileged":
+        return <ToggleRow indent={indent} label="Enabled" focused={field() === "privileged"} on={fPrivileged()} note="helper relays for ports <1024 / privileged mode" />;
+      case "privUid":
+        return <FormTextRow indent={indent} label="UID" value={fPrivUid()} focused={field() === "privUid"} placeholder="default (in-sandbox uid)" />;
+      case "privGid":
+        return <FormTextRow indent={indent} label="GID" value={fPrivGid()} focused={field() === "privGid"} placeholder="default (in-sandbox gid)" />;
+      case "isolationBackend":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Backend"
+            value={fIsolationBackend()}
+            focused={field() === "isolationBackend"}
+            note={fIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel" : "namespaces (shared host kernel)"}
+          />
+        );
+      case "vmCpus":
+        return <FormTextRow indent={indent} label="vCPUs" value={fVmCpus()} focused={field() === "vmCpus"} placeholder="2" />;
+      case "vmMemory":
+        return <FormTextRow indent={indent} label="Memory MB" value={fVmMemory()} focused={field() === "vmMemory"} placeholder="1024" />;
+      case "vmDisk":
+        return <FormTextRow indent={indent} label="Disk MB" value={fVmDisk()} focused={field() === "vmDisk"} placeholder="2048" />;
+      case "vmKernel":
+        return <FormTextRow indent={indent} label="Kernel" value={fVmKernel()} focused={field() === "vmKernel"} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
       case "audit":
         return <ToggleRow indent={indent} label="Audit" focused={field() === "audit"} on={fAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
@@ -2662,6 +3463,16 @@ Esc clears the selection.
         );
       case "ramDisk":
         return <ToggleRow indent={indent} label="RAM disk" focused={eField() === "ramDisk"} on={eRamDisk()} note="tmpfs data path (/dev/shm)" />;
+      case "preset":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Preset"
+            value={ePreset()}
+            focused={eField() === "preset"}
+            note={truncate(PRESETS.find((p) => p.name === ePreset())?.description ?? "manual settings", 34)}
+          />
+        );
       case "filesystem":
         return (
           <box flexDirection="row" gap={1} paddingLeft={indent}>
@@ -2772,6 +3583,44 @@ Esc clears the selection.
         return <ToggleRow indent={indent} label="Mask secrets" focused={eField() === "maskSecrets"} on={eMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
       case "antiFingerprint":
         return <ToggleRow indent={indent} label="Anti-fingerprint" focused={eField() === "antiFingerprint"} on={eAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
+      case "triggerInit":
+        return <FormTextRow indent={indent} label="Init cmd" value={eTrigInit()} focused={eField() === "triggerInit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerStart":
+        return <FormTextRow indent={indent} label="Start cmd" value={eTrigStart()} focused={eField() === "triggerStart"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerStop":
+        return <FormTextRow indent={indent} label="Stop cmd" value={eTrigStop()} focused={eField() === "triggerStop"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerExit":
+        return <FormTextRow indent={indent} label="Exit cmd" value={eTrigExit()} focused={eField() === "triggerExit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "triggerRecovery":
+        return <FormTextRow indent={indent} label="Recovery" value={eTrigRecovery()} focused={eField() === "triggerRecovery"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+      case "programForce":
+        return <FormTextRow indent={indent} label="Force cmds" value={eProgramForce()} focused={eField() === "programForce"} placeholder="firefox ;; code (patterns)" />;
+      case "programStart":
+        return <FormTextRow indent={indent} label="Start cmds" value={eProgramStart()} focused={eField() === "programStart"} placeholder="firefox ;; xterm (in box)" />;
+      case "privileged":
+        return <ToggleRow indent={indent} label="Enabled" focused={eField() === "privileged"} on={ePrivileged()} note="helper relays for ports <1024 / privileged mode" />;
+      case "privUid":
+        return <FormTextRow indent={indent} label="UID" value={ePrivUid()} focused={eField() === "privUid"} placeholder="default (in-sandbox uid)" />;
+      case "privGid":
+        return <FormTextRow indent={indent} label="GID" value={ePrivGid()} focused={eField() === "privGid"} placeholder="default (in-sandbox gid)" />;
+      case "isolationBackend":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Backend"
+            value={eIsolationBackend()}
+            focused={eField() === "isolationBackend"}
+            note={eIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel" : "namespaces (shared host kernel)"}
+          />
+        );
+      case "vmCpus":
+        return <FormTextRow indent={indent} label="vCPUs" value={eVmCpus()} focused={eField() === "vmCpus"} placeholder="2" />;
+      case "vmMemory":
+        return <FormTextRow indent={indent} label="Memory MB" value={eVmMemory()} focused={eField() === "vmMemory"} placeholder="1024" />;
+      case "vmDisk":
+        return <FormTextRow indent={indent} label="Disk MB" value={eVmDisk()} focused={eField() === "vmDisk"} placeholder="2048" />;
+      case "vmKernel":
+        return <FormTextRow indent={indent} label="Kernel" value={eVmKernel()} focused={eField() === "vmKernel"} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
       case "audit":
         return <ToggleRow indent={indent} label="Audit" focused={eField() === "audit"} on={eAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
@@ -2786,6 +3635,15 @@ Esc clears the selection.
         return null;
     }
   }
+
+  const searchVisibleRows = () => Math.max(5, termHeight() - 14);
+  const searchWindow = () => {
+    const list = searchResults();
+    const h = searchVisibleRows();
+    const idx = Math.min(searchIndex(), Math.max(0, list.length - 1));
+    const start = Math.max(0, Math.min(idx - Math.floor(h / 2), Math.max(0, list.length - h)));
+    return { start, lines: list.slice(start, start + h) };
+  };
 
   let previewBodyEl: { height: number } | undefined;
   const syncPreviewRows = () => {
@@ -2997,6 +3855,17 @@ Esc clears the selection.
                         {box().config.filesystem.mode}
                       </text>
                     </box>
+                    <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>backend</text>
+                      <text fg={box().config.isolation?.backend === "microvm" ? theme.success : theme.text}>
+                        {truncate(
+                          box().config.isolation?.backend === "microvm"
+                            ? `microvm (${box().config.isolation.microvm.vcpus} vCPU · ${box().config.isolation.microvm.memoryMb} MB)`
+                            : "namespace (shared kernel)",
+                          30,
+                        )}
+                      </text>
+                    </box>
                     <Show when={box().config.ramDisk || box().config.encryption.enabled}>
                       <box flexDirection="row" gap={2}>
                         <text fg={theme.dim}>storage</text>
@@ -3026,14 +3895,18 @@ Esc clears the selection.
                               : theme.info
                         }
                       >
-                        {box().config.network.mode === "managed"
-                          ? `managed (${box().runtime.netBackend ?? "netns"}+nft)`
-                          : box().config.network.mode === "host"
-                            ? "host (shared netns)"
-                            : "isolated (private)"}
+                        {box().config.isolation?.backend === "microvm"
+                          ? box().config.network.mode === "isolated"
+                            ? "isolated (no NIC)"
+                            : `user-net (NAT · ${box().config.network.ports.length}p)`
+                          : box().config.network.mode === "managed"
+                            ? `managed (${box().runtime.netBackend ?? "netns"}+nft)`
+                            : box().config.network.mode === "host"
+                              ? "host (shared netns)"
+                              : "isolated (private)"}
                       </text>
                     </box>
-                    <Show when={box().config.network.mode === "managed"}>
+                    <Show when={box().config.network.mode === "managed" && box().config.isolation?.backend !== "microvm"}>
                       <box flexDirection="row" gap={2}>
                         <text fg={theme.dim}>net policy</text>
                         <text fg={theme.muted}>
@@ -3695,10 +4568,85 @@ Esc clears the selection.
             <text fg={theme.text}>n            create new sandbox</text>
             <text fg={theme.text}>d            delete selected sandbox</text>
             <text fg={theme.text}>Shift+R      refresh now</text>
+            <text fg={theme.text}>Ctrl+F       search boxes / settings</text>
             <text fg={theme.text}>? / h        this help</text>
             <text fg={theme.text}>q / Ctrl+C   quit</text>
           </box>
           <text fg={theme.dim}>Esc / Enter close · y copy help</text>
+        </box>
+      </Show>
+
+      <Show when={view() === "search"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
+          top={Math.max(1, Math.floor((termHeight() - Math.min(termHeight(), searchResults().length + 8)) / 2))}
+          width={78}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title={` Search — ${
+            searchMode() === "boxes" ? "Sandboxes" : searchMode() === "new" ? "New Sandbox settings" : "Edit Sandbox settings"
+          } `}
+          titleColor={theme.accent}
+          gap={1}
+        >
+          <box flexDirection="row" gap={1}>
+            <text fg={theme.accent}>›</text>
+            <text fg={theme.textBright}>{searchQuery()}</text>
+            <text fg={theme.accent}>▌</text>
+          </box>
+          <box flexDirection="column" flexGrow={1} minHeight={0} overflow="hidden" gap={0}>
+            <Show
+              when={searchResults().length > 0}
+              fallback={<text fg={theme.dim}>No matches — type a box name or a setting (e.g. network, clipboard, trigger)</text>}
+            >
+              <For each={searchWindow().lines}>
+                {(res, i) => {
+                  const actual = () => searchWindow().start + i();
+                  const active = () => actual() === searchIndex();
+                  return (
+                    <box flexDirection="row" gap={1} backgroundColor={active() ? theme.panelAlt : undefined}>
+                      <text fg={active() ? theme.accent : theme.dim}>{active() ? "▸" : " "}</text>
+                      <Show
+                        when={res.kind === "box"}
+                        fallback={
+                          <>
+                            <text fg={theme.dim}>
+                              {truncate(res.kind === "field" ? `${res.path ? `${res.path} › ` : ""}` : "", 26).padEnd(26)}
+                            </text>
+                            <text fg={active() ? theme.textBright : theme.text}>
+                              {truncate(res.kind === "field" ? res.label : "", 16).padEnd(16)}
+                            </text>
+                            <text fg={theme.muted}>{truncate(res.kind === "field" ? res.value : "", 24)}</text>
+                          </>
+                        }
+                      >
+                        {res.kind === "box" ? (
+                          <>
+                            <text fg={active() ? theme.textBright : theme.text}>{truncate(res.box.config.name, 20).padEnd(20)}</text>
+                            <text fg={statusColor(res.box.runtime.status)}>{res.box.runtime.status.padEnd(8)}</text>
+                            <text fg={theme.muted}>
+                              {truncate(res.box.config.description || res.box.config.network.mode, 36)}
+                            </text>
+                          </>
+                        ) : null}
+                      </Show>
+                    </box>
+                  );
+                }}
+              </For>
+            </Show>
+          </box>
+          <text fg={theme.dim}>
+            ↑↓ select · Enter open · Esc cancel · {searchResults().length} result(s)
+          </text>
         </box>
       </Show>
 

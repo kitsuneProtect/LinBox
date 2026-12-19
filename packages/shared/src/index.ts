@@ -275,6 +275,109 @@ export interface ContainerStatus {
   dataPath?: string;
 }
 
+export type TriggerEvent = "init" | "start" | "stop" | "exit" | "recovery";
+
+export interface TriggersConfig {
+  /** Host shell commands executed when the box is created/initialized */
+  init: string[];
+  /** Host shell commands executed after the box starts */
+  start: string[];
+  /** Host shell commands executed after an explicit stop */
+  stop: string[];
+  /** Host shell commands executed when the box process exits (natural exit or stop) */
+  exit: string[];
+  /** Host shell commands executed after a recovery operation (commit / snapshot restore) */
+  recovery: string[];
+  /** Timeout per trigger command in milliseconds (default 10000) */
+  timeoutMs: number;
+}
+
+export interface TriggersInput {
+  init?: string[];
+  start?: string[];
+  stop?: string[];
+  exit?: string[];
+  recovery?: string[];
+  timeoutMs?: number;
+}
+
+export interface ProgramsConfig {
+  /** Program patterns forced into this box by `sandbox launch` (exact, basename or glob with * / ?) */
+  force: string[];
+  /** Commands automatically spawned inside the box after it starts */
+  start: string[];
+}
+
+export interface ProgramsInput {
+  force?: string[];
+  start?: string[];
+}
+
+export interface PrivilegedConfig {
+  /** Privileged mode: use the setuid helper for host port relays (and allow custom in-sandbox UID/GID) */
+  enabled: boolean;
+  /** Optional custom UID inside the sandbox user namespace (bwrap --uid) */
+  uid?: number;
+  /** Optional custom GID inside the sandbox user namespace (bwrap --gid) */
+  gid?: number;
+}
+
+export interface PrivilegedInput {
+  enabled?: boolean;
+  uid?: number | null;
+  gid?: number | null;
+}
+
+export type IsolationBackend = "namespace" | "microvm";
+
+export interface MicroVmConfig {
+  /** Guest vCPUs (KVM) */
+  vcpus: number;
+  /** Guest RAM in MiB */
+  memoryMb: number;
+  /** Persistent ext4 upper disk image size in MiB (overlay mode) */
+  diskMb: number;
+  /** Optional guest kernel bzImage path (default: host /usr/lib/modules/<release>/vmlinuz) */
+  kernel?: string;
+}
+
+export interface IsolationConfig {
+  /** How box commands are launched: namespaces (bwrap) or a KVM microVM with its own guest kernel */
+  backend: IsolationBackend;
+  microvm: MicroVmConfig;
+}
+
+export interface IsolationInput {
+  backend?: IsolationBackend;
+  microvm?: Partial<MicroVmConfig>;
+}
+
+export interface MicroVmStatus {
+  available: boolean;
+  qemu: string | null;
+  kvm: boolean;
+  kernel: string | null;
+  modulesDir: string | null;
+  agent: string | null;
+  message: string;
+}
+
+export interface PresetPatch {
+  gui?: Partial<GuiConfig>;
+  security?: SecurityInput;
+  privacy?: PrivacyInput;
+  network?: Partial<NetworkConfig>;
+  audit?: boolean;
+  trace?: boolean;
+}
+
+export interface PresetDefinition {
+  name: string;
+  label: string;
+  description: string;
+  patch: PresetPatch;
+}
+
 export interface BoxConfig {
   name: string;
   description: string;
@@ -288,10 +391,17 @@ export interface BoxConfig {
   network: NetworkConfig;
   gui: GuiConfig;
   security: SecurityConfig;
+  /** Command launch isolation backend: namespace (shared host kernel) or microvm (separate guest kernel) */
+  isolation: IsolationConfig;
   privacy: PrivacyConfig;
   encryption: EncryptionConfig;
   /** Store box data on a tmpfs RAM disk (/dev/shm) instead of persistent storage */
   ramDisk: boolean;
+  triggers: TriggersConfig;
+  programs: ProgramsConfig;
+  privileged: PrivilegedConfig;
+  /** Last applied preset/template name (informational) */
+  preset?: string;
   limits: LimitsConfig;
   /** LD_PRELOAD audit shim for attributing file writes to processes (default true) */
   audit: boolean;
@@ -307,6 +417,10 @@ export type BoxStatus = "running" | "exited" | "stopped";
 export interface BoxRuntime {
   status: BoxStatus;
   pid?: number;
+  /** Active isolation backend for the current/last run */
+  backend?: IsolationBackend;
+  /** Unix socket of the microVM control channel while running */
+  vmSocket?: string;
   /** Host-side network supervisor PID (pasta, or the unshare/netns agent for slirp4netns/veth) */
   netPid?: number;
   /** Auxiliary network process PID (slirp4netns) */
@@ -395,9 +509,15 @@ export interface CreateBoxInput {
   incoming?: "deny" | "allow";
   gui?: Partial<GuiConfig>;
   security?: SecurityInput;
+  isolation?: IsolationInput;
   privacy?: PrivacyInput;
   encryption?: EncryptionInput;
   ramDisk?: boolean;
+  triggers?: TriggersInput;
+  programs?: ProgramsInput;
+  privileged?: PrivilegedInput;
+  /** Optional preset/template applied at creation */
+  preset?: string;
   /** Initial container password (only used at creation when encryption.enabled) */
   containerPassword?: string;
   limits?: LimitsConfig;
@@ -693,12 +813,67 @@ export function normalizeSecurityConfig(input?: SecurityInput | null): SecurityC
   };
 }
 
+export function normalizeTriggersConfig(input?: TriggersInput | null): TriggersConfig {
+  const raw = input ?? {};
+  const list = (values: unknown): string[] =>
+    (Array.isArray(values) ? values : []).map((v) => String(v).trim()).filter(Boolean);
+  const t = Number(raw.timeoutMs);
+  const timeoutMs = Number.isFinite(t) ? Math.max(100, Math.min(120000, Math.floor(t))) : 10000;
+  return {
+    init: list(raw.init),
+    start: list(raw.start),
+    stop: list(raw.stop),
+    exit: list(raw.exit),
+    recovery: list(raw.recovery),
+    timeoutMs,
+  };
+}
+
+export function normalizeProgramsConfig(input?: ProgramsInput | null): ProgramsConfig {
+  const raw = input ?? {};
+  const list = (values: unknown): string[] =>
+    (Array.isArray(values) ? values : []).map((v) => String(v).trim()).filter(Boolean);
+  return { force: list(raw.force), start: list(raw.start) };
+}
+
+export function normalizePrivilegedConfig(input?: PrivilegedInput | null): PrivilegedConfig {
+  const raw = input ?? {};
+  const id = (v: unknown): number | undefined => {
+    if (v === undefined || v === null || v === "") return undefined;
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 0 && n <= 4294967294 ? n : undefined;
+  };
+  return {
+    enabled: raw.enabled ?? false,
+    uid: id(raw.uid),
+    gid: id(raw.gid),
+  };
+}
+
 export function normalizeEncryptionConfig(input?: EncryptionInput | null): EncryptionConfig {
   const raw = input ?? {};
   return {
     enabled: raw.enabled ?? false,
     autoLock: raw.autoLock ?? true,
     encryptSnapshots: raw.encryptSnapshots ?? false,
+  };
+}
+
+export function normalizeIsolationConfig(input?: IsolationInput | null): IsolationConfig {
+  const raw = input ?? {};
+  const vm = (raw.microvm ?? {}) as Partial<MicroVmConfig>;
+  const intInRange = (value: unknown, fallback: number, min: number, max: number): number => {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
+  };
+  return {
+    backend: raw.backend === "microvm" ? "microvm" : "namespace",
+    microvm: {
+      vcpus: intInRange(vm.vcpus, 2, 1, 64),
+      memoryMb: intInRange(vm.memoryMb, 1024, 128, 262144),
+      diskMb: intInRange(vm.diskMb, 2048, 256, 1048576),
+      kernel: typeof vm.kernel === "string" && vm.kernel.trim() ? vm.kernel.trim() : undefined,
+    },
   };
 }
 
@@ -786,9 +961,14 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
     }),
     gui: normalizeGuiConfig(input.gui),
     security: normalizeSecurityConfig(input.security),
+    isolation: normalizeIsolationConfig(input.isolation),
     privacy: normalizePrivacyConfig(input.privacy),
     encryption: normalizeEncryptionConfig(input.encryption),
     ramDisk: input.ramDisk ?? false,
+    triggers: normalizeTriggersConfig(input.triggers),
+    programs: normalizeProgramsConfig(input.programs),
+    privileged: normalizePrivilegedConfig(input.privileged),
+    preset: input.preset?.trim() || undefined,
     limits: normalizeLimitsConfig(input.limits),
     audit: input.audit ?? true,
     trace: input.trace ?? false,
@@ -814,12 +994,200 @@ export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
     }),
     gui: normalizeGuiConfig({ ...defaults.gui, ...(config.gui ?? {}) }),
     security: normalizeSecurityConfig({ ...defaults.security, ...(config.security ?? {}) }),
+    isolation: normalizeIsolationConfig({
+      ...(defaults.isolation ?? {}),
+      ...(config.isolation ?? {}),
+      microvm: {
+        ...(defaults.isolation?.microvm ?? {}),
+        ...(config.isolation?.microvm ?? {}),
+      },
+    }),
     privacy: normalizePrivacyConfig(config.privacy ?? defaults.privacy),
     encryption: normalizeEncryptionConfig(config.encryption ?? defaults.encryption),
     ramDisk: typeof config.ramDisk === "boolean" ? config.ramDisk : false,
+    triggers: normalizeTriggersConfig(config.triggers ?? defaults.triggers),
+    programs: normalizeProgramsConfig(config.programs ?? defaults.programs),
+    privileged: normalizePrivilegedConfig(config.privileged ?? defaults.privileged),
     limits: normalizeLimitsConfig({ ...defaults.limits, ...(config.limits ?? {}) }),
     env: { ...(config.env ?? {}) },
   };
+}
+
+export const PRESETS: PresetDefinition[] = [
+  {
+    name: "compat-chromium",
+    label: "Chromium / Electron",
+    description: "Compat seccomp, GPU + Wayland/X11/audio/D-Bus, filtered D-Bus, no strict userns",
+    patch: {
+      security: {
+        seccomp: true,
+        seccompMode: "deny",
+        disableUserns: false,
+        dropCaps: true,
+        landlock: { enabled: false },
+      },
+      gui: {
+        enabled: true,
+        wayland: true,
+        x11: true,
+        audio: true,
+        gpu: true,
+        dbus: true,
+        dbusFilter: true,
+        nestedWayland: false,
+        clipboard: "host",
+        audioPolicy: "full",
+        protect: false,
+      },
+    },
+  },
+  {
+    name: "compat-firefox",
+    label: "Firefox",
+    description: "Compat seccomp, GPU + Wayland/X11/audio/D-Bus, filtered D-Bus",
+    patch: {
+      security: {
+        seccomp: true,
+        seccompMode: "deny",
+        disableUserns: false,
+        dropCaps: true,
+        landlock: { enabled: false },
+      },
+      gui: {
+        enabled: true,
+        wayland: true,
+        x11: true,
+        audio: true,
+        gpu: true,
+        dbus: true,
+        dbusFilter: true,
+        nestedWayland: false,
+        clipboard: "host",
+        audioPolicy: "full",
+        protect: false,
+      },
+    },
+  },
+  {
+    name: "compat-headless",
+    label: "Headless",
+    description: "Compat seccomp, GUI disabled, isolated network",
+    patch: {
+      security: {
+        seccomp: true,
+        seccompMode: "deny",
+        disableUserns: false,
+        dropCaps: true,
+        landlock: { enabled: false },
+      },
+      gui: {
+        enabled: false,
+        wayland: false,
+        x11: false,
+        audio: false,
+        gpu: false,
+        dbus: false,
+      },
+      network: {
+        mode: "isolated",
+        enabled: false,
+        proxy: undefined,
+        proxyMode: "off",
+      },
+    },
+  },
+  {
+    name: "privacy",
+    label: "Privacy",
+    description: "Mask secrets, anti-fingerprinting, nested Wayland, private clipboard, filtered D-Bus, pulse-only audio",
+    patch: {
+      privacy: {
+        maskSecrets: true,
+        antiFingerprint: true,
+        fingerprint: { machineId: true, passwd: true, mac: true, ip: true },
+      },
+      gui: {
+        enabled: true,
+        wayland: true,
+        x11: false,
+        audio: true,
+        gpu: true,
+        dbus: true,
+        dbusFilter: true,
+        nestedWayland: true,
+        clipboard: "private",
+        audioPolicy: "pulse",
+        protect: true,
+      },
+    },
+  },
+  {
+    name: "security",
+    label: "Security",
+    description: "Strict userns + seccomp allowlist + Landlock, privacy masking/fingerprinting, desktop protection",
+    patch: {
+      security: {
+        seccomp: true,
+        seccompMode: "allowlist",
+        disableUserns: true,
+        dropCaps: true,
+        landlock: { enabled: true, mode: "denylist", deny: ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"] },
+      },
+      privacy: {
+        maskSecrets: true,
+        antiFingerprint: true,
+        fingerprint: { machineId: true, passwd: true, mac: true, ip: true },
+      },
+      gui: {
+        enabled: true,
+        wayland: true,
+        x11: false,
+        audio: true,
+        gpu: true,
+        dbus: true,
+        dbusFilter: true,
+        nestedWayland: true,
+        clipboard: "private",
+        audioPolicy: "pulse",
+        protect: true,
+      },
+    },
+  },
+];
+
+export const PRESET_NAMES = ["none", ...PRESETS.map((p) => p.name)] as const;
+
+export function applyPreset(config: BoxConfig, name: string): BoxConfig {
+  const preset = PRESETS.find((p) => p.name === name);
+  if (!preset) {
+    throw new Error(`Unknown preset "${name}" (available: ${PRESETS.map((p) => p.name).join(", ")})`);
+  }
+  const patch = preset.patch;
+  return normalizeBoxConfig({
+    ...config,
+    preset: name,
+    gui: normalizeGuiConfig({ ...config.gui, ...(patch.gui ?? {}) }),
+    security: normalizeSecurityConfig({
+      ...config.security,
+      ...(patch.security ?? {}),
+      landlock: {
+        ...config.security.landlock,
+        ...(patch.security?.landlock ?? {}),
+        network: {
+          ...config.security.landlock.network,
+          ...(patch.security?.landlock?.network ?? {}),
+        },
+      },
+    }),
+    privacy: normalizePrivacyConfig({
+      ...config.privacy,
+      ...(patch.privacy ?? {}),
+      fingerprint: { ...config.privacy.fingerprint, ...(patch.privacy?.fingerprint ?? {}) },
+    }),
+    network: patch.network ? normalizeNetworkConfig({ ...config.network, ...patch.network }) : config.network,
+    audit: patch.audit !== undefined ? patch.audit : config.audit,
+    trace: patch.trace !== undefined ? patch.trace : config.trace,
+  });
 }
 
 export function isValidBoxName(name: string): boolean {

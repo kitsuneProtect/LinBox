@@ -1,15 +1,20 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  applyPreset,
   createDefaultBoxConfig,
   isValidBoxName,
   normalizeBoxConfig,
   normalizeEncryptionConfig,
   normalizeGuiConfig,
+  normalizeIsolationConfig,
   normalizeLimitsConfig,
   normalizeNetworkConfig,
   normalizePrivacyConfig,
+  normalizePrivilegedConfig,
+  normalizeProgramsConfig,
   normalizeSecurityConfig,
+  normalizeTriggersConfig,
   type BoxConfig,
   type BoxInfo,
   type BoxRuntime,
@@ -127,7 +132,14 @@ export function createBox(input: CreateBoxInput): BoxConfig {
   if (readConfig(input.name)) {
     throw new RpcError("ALREADY_EXISTS", `Box "${input.name}" already exists`);
   }
-  const config = createDefaultBoxConfig(input);
+  let config = createDefaultBoxConfig(input);
+  if (input.preset) {
+    try {
+      config = applyPreset(config, input.preset);
+    } catch (error) {
+      throw new RpcError("INVALID_PRESET", error instanceof Error ? error.message : String(error));
+    }
+  }
   try {
     validateNetworkConfig(config.network);
     validateSecurityConfig(config.security);
@@ -242,6 +254,22 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
         fingerprint: { ...current.privacy.fingerprint, ...(patch.privacy.fingerprint ?? {}) },
       })
     : current.privacy;
+  const nextTriggers = patch.triggers
+    ? normalizeTriggersConfig({ ...current.triggers, ...patch.triggers })
+    : current.triggers;
+  const nextPrograms = patch.programs
+    ? normalizeProgramsConfig({ ...current.programs, ...patch.programs })
+    : current.programs;
+  const nextPrivileged = patch.privileged
+    ? normalizePrivilegedConfig({ ...current.privileged, ...patch.privileged })
+    : current.privileged;
+  const nextIsolation = patch.isolation
+    ? normalizeIsolationConfig({
+        ...current.isolation,
+        ...patch.isolation,
+        microvm: { ...current.isolation.microvm, ...(patch.isolation.microvm ?? {}) },
+      })
+    : current.isolation;
   const next: BoxConfig = {
     ...current,
     ...restPatch,
@@ -251,9 +279,13 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     network: normalizeNetworkConfig({ ...current.network, ...(patch.network ?? {}) }),
     gui: normalizeGuiConfig({ ...current.gui, ...(patch.gui ?? {}) }),
     security: nextSecurity,
+    isolation: nextIsolation,
     privacy: nextPrivacy,
     encryption: nextEncryption,
     ramDisk: nextRamDisk,
+    triggers: nextTriggers,
+    programs: nextPrograms,
+    privileged: nextPrivileged,
     limits: patch.limits ? normalizeLimitsConfig(patch.limits) : current.limits,
     env: { ...current.env, ...(patch.env ?? {}) },
     createdAt: current.createdAt,

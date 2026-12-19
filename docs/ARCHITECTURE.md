@@ -41,8 +41,8 @@ Long-running per-user daemon listening on a Unix socket
 | `boxes.containerLock` | `{name, password?}` | `ContainerStatus` — encrypt `upper/` to `data.enc`, remove plaintext (password only if key not cached) |
 | `boxes.containerBackup` | `{name, password?, out?}` | `{path, masterKey, createdAt}` — write 0600 recovery file |
 | `boxes.secureErase` | `{name, snapshots?, logs?, passes?}` | `{wiped, bytes, snapshots, logs}` — overwrite upper/work/container data, optional snapshots/logs |
-| `boxes.export` | `{name, path?, encrypt?, password?, snapshots?}` | `{path, size, encrypted}` — `.box` image (box stopped) |
-| `boxes.import` | `{path, name?, password?}` | `{name, config}` — validate/extract `.box` image |
+| `boxes.export` | `{name, path?, format?, encrypt?, password?, snapshots?}` | `{path, size, encrypted}` — `.box` image or `tar`/`tar.gz`/`tar.xz`/`7z` archive (box stopped) |
+| `boxes.import` | `{path, name?, password?}` | `{name, config}` — auto-detect `.box` / tar / tar.gz / tar.xz / 7z, validate paths, extract |
 | `snapshots.list` | `{name}` | `SnapshotInfo[]` (kind/parent/encrypted/keyMode) |
 | `snapshots.create` | `{name, incremental?, native?, encrypt?, password?, note?}` | `SnapshotInfo` (box stopped; container unlocked if encryption enabled) |
 | `snapshots.restore` | `{name, id, paths?, password?}` | `{restored, id, paths?}` — full or selective (upper-relative paths) |
@@ -54,6 +54,12 @@ Long-running per-user daemon listening on a Unix socket
 | `pty.write` | `{id, data}` | `{ok:true}` — writes raw input to the PTY |
 | `pty.resize` | `{id, cols, rows}` | `{ok:true}` — resizes the PTY (TIOCSWINSZ) |
 | `pty.close` | `{id}` | `{ok:true}` — closes the PTY session and terminates the shell |
+| `presets.list` | — | `PresetDefinition[]` — compatibility/privacy/security templates |
+| `boxes.applyPreset` | `{name, preset}` | `BoxConfig` — applies template patch and stores `preset` name |
+| `addons.list` | — | `AddonInfo[]` — built-in + user addons from `<configDir>/addons/*.json` |
+| `addons.apply` | `{box, addon}` | `BoxConfig` — merges addon patch into box config |
+| `privileged.status` | — | `{available, helper, helperStatus, netHelper, polkitPolicy, capabilities, message}` |
+| `microvm.status` | — | `{available, qemu, kvm, kernel, modulesDir, agent, message}` — QEMU/KVM microVM backend diagnostics |
 
 The daemon treats all RPC input as untrusted: box names are validated, paths are only
 accepted from the trusted user-owned config, and the socket lives in a `0700` runtime dir
@@ -61,7 +67,8 @@ with `0600` permissions.
 
 ### Runtime (packages/daemon/src/runtime.ts)
 
-Current MVP uses bubblewrap (`bwrap`):
+There are two per-box launch backends selected by `config.isolation.backend`
+(`"namespace"` default, `"microvm"`). The namespace backend uses bubblewrap (`bwrap`):
 
 ```
 bwrap --unshare-all --unshare-user --hostname <name> --clearenv
@@ -206,6 +213,100 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   chunks as `{event:"pty", type:"data"}` (200KB replay buffer for late attach; snapshot on attach;
   exit event from `proc.exited`). Closing the client socket closes all PTY sessions opened on it
   (SIGHUP then SIGKILL fallback); stopping the box kills the nsenter process via cgroup.
+- Triggers (`packages/daemon/src/triggers.ts`): host-side `/bin/sh -c` commands per event
+  (`init/start/stop/exit/recovery`, `timeoutMs` 100..120000 default 10000). Spawned detached with
+  env `SANDBOX_BOX`, `SANDBOX_EVENT`, `SANDBOX_BOX_ROOT`, `SANDBOX_TRIGGER_TIMEOUT_MS`; stdout/stderr
+  capped at 64KB and appended to `<box>/log.txt` with exit code/duration; errors/timeouts never fail
+  the caller. Hooks: server `boxes.create`/`boxes.import` → `init`; runtime `startBox` after start →
+  `start`; `stopBox` → `stop`; non-managed exit handler and managed `finalize` → `exit`; server
+  `boxes.commit` and `snapshots.restore` → `recovery`.
+- Programs/rules (`programs.force`, `programs.start`): `programs.start` commands are spawned inside
+  the running box via `spawnInBox` right after start triggers (guarded by runtime still running to
+  avoid recursion); `sandbox launch -- <cmd>` matches `programs.force` patterns (glob on full
+  command, executable path or basename) across boxes sorted by name and calls `boxes.spawn` on the
+  first match.
+- Presets (`PRESETS`, `applyPreset` in `packages/shared`): `compat-chromium`, `compat-firefox`,
+  `compat-headless`, `privacy`, `security`. `applyPreset` deep-merges gui/security/privacy/network
+  patches and sets `config.preset`; server `boxes.applyPreset` calls `updateBox`; CLI `--preset`
+  uses the RPC (update applies preset first, then explicit flags); TUI `Preset` row applies the same
+  patch to form signals without storing a preset name.
+- Addons (`packages/daemon/src/addons.ts`): built-in manifests plus user JSON from
+  `<configDir>/addons/*.json` (`name`, `description`, `patch`); `applyAddon` unions
+  programs/triggers arrays and merges gui/security/privacy/network/env/audit/trace through
+  `updateBox`.
+- Archives (`image.ts`): `exportBox` accepts `format: box|tar|tar.gz|tar.xz|7z` (inferred from path
+  when omitted). Staging contains `manifest.json`, `box.json`, `data/{upper,container,microvm?,snapshots?}`;
+  `.box` is `SBXBOX0
+` + tar.gz or encrypted `SBXENC1`, tar variants use GNU tar flags, 7z uses
+  `bsdtar -a -cf` (or `7z a -t7z`). `importBox` detects SBXENC1/SBXBOX0/gzip/xz/7z/ustar magic and
+  extension, lists entries with tar/bsdtar/7z, rejects absolute/`..` paths, extracts to staging and
+  reuses the shared import logic (manifest/config, upper/container/microvm/snapshots, container state, btrfs
+  path rewrite). Encryption applies only to `.box`.
+- Portable mode (`paths.ts`, `packages/client`): `SANDBOX_HOME` (or CLI `--portable <dir>`, stripped
+  before daemon autostart) redirects configDir→`<home>/config`, dataDir→`<home>/data`,
+  runtimeDir/socket→`<home>/run` (`sandboxd.sock`), daemon log→`<home>/data/daemon.log`; the daemon
+  and client compute the same paths, giving an isolated portable instance.
+- Privileged helper (`packages/daemon/native/sandbox-privhelper.c`, `packages/daemon/src/privileged.ts`):
+  setuid-root/polkit helper with `status` and `relay --proto tcp|udp --listen ADDR --port PORT
+  --target-host ADDR --target-port PORT`. `relay` validates numeric addresses/ports, restricts
+  privileged ports `<1024` to loopback for non-root callers, binds, drops to real uid/gid, prints
+  `READY` and relays TCP (fork per connection with half-close) or UDP (per-client target sockets).
+  `prepareManagedNetwork` uses helper relays for host ports `<1024` (or all ports when
+  `privileged.enabled` and helper available): for pasta/slirp it allocates an unprivileged loopback
+  port for the backend hostfwd and relays the privileged host port to it; veth relays target the
+  guest directly. `buildBwrapArgs` adds `--uid/--gid` for `privileged.uid/gid`. Bridge/veth remains
+  `sandbox-nethelper`. Polkit policy example in `packaging/polkit/`.
+- MicroVM backend (`packages/daemon/src/microvm.ts`, `packages/daemon/native/sandbox-vm-init.c`):
+  `config.isolation = { backend: "namespace" | "microvm", microvm: { vcpus, memoryMb, diskMb, kernel? } }`.
+  When `backend = "microvm"`, `startBox`/`execBox`/`execInRunningBox`/`spawnInBox`/`stopBox` route to
+  the microVM implementation instead of bwrap/nsenter:
+  - **Kernel/initramfs**: `resolveVmKernel` picks `isolation.microvm.kernel` / `SANDBOX_VM_KERNEL`
+    or `/usr/lib/modules/<uname -r>/vmlinuz` (fallback newest installed vmlinuz), with the matching
+    modules dir (`SANDBOX_VM_MODULES` override). `collectVmModules` resolves `9p`, `9pnet_virtio`,
+    `overlay`, `virtio_mmio`, `virtio_net` and their `modules.dep` dependencies; `.ko.zst` files are
+    decompressed with `zstd` and packed with the statically compiled `sandbox-vm-init` agent into a
+    gzip cpio newc initramfs cached at `<dataDir>/microvm/initramfs-<hash>.cpio.gz`. The agent is
+    built automatically with `gcc -static` into `packages/daemon/bin/sandbox-vm-init`.
+  - **QEMU**: `qemu-system-x86_64 -M microvm -enable-kvm -cpu host -smp <vcpus> -m <memoryMb>
+    -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 rdinit=/init panic=-1 quiet
+    loglevel=3 sandbox.root=<overlay|ephemeral|readonly> sandbox.net=<user|none>"
+    -display none -serial stdio -monitor none -no-reboot`, with `virtio-9p-device` (host `/`
+    read-only, tag `hostroot`, `security_model=none`), `virtio-blk-device` (ext4 disk image
+    `<box>/microvm/root.img` for overlay, created with `mkfs.ext4` at `diskMb` size), `virtio-serial-device`
+    + `virtserialport,name=sandbox.ctrl` backed by a Unix socket (`runtimeDir/vm-<name>.sock` or short
+    `/tmp` fallback), and optionally `virtio-net-device` with QEMU user-mode networking
+    (`hostfwd=tcp|udp:<hostAddr>:<host>-10.0.2.15:<guest>`; guest IP 10.0.2.15/24, gateway 10.0.2.2,
+    DNS 10.0.2.3). QEMU stdout/stderr (kernel serial console) are appended to `<box>/log.txt`.
+  - **Guest init/agent**: mounts proc/sys/devtmpfs, loads `/mods/load.list` via `finit_module`,
+    mounts hostroot via 9p, configures eth0 with ioctl when `sandbox.net=user`, builds the root:
+    overlayfs (`lowerdir=/mnt/host,upperdir=/mnt/disk/upper,workdir=/mnt/disk/work`), tmpfs upper
+    for `ephemeral`, or read-only bind for `readonly`; mounts proc/sys/devtmpfs/tmpfs/devpts/shm
+    inside the new root and `chroot`s into it. It finds the virtio-serial port whose sysfs name is
+    `sandbox.ctrl`, sends `HELLO` and serves a tab-separated, base64-encoded line protocol:
+    `SETUP` (hostname, hide/mask paths, machine-id, resolv.conf), `RUN` (command/cwd/env/uid/gid,
+    flags `main|bg|pty`, cols/rows), `INPUT`, `RESIZE`, `CLOSE`, `PROCS`, `POWEROFF`, `PING`;
+    replies `OK`, `STARTED`, `OUT <id> <o|e|p> <b64>`, `EXIT <id> <code> <signal>`, `ERROR`,
+    `PROCS`, `PONG`. Commands are spawned as `/bin/sh -c` with environment, cwd and optional
+    uid/gid; the main command exiting powers the guest off (and therefore QEMU); PTYs use
+    `posix_openpt`/devpts; background jobs inherit `/dev/console` (serial log). On host disconnect
+    the agent tries to reopen the control port so a restarted daemon can reconnect.
+  - **Isolation/setup**: guest runs as root inside its own kernel (optional `privileged.uid/gid` are
+    applied per child via `setgid`/`setuid`). `SETUP.hidePaths` (Sandbox `dataDir`, `configDir`, box
+    root) are covered with mode-000 tmpfs mounts; `privacy.maskSecrets`/`maskPaths` are covered
+    with tmpfs (dirs) or an empty bind-mounted file (files); `fingerprint.machineId` writes a
+    deterministic `/etc/machine-id`; hostname/resolv.conf are set. QEMU is placed in the box cgroup
+    (limits apply to QEMU memory/cpu), `exec`/`spawn`/PTY/`programs.start` and triggers use the
+    normal runtime hooks; `stopBox` sends `POWEROFF` (fallback SIGTERM/SIGKILL) and waits for the
+    exit handler (runtime `backend: "microvm"`, `vmSocket`). `listProcesses` exposes the QEMU host
+    process because guest processes live in a separate kernel.
+  - **Validation/limitations** (`validateMicroVmConfig`): x86_64 only; requires QEMU, `/dev/kvm`,
+    kernel and agent; rejects `encryption.enabled`; for non-isolated network rejects rules,
+    transparent/both proxy, custom DNS policy, static IP other than 10.0.2.15, `incoming=allow`,
+    host ports `<1024`; GUI/GPU/D-Bus/audio sockets are not passed through (headless); host
+    `changes`/`commit`/snapshots operate on the namespace upper and do not cover `microvm/root.img`
+    (box archives include `data/microvm/root.img`); `seccomp`/Landlock/audit/trace and
+    `overlayPaths`/`rwPaths`/`roPaths` are namespace-only. QEMU user-mode NAT can reach host
+    services via 10.0.2.2; use `network.mode=isolated` for no NIC.
 - Storage & encryption:
   - `crypto.ts`: SBXENC1 streaming file format (`magic | 4-byte header length | JSON header | iv(12) |
     ciphertext | tag(16)`, AES-256-GCM with header as AAD); scrypt KDF (N=32768, r=8, p=1,
@@ -264,7 +365,7 @@ returns `write`/`resize`/`close` methods while delivering snapshot/data/exit eve
 
 ### CLI (packages/cli)
 
-`sandbox list|create|info|update|start|stop|logs|exec|network|changes|commit|connections|filegraph|trace|snapshots|snapshot|container|erase|export|import|rm|tui`.
+`sandbox list|create|info|update|start|stop|logs|exec|network|changes|commit|connections|filegraph|trace|snapshots|snapshot|container|erase|export|import|archive|presets|addons|addon|privileged|microvm|launch|rm|tui` (global `--portable <dir>`).
 `create`/`update` accept `--net-backend auto|pasta|slirp4netns|veth`, `--mask-secrets`,
 `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` (and `--no-*`),
 `--encrypt/--no-encrypt`, `--password`, `--encrypt-snapshots/--no-encrypt-snapshots`,
@@ -275,7 +376,7 @@ returns `write`/`resize`/`close` methods while delivering snapshot/data/exit eve
 `--incremental|--native|--encrypt|--no-encrypt|--password|--note`; `snapshot restore` accepts
 `--path a,b` and `--password`; `container <name> status|init|unlock|lock|backup-key`; `erase`
 accepts `--snapshots --logs --passes N`; `export` accepts `--snapshots --encrypt --password`;
-`import` accepts `--name --password`. Snapshot passwords fall back to `SANDBOX_SNAPSHOT_PASSWORD`
+`import` accepts `--name --password`. `create`/`update` accept `--preset`, repeated `--trigger-{init,start,stop,exit,recovery}`, `--trigger-timeout`, `--force-programs`, `--start-programs`, `--privileged/--no-privileged`, `--priv-uid/--priv-gid`, `--isolation namespace|microvm`, `--microvm/--no-microvm`, `--vm-cpus N`, `--vm-memory MB`, `--vm-disk MB`, `--vm-kernel PATH` (`--no-vm-kernel`); `archive export|import` wraps archive formats; `launch -- <cmd>` uses force rules; `presets`, `addons`, `addon apply <box> <addon>`, `privileged`, `microvm` expose templates/addons/helper/microVM status. `sandbox list` prints an `ISO` column (`namespace`/`microvm`). Snapshot passwords fall back to `SANDBOX_SNAPSHOT_PASSWORD`
 (or container password env), `.box` images to `SANDBOX_BOX_PASSWORD`.
 `network <name> [--reset]`
 prints backend, IPv4/IPv6 identity, proxy/UDP capability, DNS stats (with cache hits/misses) and nft counters.
@@ -291,8 +392,9 @@ Screens:
   nested children), selected box details + preview panel tabs; `Tab` switches tabs, `g` toggles
   table/graph in files/net, `Shift+↑`/`Shift+↓`/`PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll
   the active tab, `Shift+C` commits files, `y` copies active tab
-- `n`: new sandbox form — compact hierarchical menu: basic fields (name, description, command, data dir, RAM disk, encrypt, filesystem) plus collapsed groups with summaries: `Network` (mode/backend/proxy), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, landlock), `Privacy` (mask secrets, anti-fingerprint), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
+- `n`: new sandbox form — compact hierarchical menu: basic fields (name, description, command, data dir, RAM disk, encrypt, filesystem, `Preset` row) plus collapsed groups with summaries: `Network` (mode/backend/proxy), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, landlock), `Privacy` (mask secrets, anti-fingerprint), `Triggers` (init/start/stop/exit/recovery host commands separated by ` ;; `), `Programs` (force/start rules), `Privileged` (enabled/UID/GID), `Isolation` (backend namespace/microvm, vCPUs, memory MB, disk MB, kernel), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
 - `e`: edit sandbox settings — same groups plus `Limits` (memory, PIDs, CPU) and hostname; all groups start collapsed with live summaries.
+- `Ctrl+F` (main/new/edit): search modal. In main it filters boxes by name/description/status/config and Enter selects the box; in new/edit it searches all setting labels/groups/current values across collapsed groups, Enter expands ancestor groups and focuses the matching field.
 - `t`: built-in PTY terminal (`terminal` view) for the selected running box. Uses `TerminalScreen`
   (`packages/tui/src/terminal.ts`): VT parser (CSI cursor/erase/insert/delete/scroll region/SGR
   colors 16/256/truecolor, alternate screen `?1049`, DSR replies, OSC title) rendering grouped

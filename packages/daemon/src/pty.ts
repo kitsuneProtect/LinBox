@@ -2,14 +2,17 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { BoxConfig, PtyEvent } from "@sandbox/shared";
 import { RpcError, readRuntime } from "./store";
-import { buildRunningBoxCommand } from "./runtime";
+import { buildRunningBoxCommand, microVmEnv } from "./runtime";
 import { joinCgroup, joinCgroupTree } from "./cgroup";
+import { activeIsMicroVm, openMicroVmPty, type VmPtyHandle } from "./microvm";
 
 interface PtySession {
   id: string;
   name: string;
-  term: Bun.Terminal;
-  proc: Bun.Subprocess;
+  kind: "local" | "vm";
+  term?: Bun.Terminal;
+  proc?: Bun.Subprocess;
+  vm?: VmPtyHandle;
   decoder: TextDecoder;
   buffer: string;
   listeners: Set<(ev: PtyEvent) => void>;
@@ -21,11 +24,11 @@ interface PtySession {
 
 const sessions = new Map<string, PtySession>();
 
-export function createPtySession(
+export async function createPtySession(
   name: string,
   config: BoxConfig,
   opts: { command?: string; cols?: number; rows?: number } = {},
-): { id: string; pid: number; cols: number; rows: number } {
+): Promise<{ id: string; pid: number; cols: number; rows: number }> {
   const runtime = readRuntime(name);
   if (runtime.status !== "running" || !runtime.pid) {
     throw new RpcError("NOT_RUNNING", `Box "${name}" is not running; start it before opening a terminal`);
@@ -34,6 +37,58 @@ export function createPtySession(
   const rows = Math.max(5, Math.min(200, Math.floor(Number(opts.rows) || 24)));
   const shell = config.env?.SHELL || (existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh");
   const command = opts.command?.trim() || `exec ${shell}`;
+  if (activeIsMicroVm(config)) {
+    const id = `pty-${randomBytes(6).toString("hex")}`;
+    const decoder = new TextDecoder("utf-8");
+    const session: PtySession = {
+      id,
+      name,
+      kind: "vm",
+      decoder,
+      buffer: "",
+      listeners: new Set(),
+      exited: false,
+      exitCode: null,
+      cols,
+      rows,
+    };
+    const emit = (ev: PtyEvent) => {
+      for (const listener of [...session.listeners]) {
+        try {
+          listener(ev);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    const env: Record<string, string> = {
+      ...microVmEnv(config),
+      TERM: "xterm-256color",
+      COLORTERM: "truecolor",
+      SANDBOX_PTY: "1",
+    };
+    const handle = await openMicroVmPty(name, config, {
+      id,
+      command,
+      cols,
+      rows,
+      env,
+      onEvent: (ev) => {
+        if (ev.type === "data" && ev.data) {
+          session.buffer = (session.buffer + ev.data).slice(-200_000);
+          emit(ev);
+        } else if (ev.type === "exit") {
+          session.exited = true;
+          session.exitCode = ev.exitCode ?? null;
+          emit({ type: "exit", exitCode: session.exitCode, signal: ev.signal ?? null });
+        }
+      },
+    });
+    session.vm = handle;
+    session.proc = undefined;
+    sessions.set(id, session);
+    return { id, pid: handle.pid, cols, rows };
+  }
   const built = buildRunningBoxCommand(config, runtime.pid, command);
   if (!built) throw new RpcError("NOT_RUNNING", `Box "${name}" has no live sandbox process`);
   const id = `pty-${randomBytes(6).toString("hex")}`;
@@ -41,6 +96,7 @@ export function createPtySession(
   const session: PtySession = {
     id,
     name,
+    kind: "local",
     term: undefined as unknown as Bun.Terminal,
     proc: undefined as unknown as Bun.Subprocess,
     decoder,
@@ -128,7 +184,11 @@ export function writePty(id: string, data: string): void {
   const session = sessions.get(id);
   if (!session) throw new RpcError("NOT_FOUND", `PTY session "${id}" not found`);
   if (session.exited) return;
-  session.term.write(data);
+  if (session.kind === "vm") {
+    session.vm?.write(data);
+    return;
+  }
+  session.term?.write(data);
 }
 
 export function resizePty(id: string, cols: number, rows: number): void {
@@ -138,8 +198,12 @@ export function resizePty(id: string, cols: number, rows: number): void {
   const r = Math.max(2, Math.min(200, Math.floor(Number(rows) || 24)));
   session.cols = c;
   session.rows = r;
+  if (session.kind === "vm") {
+    session.vm?.resize(c, r);
+    return;
+  }
   try {
-    session.term.resize(c, r);
+    session.term?.resize(c, r);
   } catch {
     /* ignore */
   }
@@ -149,12 +213,16 @@ export function closePty(id: string): void {
   const session = sessions.get(id);
   if (!session) return;
   sessions.delete(id);
+  if (session.kind === "vm") {
+    if (!session.exited) session.vm?.close();
+    return;
+  }
   try {
-    session.term.close();
+    session.term?.close();
   } catch {
     /* ignore */
   }
-  if (!session.exited) {
+  if (!session.exited && session.proc) {
     try {
       session.proc.kill("SIGHUP");
     } catch {
@@ -162,7 +230,7 @@ export function closePty(id: string): void {
     }
     const timer = setTimeout(() => {
       try {
-        session.proc.kill("SIGKILL");
+        session.proc?.kill("SIGKILL");
       } catch {
         /* ignore */
       }

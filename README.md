@@ -2,7 +2,7 @@
 
 Linux-native process isolation manager with an OpenCode-style TUI.
 
-**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, encrypted containers (password, lock/unlock, master-key backup, auto-lock), full/incremental/native btrfs+zfs and encrypted snapshots, `.box` images, RAM-disk data paths, secure erase, filtering D-Bus proxy, desktop protection with nested Wayland compositor, clipboard isolation, RPC event stream, built-in PTY terminal, CLI and TUI.
+**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, encrypted containers (password, lock/unlock, master-key backup, auto-lock), full/incremental/native btrfs+zfs and encrypted snapshots, `.box` images, RAM-disk data paths, secure erase, filtering D-Bus proxy, desktop protection with nested Wayland compositor, clipboard isolation, RPC event stream, built-in PTY terminal, triggers, force/start rules, compatibility templates and presets, Ctrl+F search, tar/tar.gz/tar.xz/7z archives, portable mode, addons, privileged port/UID helper, optional KVM microVM backend (QEMU microvm machine with its own guest kernel), CLI and TUI.
 
 ## Architecture
 
@@ -13,9 +13,9 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
                      |
                  sandboxd
                      |
-        bwrap + overlayfs + namespaces
-                     |
-             [ sandboxed process ]
+   bwrap + overlayfs + namespaces  |  QEMU/KVM microVM (isolation.backend="microvm")
+                     |                              |
+             [ sandboxed process ]       [ guest kernel + process ]
 ```
 
 - `packages/daemon` — `sandboxd`: box registry, state, bwrap runtime, logs.
@@ -77,6 +77,35 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
   (`snapshot create --native`). btrfs requires the box `upper` directory to be a btrfs subvolume
   and `CAP_SYS_ADMIN` (root/privileged helper); zfs requires snapshot permission on the dataset.
   Without privileges use incremental tar snapshots (`--incremental`).
+- **bsdtar** (libarchive, usually in `libarchive` / `bsdtar`) or **7z/7zz/7za** — optional, needed for
+  `.7z` archive export/import (`tar`, `tar.gz`, `tar.xz` use GNU tar). `bsdtar` also works for 7z.
+- **sandbox-privhelper** — optional setuid-root helper for privileged host ports (<1024) and
+  privileged mode. Build `packages/daemon/native/sandbox-privhelper.c` and install it setuid root
+  (a polkit policy example is in `packaging/polkit/org.sandbox.privhelper.policy`):
+  ```sh
+  gcc -O2 -o packages/daemon/bin/sandbox-privhelper packages/daemon/native/sandbox-privhelper.c
+  sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-privhelper /usr/local/libexec/sandbox-privhelper
+  # optional polkit action:
+  sudo install -Dm644 packaging/polkit/org.sandbox.privhelper.policy /usr/share/polkit-1/actions/org.sandbox.privhelper.policy
+  ```
+  `SANDBOX_PRIVHELPER` overrides the helper path. `sandbox-nethelper` (above) is still used for
+  `network.backend=veth`; `sandbox privileged` reports both helpers.
+- **KVM microVM backend** (optional, per-box `isolation.backend = "microvm"`): a separate guest
+  kernel isolated by hardware virtualization (QEMU `microvm` machine + KVM), independent of the
+  host kernel. Requirements:
+  - **QEMU** (`qemu-system-x86_64`, QEMU >= 5.1 for `-M microvm`; Arch `qemu-system-x86`,
+    Debian/Ubuntu `qemu-system-x86`) and `/dev/kvm` accessible to the user;
+  - a Linux guest kernel image: auto-detected from `/usr/lib/modules/$(uname -r)/vmlinuz`
+    (fallback: newest `/usr/lib/modules/*/vmlinuz`), or set `SANDBOX_VM_KERNEL` /
+    `isolation.microvm.kernel`. Matching modules are taken from the same modules directory
+    (override with `SANDBOX_VM_MODULES`); the initramfs builder needs **zstd** to decompress
+    `.ko.zst` modules and `gcc` with static libc to build `sandbox-vm-init`;
+  - **e2fsprogs** (`mkfs.ext4`) for the persistent ext4 upper disk image in overlay mode;
+  - `SANDBOX_QEMU` overrides the QEMU binary path (also useful for wrappers). `sandbox microvm`
+    / RPC `microvm.status` reports whether QEMU, KVM, kernel and agent are available.
+  The guest kernel, static initramfs and modules are prepared automatically and cached in
+  `<dataDir>/microvm/initramfs-*.cpio.gz`; the first start compiles the static init agent into
+  `packages/daemon/bin/sandbox-vm-init`.
 - **Clipboard**: `wl-clipboard` (`wl-copy`) for Wayland or `xclip` for X11; without them the TUI
   falls back to OSC 52 or a clipboard file.
 - **Desktop integration** for GUI boxes: Wayland or X11 socket, PipeWire/PulseAudio,
@@ -89,12 +118,16 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
    Arch Linux:
    ```sh
    sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard dbus wlroots0.20 wayland-protocols libxkbcommon
+   # optional microVM backend:
+   sudo pacman -S --needed qemu-system-x86 zstd e2fsprogs
    ```
 
    Debian / Ubuntu:
    ```sh
    sudo apt update
    sudo apt install -y bubblewrap passt gcc libc6-dev util-linux tar wl-clipboard libdbus-1-dev libwayland-dev libxkbcommon-dev
+   # optional microVM backend:
+   sudo apt install -y qemu-system-x86 zstd e2fsprogs
    ```
 
    Fedora:
@@ -199,6 +232,34 @@ bun run packages/cli/src/index.ts snapshot files demo <id> [--password 'snap-pw'
 bun run packages/cli/src/index.ts snapshot restore demo <id> [--path 0/home/user/file] [--password 'snap-pw']
 bun run packages/cli/src/index.ts snapshot delete demo <id>
 
+# triggers, programs, presets, archives, portable mode, addons, privileged helper
+bun run packages/cli/src/index.ts create hooked --no-gui \
+  --trigger-init "echo init >> ~/trig.log" --trigger-start "notify-send 'box started'" \
+  --trigger-stop "echo stopped >> ~/trig.log" --trigger-exit "echo exited >> ~/trig.log" \
+  --trigger-recovery "git -C ~/backup commit -am recovery"
+bun run packages/cli/src/index.ts create work --force-programs "firefox,code" --start-programs "xterm"
+bun run packages/cli/src/index.ts launch -- firefox --new-window   # matches force rule, runs in its box
+bun run packages/cli/src/index.ts presets
+bun run packages/cli/src/index.ts create private --preset privacy
+bun run packages/cli/src/index.ts update private --preset security --x11
+bun run packages/cli/src/index.ts addons
+bun run packages/cli/src/index.ts addon apply demo privacy-hardened
+bun run packages/cli/src/index.ts archive export demo demo.tar.gz --snapshots
+bun run packages/cli/src/index.ts archive import demo.tar.gz --name demo-copy
+bun run packages/cli/src/index.ts --portable /media/usb/sandbox list   # SANDBOX_HOME also works
+bun run packages/cli/src/index.ts privileged
+bun run packages/cli/src/index.ts create webpriv --net --ports 80:8080 --privileged
+
+# optional KVM microVM backend: separate guest kernel per box
+bun run packages/cli/src/index.ts microvm                      # QEMU/KVM/kernel/agent diagnostics
+bun run packages/cli/src/index.ts create vmbox --microvm --no-gui --no-audit --vm-cpus 2 --vm-memory 1024 --vm-disk 2048
+bun run packages/cli/src/index.ts create vmweb --microvm --no-gui --net --ports 8080:80 --no-audit   # user-mode NAT + hostfwd
+bun run packages/cli/src/index.ts start vmbox
+bun run packages/cli/src/index.ts exec vmbox -- 'uname -r; id; cat /proc/cmdline'   # runs inside guest kernel
+bun run packages/cli/src/index.ts update vmbox --isolation namespace                  # back to bwrap namespaces
+bun run packages/cli/src/index.ts update vmbox --isolation microvm --vm-memory 2048 --vm-kernel /path/to/vmlinuz
+bun run packages/cli/src/index.ts stop vmbox
+
 # secure erase, RAM disk, portable .box images
 bun run packages/cli/src/index.ts erase demo --snapshots --logs
 bun run packages/cli/src/index.ts create scratch --ram-disk --no-gui
@@ -207,7 +268,9 @@ bun run packages/cli/src/index.ts export demo demo.box [--snapshots] [--encrypt 
 bun run packages/cli/src/index.ts import demo.box --name demo-copy [--password 'img-pw']
 ```
 
-TUI keys: `n` new (filesystem/network/GUI/hardening/proxy, RAM disk, encrypted container, desktop protection), `e` edit selected sandbox settings,
+TUI keys: `Ctrl+F` opens search — box search in the main view (name/description/config) and
+settings search in the new/edit forms (matches labels/groups/values, expands the containing groups
+and jumps to the field); `n` new (filesystem/network/GUI/hardening/proxy, RAM disk, encrypted container, desktop protection), `e` edit selected sandbox settings,
 `r` start (prompts for the container password when the encrypted container is locked/keyless), `s` stop, `c` run command (joins a running box via nsenter), `t` opens the built-in PTY terminal in a running sandbox (`F10` or `Ctrl+]` detaches; ANSI colors, alt-screen, cursor keys, paste and `Ctrl+C` are forwarded; terminal emulator in `packages/tui/src/terminal.ts`), `S` opens Snapshots & Container (create full/incremental/native/encrypted snapshots, restore, file list with Space-selection for selective recovery, delete, unlock/lock container, backup master key), `Tab`/`Shift+Tab` switches
 the bottom preview panel between clickable `log` / `files` / `net` tabs. Sidebar shows a live
 process tree under each running sandbox (box → child processes with name and UID, nested
@@ -215,13 +278,18 @@ recursively via `boxes.processes`). In all tabs:
 `Shift+↑`/`Shift+↓` scroll one line, `PgUp`/`PgDn` scroll by page, `Home`/`End` jump to
 top/bottom, mouse wheel scrolls the panel; `y` copies the active tab. In `files` / `net`:
 `g` toggles table ↔ graph, `Shift+C` commits changed files to host (`files` tab). `l` opens full logs.
-Edit/new forms are compact hierarchical menus: basic fields stay at the top, and related options
-are collapsed into expandable groups (`Network`, `Desktop`, `Protect`, `Hardening`, `Privacy`,
-`Audit`, `Limits` in edit) with live summaries; `Tab/↑↓` moves, `Enter`/`→` expands a group,
-`←` collapses it. `Protect` expands to `Portal deny` (preset + D-Bus portal screenshot/input
-denies), `D-Bus filter`, `Nested WL`, `Clipboard` (`host`/`private`/`none`) and `Pulse only`; the
-other groups contain network mode/backend/proxy, Wayland/X11/audio/GPU/D-Bus, seccomp/strict/
-Landlock, mask/fingerprint, audit/trace and memory/PIDs/CPU limits. Advanced Landlock paths/ports, custom mask
+Edit/new forms are compact hierarchical menus: basic fields stay at the top (including a `Preset`
+row that applies a compatibility/privacy/security template to the form), and related options are
+collapsed into expandable groups (`Network`, `Desktop`, `Protect`, `Hardening`, `Privacy`,
+`Triggers`, `Programs`, `Privileged`, `Isolation`, `Audit`, `Limits` in edit) with live summaries;
+`Tab/↑↓` moves, `Enter`/`→` expands a group, `←` collapses it. `Protect` expands to `Portal deny`
+(preset + D-Bus portal screenshot/input denies), `D-Bus filter`, `Nested WL`, `Clipboard`
+(`host`/`private`/`none`) and `Pulse only`; other groups contain network mode/backend/proxy,
+Wayland/X11/audio/GPU/D-Bus, strict/seccomp/Landlock, mask/fingerprint, host triggers
+(`Init/Start/Stop/Exit/Recovery cmd`, multiple commands separated by ` ;; `), force/start programs,
+privileged mode/UID/GID, isolation backend (`namespace`/`microvm`, vCPUs, memory, disk, kernel),
+audit/trace and memory/PIDs/CPU limits. The Isolation card in the main view shows the active
+backend; with `microvm` network is shown as `user-net (NAT)` or `isolated (no NIC)`. Advanced Landlock paths/ports, custom mask
 paths, per-part fingerprint toggles and cgroup limits are available via CLI flags
 (`--landlock-*`, `--mask-secrets`, `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id`,
 `--fp-passwd`, `--fp-mac`, `--fp-ip`, `--process-memory`, `--memory-high`, `--swap-max`,
@@ -252,6 +320,24 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 
 - user, pid, ipc, uts, mount namespaces via `bwrap --unshare-all`; host `/run/user/<uid>` hidden
 - filesystem: host root read-only + overlayfs (`$HOME` by default) with persistent upperdir per box
+- **kernel boundary (optional)**: `isolation.backend = "microvm"` (`--microvm` / `--isolation microvm`)
+  launches the box command in a KVM microVM (QEMU `microvm` machine) with its own guest Linux
+  kernel instead of the host kernel. Host root is shared read-only via virtio-9p and overlaid
+  inside the guest with a persistent ext4 disk image (`<box>/microvm/root.img`; `ephemeral` uses a
+  tmpfs upper, `readonly` bind-mounts the host root read-only). The box is still managed by the
+  same daemon: start/stop, `exec`/`spawn`/PTY, `programs.start`, triggers, logs, and export/import
+  work through a virtio-serial control channel (`sandbox-vm-init` guest agent). Sandbox's own
+  data/config/box directories are hidden with tmpfs mounts; `privacy.maskSecrets`/`maskPaths` and
+  `fingerprint.machineId` are applied inside the guest.
+  Current microVM limitations: **headless** (host Wayland/X11/GPU/D-Bus/audio sockets are not passed
+  through); guest networking is `isolated` (no NIC) or QEMU user-mode NAT (`host`/`managed`,
+  guest `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, host port forwards via `hostfwd`,
+  env proxy only; nftables rules, custom DNS policy, transparent proxy, static IP other than
+  `10.0.2.15`, `incoming=allow` and host ports `<1024` are rejected; QEMU user-net can reach host
+  services via `10.0.2.2`); encryption/container is rejected; host-side `changes`/`commit` and tar
+  snapshots do not cover the microVM disk image; `seccomp`/Landlock/audit/trace/`overlayPaths`/
+  `rwPaths`/`roPaths` are namespace-backend features (the microVM itself is the kernel boundary).
+  Requires QEMU/KVM as described in Dependencies.
 - network: `network.mode` = `isolated` (private netns, default when network is off),
   `host` (shared host netns, legacy `--share-net`), or `managed` (per-box netns, default
   for `--net`). Managed backend is selected by `network.backend` / `--net-backend`:
@@ -301,6 +387,48 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
   TUI key `t`; the emulator supports SGR colors (16/256/truecolor), cursor movement, erase/insert/
   delete, scroll regions, alternate screen, DSR replies and UTF-8 output. Shell = `$SHELL` from
   `config.env` or `/bin/bash`/`/bin/sh`; the box must be running (press `r` first).
+- triggers (`triggers.{init,start,stop,exit,recovery}`, `timeoutMs` default 10000): host shell
+  commands (`/bin/sh -c`) run for box lifecycle events with env `SANDBOX_BOX`, `SANDBOX_EVENT`,
+  `SANDBOX_BOX_ROOT`, `SANDBOX_TRIGGER_TIMEOUT_MS`. `init` runs after box creation/import, `start`
+  after the box starts, `stop` after an explicit stop, `exit` when the box process terminates
+  (natural exit or stop), `recovery` after `commit` or snapshot restore. Trigger stdout/stderr and
+  exit code are appended to `log.txt`; errors/timeouts never block the operation. Multiple commands
+  per event via repeated `--trigger-*` CLI flags, JSON/RPC, or ` ;; `-separated text in TUI.
+- programs/rules: `programs.force` patterns (exact command, executable basename or glob with `*`/`?`)
+  are checked by `sandbox launch -- <command...>` across boxes in name order; the first match
+  starts the box if needed and spawns the command inside it via `boxes.spawn`. `programs.start`
+  commands are spawned inside the box right after a successful start (nsenter, logged to `log.txt`).
+- compatibility templates & presets (`presets.list`, `boxes.applyPreset`, CLI `presets`/`--preset`,
+  TUI `Preset` row): `compat-chromium`, `compat-firefox`, `compat-headless`, `privacy`, `security`.
+  Presets apply full config patches (GUI/security/privacy/network/audit/trace) and set
+  `config.preset`; CLI `update --preset X` applies the preset first, then explicit flags override it.
+- archive export/import (`boxes.export`/`boxes.import` + `archive export|import`, `export --format`):
+  formats `box` (existing `SBXBOX0`/`SBXENC1`), `tar`, `tar.gz`, `tar.xz` and `7z` (bsdtar or
+  7z/7zz/7za). Archives contain `manifest.json`, `box.json`, `data/upper`, `data/container` and
+  optional `data/snapshots`; import auto-detects the format, validates archive paths and accepts
+  `--name`/`--password` (encryption is only supported for `.box` images). Format is inferred from
+  the file extension when `--format` is omitted.
+- portable mode: `SANDBOX_HOME=<dir>` or global CLI flag `--portable <dir>` puts config, data, run
+  socket and daemon log under `<dir>/{config,data,run}` (independent daemon socket, addons in
+  `<dir>/config/addons`); useful on removable media. Keep the path short enough for the Unix socket
+  (~108 bytes) and remember boxes still need user namespaces/overlayfs on the host.
+- addons (`addons.list`, `addons.apply`, CLI `addons`/`addon apply <box> <addon>`): built-in overlays
+  (`gpu-dev`, `browser-compat`, `privacy-hardened`, `tracing`) plus user JSON addons in
+  `<configDir>/addons/<name>.json` with `{ "name", "description", "patch": { gui, security,
+  privacy, network, programs, triggers, env, audit, trace } }`. Applying merges the patch into the
+  box config (programs/triggers arrays are unioned).
+- privileged helper (`sandbox-privhelper`, setuid root or root; `SANDBOX_PRIVHELPER` override,
+  polkit policy in `packaging/polkit/`): `status` reports capabilities; `relay --proto tcp|udp
+  --listen ADDR --port PORT --target-host ADDR --target-port PORT` binds the socket, drops
+  privileges to the invoking uid/gid, prints `READY` and relays traffic. Non-root callers may only
+  bind privileged ports `<1024` on loopback addresses. `privileged.enabled` (`--privileged`) routes
+  all managed host port forwards through the helper (ports `<1024` always require it); for
+  pasta/slirp an unprivileged loopback port is allocated for the backend hostfwd and the helper
+  listens on the privileged port; veth relays use the helper directly. `privileged.uid/gid`
+  (`--priv-uid/--priv-gid`) run the box process under a custom UID/GID inside its user namespace
+  (`bwrap --uid/--gid`); host files remain owned by the invoking user. Bridge/veth setup still uses
+  the optional setuid `sandbox-nethelper`. `sandbox privileged` / `privileged.status` shows helper,
+  nethelper, polkit policy and capabilities.
 - logs: `log.txt`, `audit.log` and `trace.log` are rotated by size on box start/stop/exit
   (`log.txt.1`, `audit.log.1`, ...); `daemon.log` is rotated when the daemon is (re)started.
   Configure with `SANDBOX_LOG_MAX_MB` (default `10`) and `SANDBOX_LOG_KEEP` (default `3`;
@@ -423,7 +551,8 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 
 ## Storage
 
-- configs: `~/.config/sandbox/boxes/<name>.json`
+- configs: `~/.config/sandbox/boxes/<name>.json` (or `<SANDBOX_HOME>/config/...` in portable mode;
+  user addons in `<configDir>/addons/`)
 - state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,audit.log,trace.log,dns-stats.json,netns.json,runtime.json,snapshots,container,desktop,seccomp.bpf,landlock.conf,machine-id,passwd,group,hostname,mask-empty}`
   - `snapshots/` holds `*.tar.gz`, `*.tar.gz.enc`, `*.json` metadata, `.incremental.snar` chain state
     and native `*.btrfs` snapshot directories;
@@ -431,9 +560,14 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
     `data.enc` (locked upper) and optional `master-key.backup`;
   - `desktop/` holds per-run `wayland.sock` (nested compositor), `dbus.sock` (filtering proxy),
     `wayland-comp.log` and `dbus-proxy.log` (sockets removed on stop);
+  - `microvm/root.img` is the persistent ext4 upper disk for `isolation.backend="microvm"`
+    (created on first start with `isolation.microvm.diskMb`; included in box archives); the
+    compiled agent/initramfs cache lives under `<dataDir>/microvm/`;
   - with `ramDisk: true` the same layout lives under `/dev/shm/sandbox-<uid>/boxes/<name>/`;
   (rotated logs keep `.1`..`.N`; `slirp4netns` API sockets live under `/tmp/sandbox-net-<uid>/`)
   (shown as `data path` in TUI; override per box with `--data-dir <path>` / `Data dir` field; changing it
   or toggling RAM disk while stopped moves the whole box directory to the new location; overlay
   `work/` is skipped during cross-filesystem copy and recreated)
-- socket: `$XDG_RUNTIME_DIR/sandbox/sandboxd.sock`
+- socket: `$XDG_RUNTIME_DIR/sandbox/sandboxd.sock` (portable: `<SANDBOX_HOME>/run/sandboxd.sock`)
+- deferred by user decision: sandbox groups/colors/icons, theme/font customization, notifications
+  and a dedicated trigger/recovery log UI (trigger output still goes to `log.txt`).

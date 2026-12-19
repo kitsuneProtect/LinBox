@@ -2,6 +2,8 @@ import dgram from "node:dgram";
 import net from "node:net";
 import type { PortForward } from "@sandbox/shared";
 import { boxHashHex } from "./netns";
+import { RpcError } from "./store";
+import { isLoopbackHost, startPrivilegedRelay } from "./privileged";
 
 export interface VethNames {
   bridge: string;
@@ -139,16 +141,48 @@ async function startUdpRelay(
   };
 }
 
-export async function startVethPortRelays(ports: PortForward[], guestIp: string): Promise<RelayHandle[]> {
+export interface VethRelayOptions {
+  privHelper?: string | null;
+  privAll?: boolean;
+}
+
+export async function startVethPortRelays(
+  ports: PortForward[],
+  guestIp: string,
+  opts: VethRelayOptions = {},
+): Promise<RelayHandle[]> {
   const handles: RelayHandle[] = [];
   try {
     for (const p of ports) {
       const host = normalizeHost(p.hostAddress);
       const proto = p.protocol === "udp" ? "udp" : "tcp";
-      const handle =
-        proto === "udp"
-          ? await startUdpRelay(host, p.host, guestIp, p.guest)
-          : await startTcpRelay(host, p.host, guestIp, p.guest);
+      const usePriv = Boolean(opts.privHelper) && (p.host < 1024 || Boolean(opts.privAll));
+      let handle: RelayHandle;
+      if (usePriv) {
+        if (p.host < 1024 && !isLoopbackHost(host) && process.getuid?.() !== 0) {
+          throw new RpcError(
+            "PRIVHELPER_FAILED",
+            `privileged host port ${p.host} (<1024) is only allowed on loopback addresses for non-root callers`,
+          );
+        }
+        handle = await startPrivilegedRelay(opts.privHelper!, {
+          proto,
+          listenHost: host,
+          listenPort: p.host,
+          targetHost: guestIp,
+          targetPort: p.guest,
+        });
+      } else if (p.host < 1024) {
+        throw new RpcError(
+          "PRIVHELPER_REQUIRED",
+          `host port ${p.host} (<1024) requires sandbox-privhelper (install setuid root helper or use a port >=1024)`,
+        );
+      } else {
+        handle =
+          proto === "udp"
+            ? await startUdpRelay(host, p.host, guestIp, p.guest)
+            : await startTcpRelay(host, p.host, guestIp, p.guest);
+      }
       handles.push(handle);
     }
     return handles;

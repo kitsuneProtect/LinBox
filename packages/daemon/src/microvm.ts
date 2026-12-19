@@ -1,0 +1,1786 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  accessSync,
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  ftruncateSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+import type { BoxConfig, ExecResult, MicroVmStatus, PtyEvent } from "@sandbox/shared";
+import { DEFAULT_SECRET_MASK_PATHS } from "@sandbox/shared";
+import { boxPaths, configDir, dataDir, runtimeDir } from "./paths";
+import { readRuntime, writeRuntime, RpcError } from "./store";
+import { rotateBoxLogs } from "./logs";
+import { killCgroup, removeCgroup, setupCgroup } from "./cgroup";
+import { runTriggers } from "./triggers";
+import { autoLockContainer } from "./container";
+import { cleanupDesktopHost } from "./desktop";
+
+const VM_AGENT_SRC = fileURLToPath(new URL("../native/sandbox-vm-init.c", import.meta.url));
+const VM_AGENT_BIN = fileURLToPath(new URL("../bin/sandbox-vm-init", import.meta.url));
+
+function ensureDir(dir: string): void {
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+}
+
+function expandHome(input: string): string {
+  const home = process.env.HOME || os.homedir() || "/home";
+  const raw = input.trim();
+  if (raw === "~") return home;
+  if (raw.startsWith("~/")) return path.join(home, raw.slice(1));
+  return raw;
+}
+
+function shellPathExists(file: string): boolean {
+  try {
+    return existsSync(file);
+  } catch {
+    return false;
+  }
+}
+
+function b64(value: string): string {
+  return Buffer.from(value, "utf8").toString("base64");
+}
+
+function b64List(values: string[]): string {
+  return b64(values.join("\0"));
+}
+
+function b64Env(env: Record<string, string>): string {
+  return b64(
+    Object.entries(env)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\0"),
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* discovery / status                                                  */
+/* ------------------------------------------------------------------ */
+
+export function findQemu(): string | null {
+  const override = process.env.SANDBOX_QEMU?.trim();
+  if (override) {
+    if (override.includes("/")) return existsSync(override) ? override : null;
+    try {
+      return Bun.which(override) || null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.arch !== "x64" && process.arch !== "arm64") return null;
+  const names = process.arch === "arm64" ? ["qemu-system-aarch64"] : ["qemu-system-x86_64"];
+  for (const name of names) {
+    try {
+      const found = Bun.which(name);
+      if (found) return found;
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+export function kvmAvailable(): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    accessSync("/dev/kvm", fsConstants.R_OK | fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function modulesDirForKernel(kernelPath: string): string | null {
+  const dir = path.dirname(kernelPath);
+  const base = path.basename(dir);
+  if (existsSync(path.join(dir, "modules.dep"))) return dir;
+  // Common layout: /usr/lib/modules/<release>/vmlinuz or /boot/vmlinuz-<release>
+  const candidates = [
+    `/usr/lib/modules/${base}`,
+    `/lib/modules/${base}`,
+  ];
+  for (const c of candidates) if (existsSync(path.join(c, "modules.dep"))) return c;
+  const m = /^vmlinuz-(.+)$/.exec(path.basename(kernelPath));
+  if (m) {
+    for (const c of [`/usr/lib/modules/${m[1]}`, `/lib/modules/${m[1]}`]) {
+      if (existsSync(path.join(c, "modules.dep"))) return c;
+    }
+  }
+  return null;
+}
+
+export function resolveVmKernel(config?: BoxConfig): { kernel: string; modulesDir: string | null } {
+  const configured = config?.isolation.microvm.kernel?.trim();
+  const override = configured || process.env.SANDBOX_VM_KERNEL?.trim();
+  if (override) {
+    const kernel = path.resolve(expandHome(override));
+    if (!existsSync(kernel)) {
+      throw new RpcError("MICROVM_KERNEL", `microVM kernel image not found: ${kernel}`);
+    }
+    const envModules = process.env.SANDBOX_VM_MODULES?.trim();
+    const modulesDir = envModules ? path.resolve(expandHome(envModules)) : modulesDirForKernel(kernel);
+    return { kernel, modulesDir };
+  }
+  const release = os.release();
+  const candidates = [
+    `/usr/lib/modules/${release}/vmlinuz`,
+    `/lib/modules/${release}/vmlinuz`,
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return { kernel: candidate, modulesDir: modulesDirForKernel(candidate) };
+  }
+  // Fall back to any installed kernel image, newest first.
+  const roots = ["/usr/lib/modules", "/lib/modules"];
+  const found: Array<{ kernel: string; mtime: number }> = [];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(root, entry.name, "vmlinuz");
+        if (existsSync(candidate)) {
+          try {
+            found.push({ kernel: candidate, mtime: statSync(candidate).mtimeMs });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  found.sort((a, b) => b.mtime - a.mtime);
+  if (found.length > 0) {
+    return { kernel: found[0].kernel, modulesDir: modulesDirForKernel(found[0].kernel) };
+  }
+  throw new RpcError(
+    "MICROVM_KERNEL",
+    "No guest kernel image found (looked for /usr/lib/modules/<release>/vmlinuz; install a Linux kernel package or set SANDBOX_VM_KERNEL / isolation.microvm.kernel)",
+  );
+}
+
+export function ensureVmAgentBin(): string {
+  try {
+    if (!existsSync(VM_AGENT_SRC)) throw new RpcError("MICROVM_AGENT", "sandbox-vm-init.c is missing");
+    const srcStat = statSync(VM_AGENT_SRC);
+    if (existsSync(VM_AGENT_BIN)) {
+      const binStat = statSync(VM_AGENT_BIN);
+      if (binStat.mtimeMs >= srcStat.mtimeMs && binStat.size > 0) return VM_AGENT_BIN;
+    }
+    ensureDir(path.dirname(VM_AGENT_BIN));
+    const tmp = `${VM_AGENT_BIN}.tmp-${process.pid}`;
+    const res = spawnSync("gcc", ["-static", "-O2", "-o", tmp, VM_AGENT_SRC], { encoding: "utf8", timeout: 60000 });
+    if (res.error || res.status !== 0 || !existsSync(tmp)) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+      throw new RpcError(
+        "MICROVM_AGENT",
+        `Failed to build static microVM init agent (gcc with static libc is required): ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
+      );
+    }
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, VM_AGENT_BIN);
+    return VM_AGENT_BIN;
+  } catch (error) {
+    if (error instanceof RpcError) throw error;
+    throw new RpcError("MICROVM_AGENT", error instanceof Error ? error.message : String(error));
+  }
+}
+
+export function microVmStatus(): MicroVmStatus {
+  let qemu: string | null = null;
+  try {
+    qemu = findQemu();
+  } catch {
+    qemu = null;
+  }
+  const kvm = kvmAvailable();
+  let kernel: string | null = null;
+  let modulesDir: string | null = null;
+  let kernelError = "";
+  try {
+    const resolved = resolveVmKernel();
+    kernel = resolved.kernel;
+    modulesDir = resolved.modulesDir;
+  } catch (error) {
+    kernelError = error instanceof Error ? error.message : String(error);
+  }
+  let agent: string | null = null;
+  let agentError = "";
+  try {
+    agent = ensureVmAgentBin();
+  } catch (error) {
+    agentError = error instanceof Error ? error.message : String(error);
+  }
+  const available = Boolean(qemu && kvm && kernel && agent);
+  const problems: string[] = [];
+  if (!qemu) problems.push("qemu-system-x86_64 not found (install QEMU or set SANDBOX_QEMU)");
+  if (!kvm) problems.push("/dev/kvm is not available for the current user (KVM/hardware virtualization required)");
+  if (!kernel) problems.push(kernelError || "guest kernel image not found");
+  if (!agent) problems.push(agentError || "microVM init agent not built");
+  const message = available
+    ? `microVM backend available (${qemu}, KVM, kernel ${kernel}${modulesDir ? `, modules ${modulesDir}` : ", no modules dir"})`
+    : problems.join("; ");
+  return { available, qemu, kvm, kernel, modulesDir, agent, message };
+}
+
+/* ------------------------------------------------------------------ */
+/* initramfs                                                           */
+/* ------------------------------------------------------------------ */
+
+interface CpioEntry {
+  name: string;
+  mode: number;
+  data: Buffer;
+}
+
+function cpioPad(len: number): Buffer {
+  const rem = len % 4;
+  return rem === 0 ? Buffer.alloc(0) : Buffer.alloc(4 - rem, 0);
+}
+
+function buildCpio(entries: CpioEntry[]): Buffer {
+  const chunks: Buffer[] = [];
+  let ino = 1;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(`${entry.name}\0`, "utf8");
+    const fields = [
+      ino++,
+      entry.mode,
+      0,
+      0,
+      (entry.mode & 0o170000) === 0o040000 ? 2 : 1,
+      0,
+      entry.data.length,
+      0,
+      0,
+      0,
+      0,
+      nameBuf.length,
+      0,
+    ];
+    const header = Buffer.from(
+      "070701" + fields.map((n) => (n >>> 0).toString(16).padStart(8, "0")).join(""),
+      "ascii",
+    );
+    chunks.push(header, nameBuf, cpioPad(header.length + nameBuf.length));
+    if (entry.data.length > 0) {
+      chunks.push(entry.data, cpioPad(entry.data.length));
+    }
+  }
+  const trailerName = Buffer.from("TRAILER!!!\0", "utf8");
+  const trailerFields = [ino++, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, trailerName.length, 0];
+  const trailerHeader = Buffer.from(
+    "070701" + trailerFields.map((n) => (n >>> 0).toString(16).padStart(8, "0")).join(""),
+    "ascii",
+  );
+  chunks.push(trailerHeader, trailerName, cpioPad(trailerHeader.length + trailerName.length));
+  // Pad archive to 512 bytes.
+  const total = chunks.reduce((sum, b) => sum + b.length, 0);
+  if (total % 512 !== 0) chunks.push(Buffer.alloc(512 - (total % 512), 0));
+  return Buffer.concat(chunks);
+}
+
+function parseModulesDep(modulesDir: string): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const depFile = path.join(modulesDir, "modules.dep");
+  if (!existsSync(depFile)) return map;
+  for (const line of readFileSync(depFile, "utf8").split("\n")) {
+    const idx = line.indexOf(":");
+    if (idx < 0) continue;
+    const mod = line.slice(0, idx).trim();
+    const deps = line
+      .slice(idx + 1)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (mod) map.set(mod, deps);
+  }
+  return map;
+}
+
+function moduleBuiltin(modulesDir: string, name: string): boolean {
+  const builtin = path.join(modulesDir, "modules.builtin");
+  if (!existsSync(builtin)) return false;
+  try {
+    const text = readFileSync(builtin, "utf8");
+    return text.split("\n").some((line) => line.endsWith(`/${name}`) || line === name);
+  } catch {
+    return false;
+  }
+}
+
+function collectVmModules(modulesDir: string | null): Array<{ name: string; file: string; builtin: boolean }> {
+  if (!modulesDir) return [];
+  const deps = parseModulesDep(modulesDir);
+  const keys = [...deps.keys()];
+  const findKey = (basename: string): string | null => {
+    const candidates = [`${basename}.zst`, `${basename}`];
+    for (const key of keys) {
+      const base = path.basename(key);
+      if (candidates.includes(base)) return key;
+    }
+    return null;
+  };
+  const roots = [
+    { base: "9p.ko", required: true },
+    { base: "9pnet_virtio.ko", required: true },
+    { base: "overlay.ko", required: true },
+    { base: "virtio_mmio.ko", required: false },
+    { base: "virtio_net.ko", required: false },
+  ];
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const visit = (key: string) => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    for (const dep of deps.get(key) ?? []) visit(dep);
+    ordered.push(key);
+  };
+  for (const root of roots) {
+    const key = findKey(root.base);
+    if (key) {
+      visit(key);
+    } else if (root.required && !moduleBuiltin(modulesDir, root.base)) {
+      throw new RpcError(
+        "MICROVM_MODULES",
+        `Required kernel module ${root.base} not found in ${modulesDir} (need 9p, 9pnet_virtio and overlay support for the guest kernel)`,
+      );
+    }
+  }
+  return ordered.map((key) => {
+    const file = path.join(modulesDir, key);
+    const base = path.basename(key).replace(/\.zst$/, "");
+    const zst = key.endsWith(".zst");
+    return { name: base, file, builtin: !zst && !existsSync(file) };
+  });
+}
+
+function ensureInitramfs(kernel: string, modulesDir: string | null): string {
+  const agent = ensureVmAgentBin();
+  const modules = collectVmModules(modulesDir);
+  const hash = createHash("sha256");
+  hash.update("sandbox-vm-initramfs-v1\0");
+  hash.update(kernel);
+  try {
+    const st = statSync(kernel);
+    hash.update(`\0${st.size}:${st.mtimeMs}`);
+  } catch {
+    /* ignore */
+  }
+  try {
+    const st = statSync(agent);
+    hash.update(`\0agent:${st.size}:${st.mtimeMs}`);
+  } catch {
+    /* ignore */
+  }
+  for (const m of modules) {
+    hash.update(`\0${m.file}`);
+    try {
+      const st = statSync(m.file);
+      hash.update(`:${st.size}:${st.mtimeMs}`);
+    } catch {
+      /* ignore */
+    }
+  }
+  const cacheDir = path.join(dataDir(), "microvm");
+  ensureDir(cacheDir);
+  const outFile = path.join(cacheDir, `initramfs-${hash.digest("hex").slice(0, 20)}.cpio.gz`);
+  if (existsSync(outFile) && statSync(outFile).size > 0) return outFile;
+
+  const entries: CpioEntry[] = [
+    { name: "dev", mode: 0o040755, data: Buffer.alloc(0) },
+    { name: "proc", mode: 0o040755, data: Buffer.alloc(0) },
+    { name: "sys", mode: 0o040755, data: Buffer.alloc(0) },
+    { name: "tmp", mode: 0o041777, data: Buffer.alloc(0) },
+    { name: "run", mode: 0o040755, data: Buffer.alloc(0) },
+    { name: "mnt", mode: 0o040755, data: Buffer.alloc(0) },
+    { name: "mods", mode: 0o040755, data: Buffer.alloc(0) },
+    { name: "init", mode: 0o100755, data: readFileSync(agent) },
+  ];
+  const loadList: string[] = [];
+  let idx = 0;
+  for (const mod of modules) {
+    if (!existsSync(mod.file)) continue;
+    let data: Buffer;
+    if (mod.file.endsWith(".zst")) {
+      const res = spawnSync("zstd", ["-qdc", mod.file], { maxBuffer: 128 * 1024 * 1024 });
+      if (res.error || res.status !== 0 || !res.stdout) {
+        throw new RpcError(
+          "MICROVM_MODULES",
+          `Failed to decompress kernel module ${mod.file} with zstd: ${(res.stderr ? res.stderr.toString() : String(res.error ?? "unknown error")).trim()}`,
+        );
+      }
+      data = res.stdout;
+    } else {
+      data = readFileSync(mod.file);
+    }
+    const fileName = `${String(idx++).padStart(2, "0")}-${mod.name}`;
+    entries.push({ name: `mods/${fileName}`, mode: 0o100644, data });
+    loadList.push(fileName);
+  }
+  entries.push({ name: "mods/load.list", mode: 0o100644, data: Buffer.from(loadList.join("\n") + "\n", "utf8") });
+  const cpio = buildCpio(entries);
+  const gz = gzipSync(cpio, { level: 9 });
+  const tmp = `${outFile}.tmp-${process.pid}`;
+  writeFileSync(tmp, gz, { mode: 0o600 });
+  renameSync(tmp, outFile);
+  return outFile;
+}
+
+/* ------------------------------------------------------------------ */
+/* paths / validation                                                  */
+/* ------------------------------------------------------------------ */
+
+function vmBaseDir(name: string, config: BoxConfig): string {
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  return path.join(p.root, "microvm");
+}
+
+function vmSocketPath(name: string, suffix = ""): string {
+  const safe = name.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const dir = runtimeDir();
+  const candidate = path.join(dir, `vm-${safe}${suffix}.sock`);
+  if (Buffer.byteLength(candidate, "utf8") < 100) return candidate;
+  const fallbackDir = path.join("/tmp", `sandbox-vm-${process.getuid?.() ?? "u"}`);
+  const hash = createHash("sha256").update(`${dir}\0${safe}`).digest("hex").slice(0, 8);
+  return path.join(fallbackDir, `vm-${safe}-${hash}${suffix}.sock`);
+}
+
+function ensureRootDisk(name: string, config: BoxConfig): string | null {
+  if (config.filesystem.mode !== "overlay") return null;
+  const dir = vmBaseDir(name, config);
+  ensureDir(dir);
+  const image = path.join(dir, "root.img");
+  if (existsSync(image) && statSync(image).size > 0) return image;
+  const bytes = config.isolation.microvm.diskMb * 1024 * 1024;
+  const fd = openSync(image, "w", 0o600);
+  try {
+    ftruncateSync(fd, bytes);
+  } finally {
+    closeSync(fd);
+  }
+  const res = spawnSync("mkfs.ext4", ["-q", "-F", image], { encoding: "utf8", timeout: 60000 });
+  if (res.error || res.status !== 0) {
+    try {
+      unlinkSync(image);
+    } catch {
+      /* ignore */
+    }
+    throw new RpcError(
+      "MICROVM_DISK",
+      `Failed to create microVM ext4 disk image (mkfs.ext4/e2fsprogs required): ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
+    );
+  }
+  return image;
+}
+
+export function validateMicroVmConfig(config: BoxConfig): void {
+  if (process.arch !== "x64") {
+    throw new RpcError("MICROVM_ARCH", `microVM backend currently supports x86_64 guests only (host arch: ${process.arch})`);
+  }
+  const qemu = findQemu();
+  if (!qemu) {
+    throw new RpcError(
+      "MICROVM_UNAVAILABLE",
+      "QEMU not found (install qemu-system-x86_64 or set SANDBOX_QEMU); microVM backend requires QEMU/KVM",
+    );
+  }
+  if (!kvmAvailable()) {
+    throw new RpcError(
+      "MICROVM_KVM",
+      "/dev/kvm is not accessible; microVM backend requires hardware virtualization (KVM) and permission to use /dev/kvm",
+    );
+  }
+  resolveVmKernel(config);
+  ensureVmAgentBin();
+  if (config.encryption.enabled) {
+    throw new RpcError(
+      "MICROVM_UNSUPPORTED",
+      "Encrypted container (encryption.enabled) is not supported together with isolation.backend=microvm; disable encryption or use the namespace backend",
+    );
+  }
+  const net = config.network;
+  if (net.mode !== "isolated") {
+    if (net.rules.length > 0) {
+      throw new RpcError(
+        "MICROVM_UNSUPPORTED",
+        "Network rules/nftables are not enforced inside the microVM backend yet; use isolated network or remove rules",
+      );
+    }
+    if (net.proxyMode === "transparent" || net.proxyMode === "both") {
+      throw new RpcError(
+        "MICROVM_UNSUPPORTED",
+        "Transparent proxy modes are not supported inside the microVM backend yet (env proxy mode works via environment variables)",
+      );
+    }
+    if (net.dns.mode !== "any" || net.dns.allow.length > 0 || net.dns.deny.length > 0 || net.dns.servers.length > 0) {
+      throw new RpcError(
+        "MICROVM_UNSUPPORTED",
+        "Custom DNS policy is not supported inside the microVM backend yet; QEMU user-mode networking uses the host resolver via 10.0.2.3",
+      );
+    }
+    if (net.staticIp && net.staticIp.trim() !== "10.0.2.15/24" && net.staticIp.trim() !== "10.0.2.15") {
+      throw new RpcError(
+        "MICROVM_UNSUPPORTED",
+        "Static IP is not supported inside the microVM backend (QEMU user-mode networking uses 10.0.2.15/24)",
+      );
+    }
+    if (net.incoming === "allow") {
+      throw new RpcError(
+        "MICROVM_UNSUPPORTED",
+        "network.incoming=allow is not supported inside the microVM backend; use explicit ports",
+      );
+    }
+    for (const port of net.ports) {
+      if (port.host < 1024) {
+        throw new RpcError(
+          "MICROVM_UNSUPPORTED",
+          `Host port ${port.host} < 1024 requires the privileged relay helper, which is not wired into the microVM backend yet; choose a port >= 1024`,
+        );
+      }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* QEMU command                                                        */
+/* ------------------------------------------------------------------ */
+
+interface VmLaunchPlan {
+  qemu: string;
+  kernel: string;
+  initrd: string;
+  rootImage: string | null;
+  socketPath: string;
+  args: string[];
+}
+
+function buildQemuArgs(
+  config: BoxConfig,
+  socketPath: string,
+  kernel: string,
+  initrd: string,
+  rootImage: string | null,
+): string[] {
+  const vm = config.isolation.microvm;
+  const mode = config.filesystem.mode;
+  const netEnabled = config.network.mode !== "isolated";
+  const args: string[] = [
+    "-M",
+    "microvm",
+    "-enable-kvm",
+    "-cpu",
+    "host",
+    "-smp",
+    String(vm.vcpus),
+    "-m",
+    String(vm.memoryMb),
+    "-kernel",
+    kernel,
+    "-initrd",
+    initrd,
+    "-append",
+    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"}`,
+    "-display",
+    "none",
+    "-serial",
+    "stdio",
+    "-monitor",
+    "none",
+    "-no-reboot",
+    "-fsdev",
+    "local,id=hostfs,path=/,security_model=none,readonly=on",
+    "-device",
+    "virtio-9p-device,fsdev=hostfs,mount_tag=hostroot",
+    "-chardev",
+    `socket,id=ctrl,path=${socketPath},server=on,wait=off`,
+    "-device",
+    "virtio-serial-device",
+    "-device",
+    "virtserialport,chardev=ctrl,name=sandbox.ctrl",
+  ];
+  if (rootImage) {
+    args.push(
+      "-drive",
+      `id=rootdisk,file=${rootImage},format=raw,if=none,cache=writeback`,
+      "-device",
+      "virtio-blk-device,drive=rootdisk",
+    );
+  }
+  if (netEnabled) {
+    const netdevParts = ["user", "id=net0"];
+    for (const port of config.network.ports) {
+      const proto = port.protocol === "udp" ? "udp" : "tcp";
+      const rawHostAddr = port.hostAddress?.trim() || "127.0.0.1";
+      const hostAddr = rawHostAddr.includes(":") && !rawHostAddr.startsWith("[") ? `[${rawHostAddr}]` : rawHostAddr;
+      netdevParts.push(`hostfwd=${proto}:${hostAddr}:${port.host}-10.0.2.15:${port.guest}`);
+    }
+    args.push("-netdev", netdevParts.join(","));
+    const mac = config.network.staticMac?.trim();
+    const macOk = mac && /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(mac);
+    args.push("-device", `virtio-net-device,netdev=net0${macOk ? `,mac=${mac.toLowerCase()}` : ""}`);
+  }
+  return args;
+}
+
+function prepareVmLaunch(config: BoxConfig, socketPath: string): VmLaunchPlan {
+  validateMicroVmConfig(config);
+  const { kernel, modulesDir } = resolveVmKernel(config);
+  const qemu = findQemu();
+  if (!qemu) throw new RpcError("MICROVM_UNAVAILABLE", "QEMU not found");
+  const initrd = ensureInitramfs(kernel, modulesDir);
+  const rootImage = ensureRootDisk(config.name, config);
+  const args = buildQemuArgs(config, socketPath, kernel, initrd, rootImage);
+  return { qemu, kernel, initrd, rootImage, socketPath, args };
+}
+
+/* ------------------------------------------------------------------ */
+/* control protocol                                                    */
+/* ------------------------------------------------------------------ */
+
+type VmMessage = string[];
+
+interface PendingRequest {
+  kind: "setup" | "exec" | "bg" | "pty" | "procs" | "poweroff" | "ping";
+  resolve: (value: any) => void;
+  reject: (error: Error) => void;
+  onEvent?: (ev: PtyEvent) => void;
+  onOutput?: (stream: "o" | "e", data: string) => void;
+  onStarted?: (pid: number) => void;
+  stdout?: string;
+  stderr?: string;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+class VmConnection {
+  readonly name: string;
+  readonly socketPath: string;
+  private socket: net.Socket;
+  private buffer = "";
+  private pending = new Map<string, PendingRequest>();
+  private closed = false;
+  private seq = 0;
+  kernel = "";
+  onClose?: () => void;
+
+  constructor(name: string, socketPath: string, socket: net.Socket) {
+    this.name = name;
+    this.socketPath = socketPath;
+    this.socket = socket;
+    this.socket.setEncoding("utf8");
+    this.socket.on("data", (chunk: string) => this.onData(chunk));
+    this.socket.on("close", () => this.handleClose(new Error("microVM control connection closed")));
+    this.socket.on("error", (err) => {
+      /* close handler rejects pending */
+      this.lastError = err;
+    });
+  }
+
+  private lastError: Error | null = null;
+
+  private onData(chunk: string): void {
+    this.buffer += chunk;
+    let idx: number;
+    while ((idx = this.buffer.indexOf("\n")) >= 0) {
+      const line = this.buffer.slice(0, idx).replace(/\r$/, "");
+      this.buffer = this.buffer.slice(idx + 1);
+      if (!line) continue;
+      this.handleMessage(line.split("\t"));
+    }
+  }
+
+  private handleMessage(tokens: VmMessage): void {
+    const type = tokens[0];
+    if (type === "HELLO") {
+      this.kernel = tokens[2] ? Buffer.from(tokens[2], "base64").toString("utf8") : "";
+      return;
+    }
+    const id = tokens[1] ?? "";
+    if (type === "OK") {
+      const req = this.pending.get(id);
+      if (req) {
+        this.pending.delete(id);
+        req.resolve({ ok: true });
+      }
+      return;
+    }
+    if (type === "PONG") {
+      const req = this.pending.get(id);
+      if (req) {
+        this.pending.delete(id);
+        req.resolve({ pong: true });
+      }
+      return;
+    }
+    if (type === "STARTED") {
+      const req = this.pending.get(id);
+      const pid = Number(tokens[2]);
+      if (req) {
+        if (req.kind === "bg") {
+          this.pending.delete(id);
+          req.resolve({ pid });
+        } else if (req.kind === "pty") {
+          req.resolve({ pid });
+        } else if (req.kind === "exec") {
+          req.onStarted?.(pid);
+        }
+      }
+      return;
+    }
+    if (type === "OUT") {
+      const req = this.pending.get(id);
+      if (!req) return;
+      const stream = tokens[2] as "o" | "e" | "p";
+      const data = tokens[3] ? Buffer.from(tokens[3], "base64").toString("utf8") : "";
+      if (req.kind === "pty") {
+        req.onEvent?.({ type: "data", data });
+      } else {
+        if (stream === "e") req.stderr = (req.stderr ?? "") + data;
+        else req.stdout = (req.stdout ?? "") + data;
+        req.onOutput?.(stream === "e" ? "e" : "o", data);
+      }
+      return;
+    }
+    if (type === "EXIT") {
+      const req = this.pending.get(id);
+      if (!req) return;
+      const code = Number(tokens[2]);
+      const signal = Number(tokens[3]) || 0;
+      if (req.kind === "pty") {
+        this.pending.delete(id);
+        req.resolve({ exitCode: code, signal });
+        req.onEvent?.({ type: "exit", exitCode: code, signal: signal ? String(signal) : null });
+      } else if (req.kind === "exec") {
+        this.pending.delete(id);
+        if (req.timer) clearTimeout(req.timer);
+        req.resolve({
+          exitCode: Number.isFinite(code) ? code : null,
+          stdout: req.stdout ?? "",
+          stderr: req.stderr ?? "",
+          timedOut: false,
+        });
+      } else if (req.kind === "bg") {
+        this.pending.delete(id);
+      }
+      return;
+    }
+    if (type === "PROCS") {
+      const req = this.pending.get(id);
+      if (req) {
+        this.pending.delete(id);
+        req.resolve({ data: tokens[2] ? Buffer.from(tokens[2], "base64").toString("utf8") : "" });
+      }
+      return;
+    }
+    if (type === "ERROR") {
+      const req = this.pending.get(id);
+      const message = tokens[2] ? Buffer.from(tokens[2], "base64").toString("utf8") : "microVM error";
+      if (req) {
+        this.pending.delete(id);
+        if (req.timer) clearTimeout(req.timer);
+        req.reject(new RpcError("MICROVM_ERROR", message));
+      }
+    }
+  }
+
+  private handleClose(error: Error): void {
+    if (this.closed) return;
+    this.closed = true;
+    const err = this.lastError ?? error;
+    for (const [id, req] of this.pending) {
+      if (req.timer) clearTimeout(req.timer);
+      this.pending.delete(id);
+      if (req.kind === "exec") {
+        req.resolve({
+          exitCode: null,
+          stdout: req.stdout ?? "",
+          stderr: (req.stderr ?? "") + (req.stderr ? "\n" : "") + err.message,
+          timedOut: false,
+        });
+      } else if (req.kind === "pty") {
+        req.onEvent?.({ type: "exit", exitCode: null, signal: null });
+        req.reject(err);
+      } else {
+        req.reject(err);
+      }
+    }
+    this.onClose?.();
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  private nextId(prefix: string): string {
+    this.seq += 1;
+    return `${prefix}-${this.seq}`;
+  }
+
+  private sendLine(line: string): void {
+    if (this.closed) throw new RpcError("MICROVM_DISCONNECTED", "microVM control connection is closed");
+    this.socket.write(line + "\n");
+  }
+
+  private waitFor(pending: PendingRequest, id: string, timeoutMs?: number): Promise<any> {
+    return new Promise((resolve, reject) => {
+      pending.resolve = resolve;
+      pending.reject = reject;
+      if (timeoutMs && timeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          if (this.pending.delete(id)) {
+            if (pending.kind === "exec") {
+              this.sendInputClose(id);
+              resolve({
+                exitCode: null,
+                stdout: pending.stdout ?? "",
+                stderr: pending.stderr ?? "",
+                timedOut: true,
+              });
+            } else {
+              reject(new RpcError("MICROVM_TIMEOUT", `microVM request timed out after ${timeoutMs}ms`));
+            }
+          }
+        }, timeoutMs);
+        try {
+          (pending.timer as unknown as { unref?: () => void }).unref?.();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.pending.set(id, pending);
+    });
+  }
+
+  async setup(opts: {
+    hostname: string;
+    hidePaths: string[];
+    maskPaths: string[];
+    machineId: string;
+    resolvConf: string;
+  }): Promise<void> {
+    const id = this.nextId("setup");
+    const line = [
+      "SETUP",
+      id,
+      b64(opts.hostname),
+      b64List(opts.hidePaths),
+      b64List(opts.maskPaths),
+      b64(opts.machineId),
+      b64(opts.resolvConf),
+    ].join("\t");
+    const promise = this.waitFor({ kind: "setup", resolve: () => {}, reject: () => {} }, id, 10000);
+    this.sendLine(line);
+    await promise;
+  }
+
+  async startMain(opts: {
+    command: string;
+    cwd: string;
+    env: Record<string, string>;
+    uid: number;
+    gid: number;
+    onOutput?: (stream: "o" | "e", data: string) => void;
+  }): Promise<{ pid: number }> {
+    const id = this.nextId("main");
+    const line = [
+      "RUN",
+      id,
+      b64(opts.command),
+      b64(opts.cwd),
+      b64Env(opts.env),
+      String(opts.uid),
+      String(opts.gid),
+      "main",
+    ].join("\t");
+    const pending: PendingRequest = {
+      kind: "exec",
+      resolve: () => {},
+      reject: () => {},
+      stdout: "",
+      stderr: "",
+      onOutput: opts.onOutput,
+    };
+    const started = new Promise<{ pid: number }>((resolve, reject) => {
+      pending.onStarted = (pid) => resolve({ pid });
+      pending.reject = reject;
+      pending.timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new RpcError("MICROVM_TIMEOUT", "microVM did not start the main command"));
+      }, 15000);
+    });
+    this.pending.set(id, pending);
+    this.sendLine(line);
+    try {
+      return await started;
+    } finally {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = undefined;
+      pending.onStarted = undefined;
+    }
+  }
+
+  async runForeground(
+    command: string,
+    cwd: string,
+    env: Record<string, string>,
+    uid: number,
+    gid: number,
+    timeoutMs: number,
+    flags = "",
+  ): Promise<ExecResult> {
+    const id = this.nextId("exec");
+    const line = [
+      "RUN",
+      id,
+      b64(command),
+      b64(cwd),
+      b64Env(env),
+      String(uid),
+      String(gid),
+      flags,
+    ].join("\t");
+    const pending: PendingRequest = {
+      kind: "exec",
+      resolve: () => {},
+      reject: () => {},
+      stdout: "",
+      stderr: "",
+    };
+    const promise = this.waitFor(pending, id, timeoutMs > 0 ? timeoutMs : undefined);
+    this.sendLine(line);
+    try {
+      return (await promise) as ExecResult;
+    } catch (error) {
+      if (error instanceof RpcError && error.code === "MICROVM_ERROR") {
+        return { exitCode: null, stdout: pending.stdout ?? "", stderr: error.message, timedOut: false };
+      }
+      throw error;
+    }
+  }
+
+  async runBackground(
+    command: string,
+    cwd: string,
+    env: Record<string, string>,
+    uid: number,
+    gid: number,
+  ): Promise<{ pid: number }> {
+    const id = this.nextId("bg");
+    const line = [
+      "RUN",
+      id,
+      b64(command),
+      b64(cwd),
+      b64Env(env),
+      String(uid),
+      String(gid),
+      "bg",
+    ].join("\t");
+    const pending: PendingRequest = { kind: "bg", resolve: () => {}, reject: () => {} };
+    const promise = this.waitFor(pending, id, 10000);
+    this.sendLine(line);
+    return (await promise) as { pid: number };
+  }
+
+  async openPty(opts: {
+    id: string;
+    command: string;
+    cwd: string;
+    env: Record<string, string>;
+    uid: number;
+    gid: number;
+    cols: number;
+    rows: number;
+    onEvent: (ev: PtyEvent) => void;
+  }): Promise<{ pid: number }> {
+    const line = [
+      "RUN",
+      opts.id,
+      b64(opts.command),
+      b64(opts.cwd),
+      b64Env(opts.env),
+      String(opts.uid),
+      String(opts.gid),
+      "pty",
+      String(opts.cols),
+      String(opts.rows),
+    ].join("\t");
+    const pending: PendingRequest = {
+      kind: "pty",
+      resolve: () => {},
+      reject: () => {},
+      onEvent: opts.onEvent,
+    };
+    const promise = this.waitFor(pending, opts.id, 10000);
+    this.sendLine(line);
+    return (await promise) as { pid: number };
+  }
+
+  sendPtyInput(id: string, data: string): void {
+    if (this.closed) return;
+    this.sendLine(["INPUT", id, b64(data)].join("\t"));
+  }
+
+  sendPtyResize(id: string, cols: number, rows: number): void {
+    if (this.closed) return;
+    this.sendLine(["RESIZE", id, String(cols), String(rows)].join("\t"));
+  }
+
+  sendPtyClose(id: string): void {
+    if (this.closed) return;
+    try {
+      this.sendLine(["CLOSE", id].join("\t"));
+    } catch {
+      /* ignore */
+    }
+    const req = this.pending.get(id);
+    if (req?.timer) clearTimeout(req.timer);
+    this.pending.delete(id);
+  }
+
+  private sendInputClose(id: string): void {
+    try {
+      this.sendLine(["CLOSE", id].join("\t"));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async procs(): Promise<string> {
+    const id = this.nextId("procs");
+    const pending: PendingRequest = { kind: "procs", resolve: () => {}, reject: () => {} };
+    const promise = this.waitFor(pending, id, 5000);
+    this.sendLine(["PROCS", id].join("\t"));
+    const res = (await promise) as { data: string };
+    return res.data;
+  }
+
+  async poweroff(): Promise<void> {
+    const id = this.nextId("poweroff");
+    const pending: PendingRequest = { kind: "poweroff", resolve: () => {}, reject: () => {} };
+    const promise = this.waitFor(pending, id, 1500);
+    try {
+      this.sendLine(["POWEROFF", id].join("\t"));
+      await promise;
+    } catch {
+      /* QEMU may exit before replying */
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.socket.destroy();
+    } catch {
+      /* ignore */
+    }
+    for (const [id, req] of this.pending) {
+      if (req.timer) clearTimeout(req.timer);
+      this.pending.delete(id);
+      if (req.kind === "exec") {
+        req.resolve({ exitCode: null, stdout: req.stdout ?? "", stderr: req.stderr ?? "", timedOut: false });
+      } else if (req.kind === "pty") {
+        req.onEvent?.({ type: "exit", exitCode: null, signal: null });
+        req.reject(new Error("microVM control connection closed"));
+      } else {
+        req.reject(new Error("microVM control connection closed"));
+      }
+    }
+  }
+}
+
+const vmConnections = new Map<string, VmConnection>();
+const vmChildren = new Map<string, ChildProcess>();
+
+async function connectVmSocket(
+  name: string,
+  socketPath: string,
+  timeoutMs: number,
+  alive: () => boolean,
+): Promise<VmConnection> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: Error | null = null;
+  while (Date.now() < deadline) {
+    if (!alive()) throw new RpcError("MICROVM_START_FAILED", "QEMU exited before the guest control channel was ready");
+    if (!existsSync(socketPath)) {
+      await Bun.sleep(40);
+      continue;
+    }
+    const attempt = await new Promise<net.Socket | null>((resolve) => {
+      const sock = net.createConnection(socketPath);
+      const timer = setTimeout(() => {
+        sock.destroy();
+        resolve(null);
+      }, 500);
+      sock.once("connect", () => {
+        clearTimeout(timer);
+        resolve(sock);
+      });
+      sock.once("error", (err) => {
+        clearTimeout(timer);
+        lastError = err;
+        sock.destroy();
+        resolve(null);
+      });
+    });
+    if (!attempt) {
+      await Bun.sleep(50);
+      continue;
+    }
+    const conn = new VmConnection(name, socketPath, attempt);
+    // Wait for HELLO from the guest agent.
+    const helloDeadline = Math.min(deadline, Date.now() + 15000);
+    while (Date.now() < helloDeadline) {
+      if (conn.kernel) return conn;
+      if (conn.isClosed) break;
+      if (!alive()) break;
+      await Bun.sleep(25);
+    }
+    conn.close();
+    lastError = new Error("guest agent did not send HELLO over the control channel");
+    await Bun.sleep(50);
+  }
+  throw new RpcError(
+    "MICROVM_START_FAILED",
+    `microVM control channel did not become ready${lastError ? `: ${lastError.message}` : ""}`,
+  );
+}
+
+async function getVmConnection(name: string, config: BoxConfig): Promise<VmConnection> {
+  const existing = vmConnections.get(name);
+  if (existing && !existing.isClosed) return existing;
+  const runtime = readRuntime(name);
+  if (runtime.status !== "running" || !runtime.pid) {
+    throw new RpcError("NOT_RUNNING", `Box "${name}" is not running`);
+  }
+  const socketPath = runtime.vmSocket || vmSocketPath(name);
+  if (!existsSync(socketPath)) {
+    throw new RpcError("MICROVM_DISCONNECTED", `microVM control socket for "${name}" is missing`);
+  }
+  const conn = await connectVmSocket(name, socketPath, 3000, () => {
+    try {
+      process.kill(runtime.pid!, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  conn.onClose = () => {
+    if (vmConnections.get(name) === conn) vmConnections.delete(name);
+  };
+  vmConnections.set(name, conn);
+  return conn;
+}
+
+/* ------------------------------------------------------------------ */
+/* guest setup parameters                                              */
+/* ------------------------------------------------------------------ */
+
+function vmMaskPaths(config: BoxConfig): string[] {
+  const out = new Set<string>();
+  if (config.privacy.maskSecrets) {
+    for (const p of DEFAULT_SECRET_MASK_PATHS) out.add(path.resolve(expandHome(p)));
+  }
+  for (const p of config.privacy.maskPaths) {
+    const expanded = expandHome(p);
+    if (expanded) out.add(path.resolve(expanded));
+  }
+  return [...out];
+}
+
+function vmHidePaths(name: string, config: BoxConfig): string[] {
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  return [...new Set([path.resolve(dataDir()), path.resolve(configDir()), path.resolve(p.root)])];
+}
+
+function vmMachineId(config: BoxConfig): string {
+  if (!config.privacy.antiFingerprint || !config.privacy.fingerprint.machineId) return "";
+  return createHash("sha256").update(`sandbox-microvm:${config.name}`).digest("hex").slice(0, 32);
+}
+
+function vmResolvConf(config: BoxConfig): string {
+  if (config.network.mode === "isolated") return "# network isolated (microVM)\n";
+  return "nameserver 10.0.2.3\n";
+}
+
+function vmUidGid(config: BoxConfig): { uid: number; gid: number } {
+  return {
+    uid: config.privileged?.uid ?? 0,
+    gid: config.privileged?.gid ?? 0,
+  };
+}
+
+function vmCwd(config: BoxConfig): string {
+  const home = process.env.HOME || os.homedir() || "/home";
+  return config.workingDir?.trim() || home;
+}
+
+function readLogTail(logFile: string, lines = 25): string {
+  try {
+    if (!existsSync(logFile)) return "";
+    const text = readFileSync(logFile, "utf8");
+    return text.split("\n").slice(-lines).join("\n").trim();
+  } catch {
+    return "";
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* start / stop / exec                                                 */
+/* ------------------------------------------------------------------ */
+
+export interface StartMicroVmOptions {
+  command: string;
+  env: Record<string, string>;
+  logMainOutput?: boolean;
+}
+
+export async function startMicroVm(
+  name: string,
+  config: BoxConfig,
+  opts: StartMicroVmOptions,
+): Promise<{ pid: number; startedAt: string; command: string }> {
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  ensureDir(p.root);
+  const socketPath = vmSocketPath(name);
+  ensureDir(path.dirname(socketPath));
+  try {
+    unlinkSync(socketPath);
+  } catch {
+    /* ignore */
+  }
+  const plan = prepareVmLaunch(config, socketPath);
+  rotateBoxLogs(name, config);
+  const startedAt = new Date().toISOString();
+  appendFileSync(p.log, `\n=== ${startedAt} microVM start: ${opts.command} ===\n`);
+  const logFd = openSync(p.log, "a");
+  let child: ChildProcess;
+  try {
+    child = spawn(plan.qemu, plan.args, {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: { ...process.env },
+    });
+  } finally {
+    closeSync(logFd);
+  }
+  if (!child.pid) {
+    try {
+      unlinkSync(socketPath);
+    } catch {
+      /* ignore */
+    }
+    throw new RpcError("SPAWN_FAILED", "Failed to spawn QEMU");
+  }
+  const pid = child.pid;
+  const cgroup = setupCgroup(name, pid, config.limits);
+  let ready = false;
+  let finalized = false;
+  let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  const cleanupSocket = () => {
+    try {
+      unlinkSync(socketPath);
+    } catch {
+      /* ignore */
+    }
+  };
+  const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (finalized) return;
+    finalized = true;
+    vmChildren.delete(name);
+    const conn = vmConnections.get(name);
+    if (conn) {
+      vmConnections.delete(name);
+      conn.close();
+    }
+    cleanupSocket();
+    const prev = readRuntime(name);
+    if (prev.pid === pid || (prev.backend === "microvm" && prev.vmSocket === socketPath)) {
+      killCgroup(prev.cgroup);
+      if (prev.cgroup) {
+        const cg = prev.cgroup;
+        setTimeout(() => removeCgroup(cg), 200);
+      }
+      writeRuntime(name, {
+        ...prev,
+        status: "exited",
+        pid: undefined,
+        backend: "microvm",
+        vmSocket: undefined,
+        exitedAt: new Date().toISOString(),
+        exitCode: code ?? (signal ? 128 : null),
+        cgroup: undefined,
+      });
+      rotateBoxLogs(name, config);
+      cleanupDesktopHost(name);
+      try {
+        autoLockContainer(name, config);
+      } catch {
+        /* ignore */
+      }
+      void runTriggers(name, "exit", config);
+    }
+  };
+  child.on("exit", (code, signal) => {
+    exitInfo = { code, signal };
+    if (ready) finalize(code, signal);
+  });
+  child.on("error", (err) => {
+    try {
+      appendFileSync(p.log, `microVM spawn error: ${String(err)}\n`);
+    } catch {
+      /* ignore */
+    }
+  });
+  vmChildren.set(name, child);
+  writeRuntime(name, {
+    status: "running",
+    pid,
+    backend: "microvm",
+    vmSocket: socketPath,
+    startedAt,
+    command: opts.command,
+    cgroup,
+  });
+  let conn: VmConnection | undefined;
+  try {
+    conn = await connectVmSocket(name, socketPath, 15000, () => {
+      if (exitInfo) return false;
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    conn.onClose = () => {
+      if (vmConnections.get(name) === conn) vmConnections.delete(name);
+    };
+    vmConnections.set(name, conn);
+    const uidgid = vmUidGid(config);
+    await conn.setup({
+      hostname: config.hostname || name,
+      hidePaths: vmHidePaths(name, config),
+      maskPaths: vmMaskPaths(config),
+      machineId: vmMachineId(config),
+      resolvConf: vmResolvConf(config),
+    });
+    await conn.startMain({
+      command: opts.command,
+      cwd: vmCwd(config),
+      env: opts.env,
+      uid: uidgid.uid,
+      gid: uidgid.gid,
+      onOutput: (stream, data) => {
+        if (opts.logMainOutput === false) return;
+        try {
+          appendFileSync(p.log, data);
+        } catch {
+          /* ignore */
+        }
+      },
+    });
+    ready = true;
+    if (exitInfo) {
+      const info = exitInfo as { code: number | null; signal: NodeJS.Signals | null };
+      finalize(info.code, info.signal);
+    }
+    if (config.gui.enabled) {
+      try {
+        appendFileSync(p.log, "[microVM backend is headless: host GUI/GPU/D-Bus sockets are not passed through]\n");
+      } catch {
+        /* ignore */
+      }
+    }
+    child.unref();
+    return { pid, startedAt, command: opts.command };
+  } catch (error) {
+    // Startup failed before the box became ready: kill QEMU and remove runtime state.
+    ready = false;
+    finalized = true;
+    if (conn) {
+      vmConnections.delete(name);
+      conn.close();
+    }
+    vmChildren.delete(name);
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+    killCgroup(cgroup);
+    cleanupSocket();
+    try {
+      unlinkSync(p.runtime);
+    } catch {
+      /* ignore */
+    }
+    const tail = readLogTail(p.log);
+    const message = error instanceof Error ? error.message : String(error);
+    throw new RpcError("MICROVM_START_FAILED", `${message}${tail ? `\n--- log tail ---\n${tail}` : ""}`);
+  }
+}
+
+export async function stopMicroVm(name: string, config: BoxConfig | undefined, timeoutMs = 3000): Promise<void> {
+  const runtime = readRuntime(name);
+  if (runtime.status !== "running" || !runtime.pid) return;
+  const pid = runtime.pid;
+  const socketPath = runtime.vmSocket || vmSocketPath(name);
+  const conn = vmConnections.get(name);
+  if (conn && !conn.isClosed) {
+    try {
+      await conn.poweroff();
+    } catch {
+      /* fall through to signals */
+    }
+  } else if (existsSync(socketPath)) {
+    try {
+      const temp = await connectVmSocket(name, socketPath, 1500, () => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      await temp.poweroff();
+      temp.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  const alive = (): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && alive()) await Bun.sleep(50);
+  if (alive()) {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        /* ignore */
+      }
+    }
+    const killDeadline = Date.now() + 1000;
+    while (Date.now() < killDeadline && alive()) await Bun.sleep(30);
+  }
+  if (alive()) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  killCgroup(runtime.cgroup);
+  const c = vmConnections.get(name);
+  if (c) {
+    vmConnections.delete(name);
+    c.close();
+  }
+  vmChildren.delete(name);
+  try {
+    unlinkSync(socketPath);
+  } catch {
+    /* ignore */
+  }
+  // Give the QEMU exit handler time to finalize runtime state and fire the exit trigger.
+  const settleDeadline = Date.now() + 800;
+  while (Date.now() < settleDeadline) {
+    if (!vmChildren.has(name) && readRuntime(name).status !== "running") break;
+    await Bun.sleep(25);
+  }
+  await Bun.sleep(30);
+}
+
+export async function execInMicroVm(
+  name: string,
+  config: BoxConfig,
+  command: string,
+  timeoutMs = 30000,
+  env?: Record<string, string>,
+): Promise<ExecResult> {
+  const conn = await getVmConnection(name, config);
+  const uidgid = vmUidGid(config);
+  const effectiveEnv = env ?? {};
+  return conn.runForeground(command, vmCwd(config), effectiveEnv, uidgid.uid, uidgid.gid, timeoutMs);
+}
+
+export async function spawnInMicroVm(
+  name: string,
+  config: BoxConfig,
+  command: string,
+  env: Record<string, string>,
+): Promise<{ pid: number; startedAt: string }> {
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  ensureDir(p.root);
+  const startedAt = new Date().toISOString();
+  appendFileSync(p.log, `\n=== ${startedAt} microVM exec: ${command} ===\n`);
+  const conn = await getVmConnection(name, config);
+  const uidgid = vmUidGid(config);
+  const res = await conn.runBackground(command, vmCwd(config), env, uidgid.uid, uidgid.gid);
+  return { pid: res.pid, startedAt };
+}
+
+export async function runMicroVmOneShot(
+  name: string,
+  config: BoxConfig,
+  command: string,
+  timeoutMs: number,
+  env: Record<string, string>,
+): Promise<ExecResult> {
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  ensureDir(p.root);
+  const suffix = `-once-${randomBytes(4).toString("hex")}`;
+  const socketPath = vmSocketPath(name, suffix);
+  ensureDir(path.dirname(socketPath));
+  try {
+    unlinkSync(socketPath);
+  } catch {
+    /* ignore */
+  }
+  let plan: VmLaunchPlan;
+  try {
+    plan = prepareVmLaunch(config, socketPath);
+  } catch (error) {
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: error instanceof Error ? error.message : String(error),
+      timedOut: false,
+    };
+  }
+  const logFile = path.join(vmBaseDir(name, config), `oneshot-${randomBytes(4).toString("hex")}.log`);
+  ensureDir(path.dirname(logFile));
+  writeFileSync(logFile, "", { mode: 0o600 });
+  const logFd = openSync(logFile, "a");
+  let child: ChildProcess;
+  try {
+    child = spawn(plan.qemu, plan.args, {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: { ...process.env },
+    });
+  } finally {
+    closeSync(logFd);
+  }
+  if (!child.pid) {
+    try {
+      unlinkSync(socketPath);
+      unlinkSync(logFile);
+    } catch {
+      /* ignore */
+    }
+    return { exitCode: null, stdout: "", stderr: "Failed to spawn QEMU", timedOut: false };
+  }
+  const pid = child.pid;
+  let exited = false;
+  child.on("exit", () => {
+    exited = true;
+  });
+  let conn: VmConnection | undefined;
+  const cleanup = () => {
+    if (conn) conn.close();
+    try {
+      unlinkSync(socketPath);
+    } catch {
+      /* ignore */
+    }
+  };
+  try {
+    conn = await connectVmSocket(name, socketPath, 15000, () => !exited);
+    const uidgid = vmUidGid(config);
+    await conn.setup({
+      hostname: config.hostname || name,
+      hidePaths: vmHidePaths(name, config),
+      maskPaths: vmMaskPaths(config),
+      machineId: vmMachineId(config),
+      resolvConf: vmResolvConf(config),
+    });
+    const result = await conn.runForeground(
+      command,
+      vmCwd(config),
+      env,
+      uidgid.uid,
+      uidgid.gid,
+      timeoutMs,
+      "main",
+    );
+    // Guest powers off after main exits; give it a moment, then force-kill if needed.
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && !exited) await Bun.sleep(30);
+    if (!exited) {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    cleanup();
+    return result;
+  } catch (error) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+    cleanup();
+    const tail = readLogTail(logFile);
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: `${error instanceof Error ? error.message : String(error)}${tail ? `\n--- log tail ---\n${tail}` : ""}`,
+      timedOut: false,
+    };
+  } finally {
+    try {
+      unlinkSync(logFile);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export interface VmPtyHandle {
+  id: string;
+  pid: number;
+  cols: number;
+  rows: number;
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  close(): void;
+}
+
+export async function openMicroVmPty(
+  name: string,
+  config: BoxConfig,
+  opts: {
+    id: string;
+    command: string;
+    cols: number;
+    rows: number;
+    env: Record<string, string>;
+    onEvent: (ev: PtyEvent) => void;
+  },
+): Promise<VmPtyHandle> {
+  const conn = await getVmConnection(name, config);
+  const uidgid = vmUidGid(config);
+  let cols = opts.cols;
+  let rows = opts.rows;
+  const started = await conn.openPty({
+    id: opts.id,
+    command: opts.command,
+    cwd: vmCwd(config),
+    env: opts.env,
+    uid: uidgid.uid,
+    gid: uidgid.gid,
+    cols,
+    rows,
+    onEvent: opts.onEvent,
+  });
+  return {
+    id: opts.id,
+    pid: started.pid,
+    get cols() {
+      return cols;
+    },
+    get rows() {
+      return rows;
+    },
+    write(data: string) {
+      conn.sendPtyInput(opts.id, data);
+    },
+    resize(c: number, r: number) {
+      cols = c;
+      rows = r;
+      conn.sendPtyResize(opts.id, c, r);
+    },
+    close() {
+      conn.sendPtyClose(opts.id);
+    },
+  };
+}
+
+export function isMicroVmConfig(config: BoxConfig | undefined): boolean {
+  return config?.isolation?.backend === "microvm";
+}
+
+/** Whether the box is currently running in the microVM backend (runtime state wins over edited config). */
+export function activeIsMicroVm(config: BoxConfig | undefined): boolean {
+  if (!config) return false;
+  const runtime = readRuntime(config.name);
+  if (runtime.backend) return runtime.backend === "microvm";
+  return isMicroVmConfig(config);
+}
+
+export function cleanupMicroVmRuntime(name: string): void {
+  const conn = vmConnections.get(name);
+  if (conn) {
+    vmConnections.delete(name);
+    conn.close();
+  }
+  const child = vmChildren.get(name);
+  if (child?.pid) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  vmChildren.delete(name);
+  try {
+    unlinkSync(vmSocketPath(name));
+  } catch {
+    /* ignore */
+  }
+}

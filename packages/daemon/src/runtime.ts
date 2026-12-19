@@ -51,6 +51,24 @@ import { rotateBoxLogs } from "./logs";
 import { autoLockContainer, containerStatus, prepareContainerForStart, requireContainerUnlocked } from "./container";
 import { closeRelays, startVethPortRelays, vethNames, type RelayHandle } from "./veth";
 import { cleanupDesktopHost, effectiveGuiPolicy, getActiveDesktop, prepareDesktopHost } from "./desktop";
+import { runTriggers } from "./triggers";
+import {
+  allocateUnprivilegedPort,
+  findPrivHelper,
+  isLoopbackHost,
+  needsPrivilegedRelay,
+  startPrivilegedRelays,
+  type PrivilegedRelaySpec,
+} from "./privileged";
+import {
+  activeIsMicroVm,
+  execInMicroVm,
+  isMicroVmConfig,
+  runMicroVmOneShot,
+  spawnInMicroVm,
+  startMicroVm,
+  stopMicroVm,
+} from "./microvm";
 
 const children = new Map<string, ChildProcess>();
 const vethRelays = new Map<string, RelayHandle[]>();
@@ -556,6 +574,25 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
   return env;
 }
 
+export function microVmEnv(config: BoxConfig): Record<string, string> {
+  const env = boxEnv(config, getGuiHostInfo());
+  // The microVM backend is headless: do not point guest apps at host sockets that are not passed through.
+  for (const key of [
+    "XDG_RUNTIME_DIR",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
+    "PIPEWIRE_RUNTIME_DIR",
+    "PULSE_SERVER",
+    "DBUS_SESSION_BUS_ADDRESS",
+  ]) {
+    delete env[key];
+  }
+  Object.assign(env, config.env);
+  env.SANDBOX_VM = "1";
+  return env;
+}
+
 function safeUserInfo(): { username: string; uid: number; gid: number; homedir: string } {
   try {
     const info = os.userInfo();
@@ -776,6 +813,8 @@ function buildBwrapArgs(
   const netMode = config.network.mode;
 
   const args: string[] = ["--unshare-all", "--unshare-user", "--hostname", config.hostname || name, "--clearenv"];
+  if (config.privileged?.uid !== undefined) args.push("--uid", String(config.privileged.uid));
+  if (config.privileged?.gid !== undefined) args.push("--gid", String(config.privileged.gid));
 
   if (netMode === "host" || netMode === "managed") {
     args.push("--share-net");
@@ -963,6 +1002,10 @@ interface PreparedManagedNetwork {
   dnsSock: string;
   proxyEnvUrl?: string;
   udpProxy: "socks5" | "none";
+  backendPorts: NetworkConfig["ports"];
+  privHelper: string | null;
+  privUseAll: boolean;
+  privilegedRelays: PrivilegedRelaySpec[];
 }
 
 async function prepareManagedNetwork(
@@ -1020,6 +1063,57 @@ async function prepareManagedNetwork(
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
   }
   writeFileSync(paths.resolv, resolvConfContent());
+  const privHelper = findPrivHelper();
+  const privUseAll = Boolean(config.privileged?.enabled);
+  if (privUseAll && config.network.ports.length > 0 && !privHelper) {
+    throw new RpcError(
+      "PRIVHELPER_REQUIRED",
+      "privileged mode with port forwarding requires sandbox-privhelper (install setuid root helper or set SANDBOX_PRIVHELPER)",
+    );
+  }
+  const backendPorts: NetworkConfig["ports"] = [];
+  const privilegedRelays: PrivilegedRelaySpec[] = [];
+  const usedLocalPorts = new Set<string>();
+  if (backend !== "veth") {
+    for (const port of config.network.ports) {
+      if (needsPrivilegedRelay(config, port, privHelper)) {
+        if (!privHelper) {
+          throw new RpcError(
+            "PRIVHELPER_REQUIRED",
+            `host port ${port.host} (<1024) requires sandbox-privhelper (install setuid root helper or use a port >=1024)`,
+          );
+        }
+        const listenHost = port.hostAddress?.trim() || "127.0.0.1";
+        if (port.host < 1024 && !isLoopbackHost(listenHost) && process.getuid?.() !== 0) {
+          throw new RpcError(
+            "PRIVHELPER_FAILED",
+            `privileged host port ${port.host} (<1024) is only allowed on loopback addresses for non-root callers`,
+          );
+        }
+        const proto = port.protocol === "udp" ? "udp" : "tcp";
+        let localPort = 0;
+        for (let attempt = 0; attempt < 16; attempt++) {
+          localPort = await allocateUnprivilegedPort(proto);
+          if (localPort > 0 && !usedLocalPorts.has(`${proto}:${localPort}`)) break;
+        }
+        if (!localPort) throw new RpcError("NETWORK_START_FAILED", "failed to allocate unprivileged relay port");
+        usedLocalPorts.add(`${proto}:${localPort}`);
+        privilegedRelays.push({
+          proto,
+          listenHost,
+          listenPort: port.host,
+          targetHost: "127.0.0.1",
+          targetPort: localPort,
+        });
+        backendPorts.push({ ...port, hostAddress: "127.0.0.1", host: localPort });
+      } else {
+        backendPorts.push({ ...port });
+      }
+    }
+  } else {
+    backendPorts.push(...config.network.ports.map((p) => ({ ...p })));
+  }
+  const backendNetwork: NetworkConfig = { ...config.network, ports: backendPorts };
   const bwrapArgs = buildBwrapArgs(config, commandOverride, config.security.seccomp ? 3 : undefined, {
     proxyEnvUrl: resolvedProxy?.envUrl,
   });
@@ -1102,7 +1196,7 @@ async function prepareManagedNetwork(
   if (backend === "pasta") {
     const bin = findPasta();
     if (!bin) throw new RpcError("NETWORK_BACKEND_MISSING", "Managed network mode requires pasta (install the passt package)");
-    pasta = { bin, args: buildPastaArgs(config.network, identity, agentCommand, { ipv6: ipv6Enabled }) };
+    pasta = { bin, args: buildPastaArgs(backendNetwork, identity, agentCommand, { ipv6: ipv6Enabled }) };
     spawnCommand = agentCommand;
   } else if (backend === "slirp4netns") {
     const bin = findSlirp4netns();
@@ -1180,6 +1274,10 @@ async function prepareManagedNetwork(
     dnsSock: paths.dnsSock,
     proxyEnvUrl: resolvedProxy?.envUrl,
     udpProxy,
+    backendPorts,
+    privHelper,
+    privUseAll,
+    privilegedRelays,
   };
 }
 
@@ -1293,7 +1391,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
         const apiReady = await waitForPath(prep.slirp.apiSock, 5000, () => supervisor!.exitCode === null);
         if (!apiReady) throw new RpcError("NETWORK_START_FAILED", "slirp4netns API socket did not appear");
         try {
-          await addSlirpPortForwards(prep.slirp.apiSock, config.network.ports, prep.identity.ip);
+          await addSlirpPortForwards(prep.slirp.apiSock, prep.backendPorts, prep.identity.ip);
         } catch (error) {
           throw new RpcError(
             "NETWORK_START_FAILED",
@@ -1372,6 +1470,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
         cgroup: undefined,
       });
       autoLockContainer(name, config);
+      void runTriggers(name, "exit", config);
     }
   };
   sup.on("exit", (code, signal) => {
@@ -1414,15 +1513,25 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
     }
     throw new RpcError("NETWORK_START_FAILED", `Managed network failed to start${tail ? `:\n${tail}` : ""}`);
   }
-  if (prep.veth) {
+  if (prep.veth || prep.privilegedRelays.length > 0) {
     try {
-      relayHandles = await startVethPortRelays(config.network.ports, prep.identity.ip);
-      vethRelays.set(name, relayHandles);
+      if (prep.veth) {
+        relayHandles = await startVethPortRelays(config.network.ports, prep.identity.ip, {
+          privHelper: prep.privHelper,
+          privAll: prep.privUseAll,
+        });
+      } else if (prep.privilegedRelays.length > 0) {
+        if (!prep.privHelper) {
+          throw new RpcError("PRIVHELPER_REQUIRED", "privileged relay helper is not available");
+        }
+        relayHandles = await startPrivilegedRelays(prep.privHelper, prep.privilegedRelays);
+      }
+      if (relayHandles) vethRelays.set(name, relayHandles);
     } catch (error) {
       await cleanupFailedStart();
       throw new RpcError(
         "NETWORK_START_FAILED",
-        `veth port forwarding failed: ${error instanceof Error ? error.message : String(error)}`,
+        `port forwarding failed: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
@@ -1430,6 +1539,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
   children.set(name, sup);
   writeRuntime(name, {
     status: "running",
+    backend: "namespace",
     pid: bwrapPid,
     netPid: sup.pid,
     netAuxPid: auxChild?.pid,
@@ -1460,12 +1570,50 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
   if (current.status === "running" && current.pid) {
     throw new RpcError("ALREADY_RUNNING", `Box "${name}" is already running (pid ${current.pid})`);
   }
+  if (isMicroVmConfig(config)) {
+    const started = await startMicroVm(name, config, {
+      command: commandOverride ?? config.command,
+      env: microVmEnv(config),
+    });
+    await runTriggers(name, "start", config);
+    for (const cmd of config.programs?.start ?? []) {
+      const rt = readRuntime(name);
+      if (rt.status !== "running" || !rt.pid) break;
+      try {
+        await spawnInBox(name, config, cmd);
+      } catch (error) {
+        try {
+          const p = boxPaths(name, config.storagePath, config.ramDisk);
+          appendFileSync(p.log, `\n[start program failed: ${cmd}: ${error instanceof Error ? error.message : String(error)}]\n`);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    return started;
+  }
   const encBefore = config.encryption.enabled ? containerStatus(name, config) : null;
   const wasLocked = encBefore ? encBefore.locked || !encBefore.keyLoaded : false;
   prepareContainerForStart(name, config, password);
   try {
     await prepareDesktopHost(name, config);
-    return await startBoxInner(name, config, commandOverride);
+    const started = await startBoxInner(name, config, commandOverride);
+    await runTriggers(name, "start", config);
+    for (const cmd of config.programs?.start ?? []) {
+      const rt = readRuntime(name);
+      if (rt.status !== "running" || !rt.pid) break;
+      try {
+        await spawnInBox(name, config, cmd);
+      } catch (error) {
+        try {
+          const p = boxPaths(name, config.storagePath, config.ramDisk);
+          appendFileSync(p.log, `\n[start program failed: ${cmd}: ${error instanceof Error ? error.message : String(error)}]\n`);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    return started;
   } catch (error) {
     cleanupDesktopHost(name);
     if (wasLocked) autoLockContainer(name, config);
@@ -1500,7 +1648,7 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
   if (!child.pid) throw new RpcError("SPAWN_FAILED", "Failed to spawn bwrap");
   const cgroup = setupCgroup(name, child.pid, config.limits);
   children.set(name, child);
-  writeRuntime(name, { status: "running", pid: child.pid, startedAt, command, cgroup });
+  writeRuntime(name, { status: "running", backend: "namespace", pid: child.pid, startedAt, command, cgroup });
   child.on("exit", (code, signal) => {
     children.delete(name);
     const prev = readRuntime(name);
@@ -1521,6 +1669,7 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
       rotateBoxLogs(name, config);
       autoLockContainer(name, config);
       cleanupDesktopHost(name);
+      void runTriggers(name, "exit", config);
     }
   });
   child.on("error", (err) => {
@@ -1536,6 +1685,27 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     throw new RpcError("NOT_RUNNING", `Box "${name}" is not running`);
   }
   const config = readConfig(name) ?? undefined;
+  if (runtime.backend === "microvm" || (!runtime.backend && isMicroVmConfig(config))) {
+    await stopMicroVm(name, config, timeoutMs);
+    const next = readRuntime(name);
+    writeRuntime(name, {
+      ...next,
+      status: "exited",
+      pid: undefined,
+      backend: "microvm",
+      vmSocket: undefined,
+      exitedAt: next.exitedAt ?? new Date().toISOString(),
+      exitCode: next.exitCode ?? null,
+      cgroup: undefined,
+    });
+    cleanupDesktopHost(name);
+    if (config) {
+      rotateBoxLogs(name, config);
+      autoLockContainer(name, config);
+      await runTriggers(name, "stop", config);
+    }
+    return { stopped: true };
+  }
   const pid = runtime.pid;
   const netPid = runtime.netPid;
   const netAuxPid = runtime.netAuxPid;
@@ -1621,6 +1791,7 @@ export async function stopBox(name: string, timeoutMs = 3000) {
   if (config) {
     rotateBoxLogs(name, config);
     autoLockContainer(name, config);
+    await runTriggers(name, "stop", config);
   }
   return { stopped: true };
 }
@@ -1847,7 +2018,7 @@ async function execManagedBox(
             return;
           }
           try {
-            await addSlirpPortForwards(prep.slirp.apiSock, config.network.ports, prep.identity.ip);
+            await addSlirpPortForwards(prep.slirp.apiSock, prep.backendPorts, prep.identity.ip);
           } catch (error) {
             if (!finished) {
               fail(`slirp4netns port forward failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1882,6 +2053,9 @@ export async function execBox(
   env: Record<string, string> = {},
 ): Promise<ExecResult> {
   requireContainerUnlocked(config.name, config, "running commands");
+  if (isMicroVmConfig(config)) {
+    return runMicroVmOneShot(config.name, config, command, timeoutMs, { ...microVmEnv(config), ...env });
+  }
   const hadDesktop = Boolean(getActiveDesktop(config.name));
   if (!hadDesktop) await prepareDesktopHost(config.name, config);
   try {
@@ -1995,6 +2169,9 @@ export async function execInRunningBox(
   timeoutMs = 30000,
   cgroupDir?: string,
 ): Promise<ExecResult> {
+  if (activeIsMicroVm(config)) {
+    return execInMicroVm(config.name, config, command, timeoutMs, microVmEnv(config));
+  }
   const target = findDescendantPid(rootPid);
   if (!target) {
     return {
@@ -2039,6 +2216,10 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
   if (runtime.status !== "running" || !runtime.pid) {
     const started = await startBox(name, config, command);
     return { mode: "started", pid: started.pid, startedAt: started.startedAt };
+  }
+  if (activeIsMicroVm(config)) {
+    const res = await spawnInMicroVm(name, config, command, microVmEnv(config));
+    return { mode: "spawned", pid: res.pid, startedAt: res.startedAt };
   }
   const target = findDescendantPid(runtime.pid);
   if (!target) throw new RpcError("NOT_RUNNING", `Box "${name}" has no live sandbox process`);
@@ -2172,6 +2353,17 @@ export function networkStatus(config: BoxConfig): NetworkStatus {
     rules: config.network.rules,
     ports: config.network.ports,
   };
+  if (config.isolation?.backend === "microvm") {
+    if (config.network.mode !== "isolated") {
+      status.identity = {
+        ipWithPrefix: "10.0.2.15/24",
+        ip: "10.0.2.15",
+        gateway: "10.0.2.2",
+        mac: config.network.staticMac?.trim() || "52:54:00:12:34:56",
+      };
+    }
+    return status;
+  }
   if (config.network.mode === "managed") {
     try {
       const identity = deriveNetworkIdentity(config.name, config.network, identityBackend);
