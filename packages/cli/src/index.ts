@@ -3,11 +3,16 @@ import { fileURLToPath } from "node:url";
 import { ensureDaemon, rpcCall } from "@sandbox/client";
 import { normalizePrivacyConfig, normalizeSecurityConfig } from "@sandbox/shared";
 import type {
+  BoxConfig,
+  BoxExportResult,
+  BoxImportResult,
   BoxInfo,
   ChangesResult,
   CommitResult,
   ConnectionsResult,
+  ContainerStatus,
   CreateBoxInput,
+  EncryptionInput,
   ExecResult,
   GuiConfig,
   LogsResult,
@@ -19,7 +24,9 @@ import type {
   PortForward,
   PrivacyConfig,
   ProxyMode,
+  SecureEraseResult,
   SecurityConfig,
+  SnapshotFileEntry,
   SnapshotInfo,
 } from "@sandbox/shared";
 
@@ -44,6 +51,7 @@ Usage:
                  [--anti-fingerprint|--no-anti-fingerprint]
                  [--fp-machine-id|--no-fp-machine-id] [--fp-passwd|--no-fp-passwd]
                  [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip]
+                 [--encrypt] [--password <pw>] [--encrypt-snapshots] [--no-auto-lock] [--ram-disk]
                  [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
                  [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
                  [--io-max "8:0 rbps=1048576 wbps=524288"] [--cpuset-cpus 0-3] [--cpuset-mems 0]
@@ -62,12 +70,14 @@ Usage:
                  [--mask-secrets|--no-mask-secrets] [--mask-paths ...] [--anti-fingerprint|--no-anti-fingerprint]
                  [--fp-machine-id|--no-fp-machine-id] [--fp-passwd|--no-fp-passwd]
                  [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip] [--no-gui] [--wayland-only]
+                 [--encrypt|--no-encrypt] [--password <pw>] [--encrypt-snapshots|--no-encrypt-snapshots]
+                 [--auto-lock|--no-auto-lock] [--ram-disk|--no-ram-disk]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--audit|--no-audit] [--trace|--no-trace]
                  [--memory MB] [--memory-high MB] [--swap-max MB] [--process-memory MB] [--pids N]
                  [--cpu PERCENT] [--cpu-weight N] [--io-weight N] [--io-max ...]
                  [--cpuset-cpus ...] [--cpuset-mems ...]
-  sandbox start <name> [--command <cmd>]
+  sandbox start <name> [--command <cmd>] [--password <pw>]
   sandbox stop <name>
   sandbox logs <name> [--lines N] [--clear]
   sandbox exec <name> -- <command...>
@@ -78,9 +88,14 @@ Usage:
   sandbox filegraph <name>
   sandbox trace <name> [--lines N] [--clear]
   sandbox snapshots <name>
-  sandbox snapshot create <name>
-  sandbox snapshot restore <name> <id>
+  sandbox snapshot create <name> [--incremental] [--native] [--encrypt|--no-encrypt] [--password <pw>] [--note <text>]
+  sandbox snapshot restore <name> <id> [--path rel1,rel2] [--password <pw>]
+  sandbox snapshot files <name> <id> [--password <pw>]
   sandbox snapshot delete <name> <id>
+  sandbox container <name> status|init|unlock|lock|backup-key [--password <pw>] [--out <file>]
+  sandbox erase <name> [--snapshots] [--logs] [--passes N]
+  sandbox export <name> [file.box] [--encrypt] [--password <pw>] [--snapshots]
+  sandbox import <file.box> [--name <new>] [--password <pw>]
   sandbox rm <name> [--keep-data]
   sandbox tui
 `);
@@ -353,6 +368,23 @@ function applyLimitFlags(limits: Record<string, unknown>, flags: Record<string, 
   if (typeof flags["--cpuset-mems"] === "string") limits.cpusetMems = flags["--cpuset-mems"].trim() || undefined;
 }
 
+function passwordFlag(flags: Record<string, string | boolean>, envName: string): string | undefined {
+  if (typeof flags["--password"] === "string") return flags["--password"];
+  const env = process.env[envName];
+  return env && env.length > 0 ? env : undefined;
+}
+
+function applyEncryptionFlags(current: EncryptionInput, flags: Record<string, string | boolean>): EncryptionInput {
+  const next: EncryptionInput = { ...current };
+  if (flags["--encrypt"] === true) next.enabled = true;
+  if (flags["--no-encrypt"] === true) next.enabled = false;
+  if (flags["--encrypt-snapshots"] === true) next.encryptSnapshots = true;
+  if (flags["--no-encrypt-snapshots"] === true) next.encryptSnapshots = false;
+  if (flags["--auto-lock"] === true) next.autoLock = true;
+  if (flags["--no-auto-lock"] === true) next.autoLock = false;
+  return next;
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
@@ -415,6 +447,10 @@ async function main() {
       };
       const security = applySecurityFlags(normalizeSecurityConfig({}), flags);
       const privacy = applyPrivacyFlags(normalizePrivacyConfig({}), flags);
+      const encryption = applyEncryptionFlags({}, flags);
+      if (encryption.enabled && !passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD")) {
+        throw new Error("--encrypt requires --password or SANDBOX_CONTAINER_PASSWORD");
+      }
       const limits: Record<string, unknown> = {};
       applyLimitFlags(limits, flags);
       const netModeFlag = parseNetworkMode(flags["--net-mode"]);
@@ -448,6 +484,9 @@ async function main() {
         gui,
         security,
         privacy,
+        encryption,
+        ramDisk: flags["--ram-disk"] === true,
+        containerPassword: passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD"),
         audit: flags["--no-audit"] ? false : flags["--audit"] ? true : undefined,
         trace: flags["--no-trace"] ? false : flags["--trace"] ? true : undefined,
         limits: limits as CreateBoxInput["limits"],
@@ -502,6 +541,10 @@ async function main() {
       if (JSON.stringify(security) !== JSON.stringify(box.config.security)) patch.security = security;
       const privacy = applyPrivacyFlags(box.config.privacy, flags);
       if (JSON.stringify(privacy) !== JSON.stringify(box.config.privacy)) patch.privacy = privacy;
+      const encryption = applyEncryptionFlags(box.config.encryption, flags);
+      if (JSON.stringify(encryption) !== JSON.stringify(box.config.encryption)) patch.encryption = encryption;
+      if (flags["--ram-disk"] === true && !box.config.ramDisk) patch.ramDisk = true;
+      if (flags["--no-ram-disk"] === true && box.config.ramDisk) patch.ramDisk = false;
       const limits: Record<string, unknown> = { ...box.config.limits };
       applyLimitFlags(limits, flags);
       if (JSON.stringify(limits) !== JSON.stringify(box.config.limits)) patch.limits = limits;
@@ -512,6 +555,17 @@ async function main() {
       const updated = await rpcCall("boxes.update", { name, patch });
       console.log(`Updated sandbox "${name}"`);
       console.log(JSON.stringify(updated, null, 2));
+      const updatedCfg = updated as BoxConfig;
+      if (updatedCfg?.encryption?.enabled) {
+        const pw = passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD");
+        if (pw) {
+          const st = await rpcCall<ContainerStatus>("boxes.container", { name });
+          if (!st.initialized) {
+            const init = await rpcCall<ContainerStatus>("boxes.containerInit", { name, password: pw });
+            console.log(`Initialized encrypted container for "${name}" (${init.algorithm ?? "aes-256-gcm"})`);
+          }
+        }
+      }
       break;
     }
     case "start": {
@@ -519,6 +573,7 @@ async function main() {
       const res = await rpcCall("boxes.start", {
         name,
         command: typeof flags["--command"] === "string" ? flags["--command"] : undefined,
+        password: passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD"),
       });
       console.log(`Started "${name}":`, res);
       break;
@@ -678,7 +733,12 @@ async function main() {
         console.log("No snapshots");
         break;
       }
-      for (const s of list) console.log(`${s.id}  ${s.size} bytes  ${s.createdAt}`);
+      for (const s of list) {
+        const flagsText = [s.kind ?? "full", s.encrypted ? `encrypted:${s.keyMode ?? "password"}` : "plain", s.parent ? `parent=${s.parent}` : null]
+          .filter(Boolean)
+          .join("  ");
+        console.log(`${s.id}  ${flagsText}  ${s.size} bytes  ${s.createdAt}${s.note ? `  ${s.note}` : ""}`);
+      }
       break;
     }
     case "snapshot": {
@@ -686,15 +746,101 @@ async function main() {
       const name = positional[1];
       const id = positional[2];
       if (!action || !name) usage();
+      const snapPassword = passwordFlag(flags, "SANDBOX_SNAPSHOT_PASSWORD") ?? passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD");
       if (action === "create") {
-        console.log(JSON.stringify(await rpcCall("snapshots.create", { name }), null, 2));
+        const params: Record<string, unknown> = { name };
+        if (flags["--incremental"] === true) params.incremental = true;
+        if (flags["--native"] === true) params.native = true;
+        if (flags["--encrypt"] === true) params.encrypt = true;
+        if (flags["--no-encrypt"] === true) params.encrypt = false;
+        if (snapPassword) params.password = snapPassword;
+        if (typeof flags["--note"] === "string") params.note = flags["--note"];
+        console.log(JSON.stringify(await rpcCall("snapshots.create", params), null, 2));
       } else if (action === "restore") {
         if (!id) usage();
-        console.log(JSON.stringify(await rpcCall("snapshots.restore", { name, id }), null, 2));
+        const params: Record<string, unknown> = { name, id };
+        if (typeof flags["--path"] === "string" || typeof flags["--paths"] === "string") {
+          const raw = typeof flags["--path"] === "string" ? flags["--path"] : (flags["--paths"] as string);
+          params.paths = splitList(raw);
+        }
+        if (snapPassword) params.password = snapPassword;
+        console.log(JSON.stringify(await rpcCall("snapshots.restore", params), null, 2));
+      } else if (action === "files") {
+        if (!id) usage();
+        const params: Record<string, unknown> = { name, id };
+        if (snapPassword) params.password = snapPassword;
+        const files = await rpcCall<SnapshotFileEntry[]>("snapshots.listFiles", params);
+        if (files.length === 0) {
+          console.log("Snapshot is empty");
+          break;
+        }
+        for (const f of files) {
+          console.log(`${f.type.padEnd(8)} ${String(f.size).padStart(10)}  ${f.path}`);
+        }
       } else if (action === "delete") {
         if (!id) usage();
         console.log(JSON.stringify(await rpcCall("snapshots.delete", { name, id }), null, 2));
       } else usage();
+      break;
+    }
+    case "container": {
+      const name = positional[0];
+      const action = positional[1] ?? "status";
+      if (!name) usage();
+      const pw = passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD");
+      if (action === "status") {
+        console.log(JSON.stringify(await rpcCall<ContainerStatus>("boxes.container", { name }), null, 2));
+      } else if (action === "init") {
+        console.log(JSON.stringify(await rpcCall<ContainerStatus>("boxes.containerInit", { name, password: pw }), null, 2));
+      } else if (action === "unlock") {
+        console.log(JSON.stringify(await rpcCall<ContainerStatus>("boxes.containerUnlock", { name, password: pw }), null, 2));
+      } else if (action === "lock") {
+        console.log(JSON.stringify(await rpcCall<ContainerStatus>("boxes.containerLock", { name, password: pw }), null, 2));
+      } else if (action === "backup-key" || action === "backup") {
+        const res = await rpcCall<{ path: string; masterKey: string; createdAt: string }>("boxes.containerBackup", {
+          name,
+          password: pw,
+          out: typeof flags["--out"] === "string" ? flags["--out"] : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else usage();
+      break;
+    }
+    case "erase": {
+      const name = positional[0];
+      if (!name) usage();
+      const res = await rpcCall<SecureEraseResult>("boxes.secureErase", {
+        name,
+        snapshots: flags["--snapshots"] === true,
+        logs: flags["--logs"] === true,
+        passes: typeof flags["--passes"] === "string" ? Number(flags["--passes"]) : undefined,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+    case "export": {
+      const name = positional[0];
+      if (!name) usage();
+      const res = await rpcCall<BoxExportResult>("boxes.export", {
+        name,
+        path: positional[1],
+        encrypt: flags["--encrypt"] === true,
+        password: passwordFlag(flags, "SANDBOX_BOX_PASSWORD"),
+        snapshots: flags["--snapshots"] === true,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+    case "import": {
+      const imagePath = positional[0];
+      if (!imagePath) usage();
+      const res = await rpcCall<BoxImportResult>("boxes.import", {
+        path: imagePath,
+        name: typeof flags["--name"] === "string" ? flags["--name"] : undefined,
+        password: passwordFlag(flags, "SANDBOX_BOX_PASSWORD"),
+      });
+      console.log(`Imported sandbox "${res.name}"`);
+      console.log(JSON.stringify(res.config, null, 2));
       break;
     }
     case "rm": {

@@ -60,7 +60,7 @@ export function rotateFileIfNeeded(file: string, opts: RotationOptions = rotatio
 
 /** Rotate box logs (log.txt, audit.log, trace.log). Call only while the box is not running. */
 export function rotateBoxLogs(name: string, config: BoxConfig, opts: RotationOptions = rotationOptions()): string[] {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   const rotated: string[] = [];
   for (const file of [p.log, `${p.root}/audit.log`, `${p.root}/trace.log`]) {
     if (rotateFileIfNeeded(file, opts)) rotated.push(file);

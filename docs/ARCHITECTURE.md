@@ -16,10 +16,10 @@ Long-running per-user daemon listening on a Unix socket
 | `ping` | — | `{pong,pid,version}` |
 | `boxes.list` | — | `BoxInfo[]` |
 | `boxes.get` | `{name}` | `BoxInfo` |
-| `boxes.create` | `{input}` | `BoxConfig` |
-| `boxes.update` | `{name, patch}` | `BoxConfig` |
+| `boxes.create` | `{input}` (optional `input.containerPassword` initializes an encrypted container) | `BoxConfig` |
+| `boxes.update` | `{name, patch}` | `BoxConfig` (disabling encryption requires unlocked container; removes container metadata) |
 | `boxes.delete` | `{name, purge?}` | `{deleted}` |
-| `boxes.start` | `{name, command?}` | `{pid, startedAt, command}` |
+| `boxes.start` | `{name, command?, password?}` | `{pid, startedAt, command}` — unlocks/loads the container key when encrypted |
 | `boxes.stop` | `{name}` | `{stopped}` |
 | `boxes.logs` | `{name, lines?}` | `{content, path}` |
 | `boxes.clearLogs` | `{name}` | `{cleared}` |
@@ -35,10 +35,19 @@ Long-running per-user daemon listening on a Unix socket
 | `boxes.clearTrace` | `{name}` | `{cleared}` — очистить trace.log |
 | `boxes.changes` | `{name}` | `{changes: ChangeEntry[], totalSize}` — diff of upperdir against host overlay roots |
 | `boxes.commit` | `{name, paths?, deleteOnHost?}` | `{committed, deleted, skipped, errors}` — copy selected/all changes to host |
-| `snapshots.list` | `{name}` | `SnapshotInfo[]` |
-| `snapshots.create` | `{name}` | `SnapshotInfo` (box must be stopped) |
-| `snapshots.restore` | `{name, id}` | `{restored, id}` |
-| `snapshots.delete` | `{name, id}` | `{deleted}` |
+| `boxes.container` | `{name}` | `ContainerStatus` — enabled/initialized/locked/keyLoaded/autoLock/encryptSnapshots/size/backup |
+| `boxes.containerInit` | `{name, password}` | `ContainerStatus` — generate master key, wrap with scrypt+AES-GCM, cache key |
+| `boxes.containerUnlock` | `{name, password}` | `ContainerStatus` — decrypt `data.enc`, restore `upper/`, cache key |
+| `boxes.containerLock` | `{name, password?}` | `ContainerStatus` — encrypt `upper/` to `data.enc`, remove plaintext (password only if key not cached) |
+| `boxes.containerBackup` | `{name, password?, out?}` | `{path, masterKey, createdAt}` — write 0600 recovery file |
+| `boxes.secureErase` | `{name, snapshots?, logs?, passes?}` | `{wiped, bytes, snapshots, logs}` — overwrite upper/work/container data, optional snapshots/logs |
+| `boxes.export` | `{name, path?, encrypt?, password?, snapshots?}` | `{path, size, encrypted}` — `.box` image (box stopped) |
+| `boxes.import` | `{path, name?, password?}` | `{name, config}` — validate/extract `.box` image |
+| `snapshots.list` | `{name}` | `SnapshotInfo[]` (kind/parent/encrypted/keyMode) |
+| `snapshots.create` | `{name, incremental?, native?, encrypt?, password?, note?}` | `SnapshotInfo` (box stopped; container unlocked if encryption enabled) |
+| `snapshots.restore` | `{name, id, paths?, password?}` | `{restored, id, paths?}` — full or selective (upper-relative paths) |
+| `snapshots.listFiles` | `{name, id, password?}` | `SnapshotFileEntry[]` — materialized file tree for selective recovery |
+| `snapshots.delete` | `{name, id}` | `{deleted}` — refuses to delete a parent with incremental children |
 
 The daemon treats all RPC input as untrusted: box names are validated, paths are only
 accepted from the trusted user-owned config, and the socket lives in a `0700` runtime dir
@@ -146,6 +155,42 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
     fingerprinting is enabled (netlink still exposes the managed netns identity). MAC/IP values
     come from `deriveNetworkIdentity` (derived or static) in managed mode; in host mode the
     kernel shares the host netns, so MAC/IP spoofing is not possible (documented limitation).
+- Storage & encryption:
+  - `crypto.ts`: SBXENC1 streaming file format (`magic | 4-byte header length | JSON header | iv(12) |
+    ciphertext | tag(16)`, AES-256-GCM with header as AAD); scrypt KDF (N=32768, r=8, p=1,
+    maxmem 128 MiB); random-overwrite `wipeFile`.
+  - `container.ts`: encrypted upper container (gocryptfs-like, no FUSE). `header.json` stores
+    scrypt KDF params + AES-GCM-wrapped random master key (`CONTAINER_AAD`); `state.json` tracks
+    `locked`/`size`; locked upper is a gzip tar encrypted to `container/data.enc` (raw master key).
+    `prepareContainerForStart` requires initialized container, unlocks with password when locked,
+    or re-loads the key when the daemon restarted (key cache is in-memory only). `stopBox`,
+    managed `finalize` and non-managed child exit call `autoLockContainer` when
+    `encryption.autoLock` is true. `containerBackupKey` exports a 0600 recovery JSON.
+  - `snapshots.ts`: `SnapshotMeta` sidecar JSON per snapshot (`kind: full|incremental|btrfs|zfs`,
+    `parent`, `file`, `encrypted`, `keyMode`, native paths). Full snapshots tar `upper/` with
+    `--listed-incremental` into a temp snar that replaces `.incremental.snar` on success, so the
+    next incremental snapshot is a delta from the latest full/incremental snapshot. Incremental
+    snapshots copy `.incremental.snar` to a temp file before tar, rename on success, and record
+    `parent`. Restore materializes the chain (full extract, incremental with
+    `--listed-incremental=/dev/null` to apply deletions) into a temp dir; selective restore copies
+    or removes chosen paths; restore/delete reset `.incremental.snar`. Encrypted snapshots are
+    SBXENC1 files with `kdf: "scrypt"` (password) or `kdf: "container"` (master key; embeds the
+    container header in `meta` so password decryption works even if the box container changed).
+    Native btrfs snapshots run `btrfs subvolume snapshot -r <upper> snapshots/<id>.btrfs`
+    (requires upper to be a subvolume + CAP_SYS_ADMIN); ZFS snapshots run
+    `zfs snapshot <dataset>@sandbox-<name>-<id>` and read `upper/` from `.zfs/snapshot/...`.
+    Native snapshots cannot be encrypted.
+  - `maintenance.ts`: secure erase wipes regular files in `upper/`, `work/`, `container/data.enc`
+    (and `.tmp`) with random bytes, removes trees, recreates empty dirs (or keeps locked container
+    empty), optionally wipes snapshot files/logs.
+  - `image.ts`: `.box` export/import. Staging tar contains `manifest.json`, `box.json`,
+    `data/upper`, `data/container` (excluding `master-key.backup`) and optional `data/snapshots`.
+    Plain images: `SBXBOX0\n` + tar.gz; encrypted images: SBXENC1 with `kdf: "scrypt"` and
+    `meta.type = "box-image"`. Import lists tar entries before extraction, rejects absolute/`..`
+    paths, ignores `storagePath`, recomputes container state, and rewrites btrfs native paths.
+  - RAM disk: `BoxConfig.ramDisk` makes `boxPaths()` use `/dev/shm/sandbox-<uid>/boxes/<name>`;
+    `updateBox` migrates the root when `storagePath`/`ramDisk` changes while stopped (cross-fs copy
+    skips `work/` because overlayfs workdirs can be mode 000).
 - Limits: cgroup v2 leaf `app.slice/sandbox-<name>-<pid>` with controllers `cpuset`, `cpu`,
   `memory`, `pids`, `io` enabled per-controller; writes `memory.max`, `memory.high`,
   `memory.swap.max`, `pids.max`, `cpu.max`, `cpu.weight`, `io.weight`, `io.max`,
@@ -155,7 +200,8 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   are injected when `network.proxy` is set (`env`/`both` modes), rewritten for the managed netns.
 - Recovery: `changes.ts` walks `upper/<index>` against `overlayPaths[index]`, detects
   whiteouts as deletions, `commit` copies files to the host with path containment checks.
-  Snapshots are tar.gz archives of `upper/` stored in `<box>/snapshots/`.
+  Snapshots are stored in `<box>/snapshots/` with sidecar metadata (`snapshots.ts`); see Storage &
+  encryption above.
 
 ### Client (packages/client)
 
@@ -164,9 +210,17 @@ NDJSON JSON-RPC over Unix socket with timeouts, plus `ensureDaemon()` which spaw
 
 ### CLI (packages/cli)
 
-`sandbox list|create|info|update|start|stop|logs|exec|network|changes|commit|connections|filegraph|trace|snapshots|rm|tui`.
+`sandbox list|create|info|update|start|stop|logs|exec|network|changes|commit|connections|filegraph|trace|snapshots|snapshot|container|erase|export|import|rm|tui`.
 `create`/`update` accept `--net-backend auto|pasta|slirp4netns|veth`, `--mask-secrets`,
-`--mask-paths`, `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` (and `--no-*`);
+`--mask-paths`, `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` (and `--no-*`),
+`--encrypt/--no-encrypt`, `--password`, `--encrypt-snapshots/--no-encrypt-snapshots`,
+`--auto-lock/--no-auto-lock`, `--ram-disk/--no-ram-disk`;
+`start` accepts `--password` (or `SANDBOX_CONTAINER_PASSWORD`); `snapshot create` accepts
+`--incremental|--native|--encrypt|--no-encrypt|--password|--note`; `snapshot restore` accepts
+`--path a,b` and `--password`; `container <name> status|init|unlock|lock|backup-key`; `erase`
+accepts `--snapshots --logs --passes N`; `export` accepts `--snapshots --encrypt --password`;
+`import` accepts `--name --password`. Snapshot passwords fall back to `SANDBOX_SNAPSHOT_PASSWORD`
+(or container password env), `.box` images to `SANDBOX_BOX_PASSWORD`.
 `network <name> [--reset]`
 prints backend, IPv4/IPv6 identity, proxy/UDP capability, DNS stats (with cache hits/misses) and nft counters.
 
@@ -181,8 +235,13 @@ Screens:
   nested children), selected box details + preview panel tabs; `Tab` switches tabs, `g` toggles
   table/graph in files/net, `Shift+↑`/`Shift+↓`/`PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll
   the active tab, `Shift+C` commits files, `y` copies active tab
-- `n`: new sandbox form (name, description, command, filesystem mode, network mode, net backend, proxy mode, hardening, mask secrets, anti-fingerprint)
-- `e`: edit sandbox settings (network mode, net backend, proxy mode, GUI toggles, hardening, mask secrets, anti-fingerprint, audit/trace, limits)
+- `n`: new sandbox form (name, description, command, data dir, RAM disk, encrypted container, filesystem mode, network mode, net backend, proxy mode, hardening, mask secrets, anti-fingerprint)
+- `e`: edit sandbox settings (network mode, net backend, proxy mode, GUI toggles, hardening, mask secrets, anti-fingerprint, audit/trace, RAM disk, limits)
+- `S`: snapshots & container modal — container status line, snapshot list, create full (`c`) /
+  incremental (`i`) / native (`n`) / encrypted (`x`), restore (`r`), file list (`v`/Enter) with
+  Space-selection and Enter selective recovery, delete (`d`), unlock (`u`) / lock (`l`) container,
+  backup master key (`b`), copy list (`y`); password prompt modal masks input (`•`) for
+  unlock/start/snapshot decrypt/backup
 - `c`: run custom command in the selected box
 - `l`: full-screen log viewer
 - `d`: delete confirmation

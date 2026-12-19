@@ -16,18 +16,28 @@ import {
   startBox,
   stopBox,
 } from "./runtime";
+import { commitChanges, listChanges } from "./changes";
 import {
-  commitChanges,
   createSnapshot,
   deleteSnapshot,
-  listChanges,
+  listSnapshotFiles,
   listSnapshots,
   restoreSnapshot,
-} from "./changes";
+} from "./snapshots";
 import { listConnections } from "./network";
 import { listProcesses } from "./processes";
 import { clearTrace, fileGraph, readTrace, traceConnections } from "./audit";
 import { clearDnsStats } from "./dns";
+import {
+  containerBackupKey,
+  containerStatus,
+  forgetContainer,
+  initContainer,
+  lockContainer,
+  unlockContainer,
+} from "./container";
+import { secureEraseBox } from "./maintenance";
+import { exportBox, importBox } from "./image";
 
 async function dispatch(method: string, params: any): Promise<unknown> {
   switch (method) {
@@ -37,10 +47,25 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       return listBoxes();
     case "boxes.get":
       return getBox(params?.name);
-    case "boxes.create":
-      return createBox(params?.input);
-    case "boxes.update":
-      return updateBox(params?.name, (params?.patch ?? {}) as Partial<BoxConfig>);
+    case "boxes.create": {
+      const input = params?.input ?? {};
+      const config = createBox(input);
+      if (config.encryption.enabled && input.containerPassword) {
+        try {
+          initContainer(config.name, String(input.containerPassword), config);
+        } catch (error) {
+          deleteBox(config.name, true);
+          throw error;
+        }
+      }
+      return config;
+    }
+    case "boxes.update": {
+      const patch = (params?.patch ?? {}) as Partial<BoxConfig>;
+      const updated = updateBox(params?.name, patch);
+      if (patch.encryption && patch.encryption.enabled === false) forgetContainer(params?.name);
+      return updated;
+    }
     case "boxes.delete": {
       const box = getBox(params?.name);
       if (box.runtime.status === "running" && box.runtime.pid) {
@@ -52,11 +77,12 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       }
       deleteBox(params?.name, params?.purge !== false);
       clearDnsStats(params.name);
+      forgetContainer(params.name);
       return { deleted: true };
     }
     case "boxes.start": {
       const box = getBox(params?.name);
-      return startBox(params.name, box.config, params?.command);
+      return startBox(params.name, box.config, params?.command, params?.password);
     }
     case "boxes.stop":
       return stopBox(params?.name);
@@ -126,14 +152,70 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       const box = getBox(params?.name);
       return commitChanges(box.config, params?.paths, params?.deleteOnHost !== false);
     }
+    case "boxes.container": {
+      const box = getBox(params?.name);
+      return containerStatus(box.config.name, box.config);
+    }
+    case "boxes.containerInit": {
+      const box = getBox(params?.name);
+      return initContainer(box.config.name, String(params?.password ?? ""), box.config);
+    }
+    case "boxes.containerUnlock": {
+      const box = getBox(params?.name);
+      return unlockContainer(box.config.name, String(params?.password ?? ""), box.config);
+    }
+    case "boxes.containerLock": {
+      const box = getBox(params?.name);
+      return lockContainer(box.config.name, { password: params?.password, config: box.config });
+    }
+    case "boxes.containerBackup": {
+      const box = getBox(params?.name);
+      return containerBackupKey(box.config.name, { password: params?.password, out: params?.out, config: box.config });
+    }
+    case "boxes.secureErase": {
+      const box = getBox(params?.name);
+      return secureEraseBox(box.config.name, {
+        snapshots: params?.snapshots,
+        logs: params?.logs,
+        passes: params?.passes,
+      });
+    }
+    case "boxes.export": {
+      const box = getBox(params?.name);
+      return exportBox(box.config.name, {
+        path: params?.path,
+        encrypt: params?.encrypt,
+        password: params?.password,
+        snapshots: params?.snapshots,
+      });
+    }
+    case "boxes.import":
+      return importBox({ path: params?.path, name: params?.name, password: params?.password });
     case "snapshots.list":
       return listSnapshots(params?.name);
-    case "snapshots.create":
-      return createSnapshot(params?.name);
-    case "snapshots.restore":
-      return restoreSnapshot(params?.name, params?.id);
+    case "snapshots.create": {
+      const box = getBox(params?.name);
+      return createSnapshot(box.config.name, {
+        incremental: params?.incremental,
+        native: params?.native,
+        encrypt: params?.encrypt,
+        password: params?.password,
+        note: params?.note,
+      });
+    }
+    case "snapshots.restore": {
+      const box = getBox(params?.name);
+      return restoreSnapshot(box.config.name, params?.id, {
+        paths: params?.paths,
+        password: params?.password,
+      });
+    }
     case "snapshots.delete":
       return deleteSnapshot(params?.name, params?.id);
+    case "snapshots.listFiles": {
+      const box = getBox(params?.name);
+      return listSnapshotFiles(box.config.name, params?.id, params?.password);
+    }
     default:
       throw new RpcError("UNKNOWN_METHOD", `Unknown method: ${method}`);
   }

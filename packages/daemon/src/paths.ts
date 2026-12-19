@@ -49,9 +49,18 @@ export function resolveStoragePath(input?: string): string | undefined {
   return resolved;
 }
 
-export function boxPaths(name: string, storagePath?: string) {
+export function ramDiskBaseDir(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  return path.join("/dev/shm", `sandbox-${uid}`, "boxes");
+}
+
+export function ramDiskRoot(name: string): string {
+  return path.join(ramDiskBaseDir(), name);
+}
+
+export function boxPaths(name: string, storagePath?: string, ramDisk = false) {
   const custom = resolveStoragePath(storagePath);
-  const root = custom ?? boxDataDir(name);
+  const root = ramDisk ? ramDiskRoot(name) : (custom ?? boxDataDir(name));
   return {
     root,
     upper: path.join(root, "upper"),

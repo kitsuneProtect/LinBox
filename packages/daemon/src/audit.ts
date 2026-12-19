@@ -34,11 +34,11 @@ interface ProcRecord {
 }
 
 function auditLogPath(config: BoxConfig): string {
-  return path.join(boxPaths(config.name, config.storagePath).root, "audit.log");
+  return path.join(boxPaths(config.name, config.storagePath, config.ramDisk).root, "audit.log");
 }
 
 function traceLogPath(config: BoxConfig): string {
-  return path.join(boxPaths(config.name, config.storagePath).root, "trace.log");
+  return path.join(boxPaths(config.name, config.storagePath, config.ramDisk).root, "trace.log");
 }
 
 function readJsonLines(file: string, tail = 8000): RawEvent[] {

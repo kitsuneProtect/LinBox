@@ -2,7 +2,7 @@
 
 Linux-native process isolation manager with an OpenCode-style TUI.
 
-**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, snapshots, CLI and TUI.
+**Status:** MVP+ — namespaces, overlayfs copy-on-write, GUI sockets (Wayland/X11/audio), seccomp + Landlock + no nested userns + cap drop, privacy masking + anti-fingerprinting (machine-id/passwd/MAC/IP), cgroup v2 limits, managed networking (pasta / slirp4netns / veth), nftables policy, DNS filter/cache, fail-closed HTTP/SOCKS5 proxy with IPv6 and UDP, recovery/commit, encrypted containers (password, lock/unlock, master-key backup, auto-lock), full/incremental/native btrfs+zfs and encrypted snapshots, `.box` images, RAM-disk data paths, secure erase, CLI and TUI.
 
 ## Architecture
 
@@ -39,7 +39,9 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
 - **util-linux**: `nsenter` and `setpriv` (commands in an already running box).
 - **nftables** (`nft`) and kernel NFQUEUE (`nfnetlink_queue`, usually available) — managed firewall,
   DNS redirect, transparent TCP redirect and UDP proxy queue.
-- **tar** (GNU tar) — snapshots create/restore.
+- **tar** (GNU tar, incremental `--listed-incremental` support) — full/incremental snapshots, `.box` images.
+- **Bun crypto** — encrypted containers and encrypted snapshots use built-in AES-256-GCM + scrypt
+  (`node:crypto`); no `gocryptfs`/`openssl` binary is required.
 - **gcc** and libc headers — build the native helpers automatically on first use:
   LD_PRELOAD audit/trace shim (`sandbox-audit.c`), `sandbox-launcher` (Landlock + RLIMIT),
   `sandbox-transproxy` (transparent TCP/UDP proxy) and `sandbox-nethelper` (optional veth backend).
@@ -63,6 +65,10 @@ TUI (OpenTUI + SolidJS)   CLI (sandbox)
   The helper validates all arguments, only accepts `sandboxN` bridges and `sbx<hash>`/`sbxp<hash>`/
   `sbxv<hash>` names derived from the box name, and refuses to touch namespaces of other users.
   `SANDBOX_VETH_BRIDGE` overrides the bridge name (must match `sandbox[0-9]{0,2}`).
+- **btrfs-progs** (`btrfs`) or **ZFS** (`zfs`) — optional native snapshots
+  (`snapshot create --native`). btrfs requires the box `upper` directory to be a btrfs subvolume
+  and `CAP_SYS_ADMIN` (root/privileged helper); zfs requires snapshot permission on the dataset.
+  Without privileges use incremental tar snapshots (`--incremental`).
 - **Clipboard**: `wl-clipboard` (`wl-copy`) for Wayland or `xclip` for X11; without them the TUI
   falls back to OSC 52 or a clipboard file.
 - **Desktop integration** for GUI boxes: Wayland or X11 socket, PipeWire/PulseAudio,
@@ -160,10 +166,41 @@ bun run packages/cli/src/index.ts exec demo -- 'cat /etc/os-release'
 bun run packages/cli/src/index.ts changes demo
 bun run packages/cli/src/index.ts commit demo
 bun run packages/cli/src/index.ts snapshot create demo
+bun run packages/cli/src/index.ts snapshots demo
 ```
 
-TUI keys: `n` new (filesystem/network/GUI/hardening/proxy), `e` edit selected sandbox settings,
-`r` start, `s` stop, `c` run command (joins a running box via nsenter), `Tab`/`Shift+Tab` switches
+Encrypted containers, snapshots, `.box` images and cleanup:
+
+```sh
+# encrypted container (ImBox analog): password, auto-lock on stop/exit, master-key backup
+bun run packages/cli/src/index.ts create vault --encrypt --password 's3cret' --no-gui
+bun run packages/cli/src/index.ts start vault                 # key is loaded after create/unlock
+bun run packages/cli/src/index.ts stop vault                  # auto-locks: upper -> container/data.enc
+SANDBOX_CONTAINER_PASSWORD='s3cret' bun run packages/cli/src/index.ts start vault
+bun run packages/cli/src/index.ts container vault status
+bun run packages/cli/src/index.ts container vault unlock --password 's3cret'
+bun run packages/cli/src/index.ts container vault lock
+bun run packages/cli/src/index.ts container vault backup-key --password 's3cret' --out vault-recovery.json
+
+# snapshots: full / incremental / native (btrfs/zfs) / encrypted, selective recovery
+bun run packages/cli/src/index.ts snapshot create demo
+bun run packages/cli/src/index.ts snapshot create demo --incremental
+bun run packages/cli/src/index.ts snapshot create demo --native
+bun run packages/cli/src/index.ts snapshot create demo --encrypt --password 'snap-pw'
+bun run packages/cli/src/index.ts snapshot files demo <id> [--password 'snap-pw']
+bun run packages/cli/src/index.ts snapshot restore demo <id> [--path 0/home/user/file] [--password 'snap-pw']
+bun run packages/cli/src/index.ts snapshot delete demo <id>
+
+# secure erase, RAM disk, portable .box images
+bun run packages/cli/src/index.ts erase demo --snapshots --logs
+bun run packages/cli/src/index.ts create scratch --ram-disk --no-gui
+bun run packages/cli/src/index.ts update scratch --no-ram-disk   # migrates data to disk while stopped
+bun run packages/cli/src/index.ts export demo demo.box [--snapshots] [--encrypt --password 'img-pw']
+bun run packages/cli/src/index.ts import demo.box --name demo-copy [--password 'img-pw']
+```
+
+TUI keys: `n` new (filesystem/network/GUI/hardening/proxy, RAM disk, encrypted container), `e` edit selected sandbox settings,
+`r` start (prompts for the container password when the encrypted container is locked/keyless), `s` stop, `c` run command (joins a running box via nsenter), `S` opens Snapshots & Container (create full/incremental/native/encrypted snapshots, restore, file list with Space-selection for selective recovery, delete, unlock/lock container, backup master key), `Tab`/`Shift+Tab` switches
 the bottom preview panel between clickable `log` / `files` / `net` tabs. Sidebar shows a live
 process tree under each running sandbox (box → child processes with name and UID, nested
 recursively via `boxes.processes`). In all tabs:
@@ -286,13 +323,47 @@ selection (wl-copy → xclip → OSC 52 → file fallback). `Esc` clears the sel
 - hostname per box, clean environment, proxy env vars, `/tmp` tmpfs, Sandbox state hidden from the box
 - per-box command, logs, start/stop, exit status, delete/purge
 - recovery: `changes` lists added/modified/deleted files from upperdir; `commit` copies them to host
-- snapshots: tar.gz snapshots of upperdir (`snapshot create|restore|delete`, box must be stopped)
+- snapshots (box must be stopped): full tar.gz, incremental (GNU tar `--listed-incremental` chain),
+  native btrfs/zfs, and encrypted snapshots (password or unlocked container key). Selective recovery
+  restores only chosen upper-relative paths (`paths` / `--path`, e.g. `0/home/user/file`); absent
+  paths are removed from upper, restoring their absence. `snapshot files` lists contents.
+  Deleting a parent of incremental children is refused; any restore/delete resets the incremental
+  chain state so the next incremental snapshot starts a new chain root.
+- encrypted container (`encryption.enabled`, `--encrypt --password`, `autoLock` default true,
+  `encryptSnapshots`): password-derived scrypt key wraps a random 256-bit master key
+  (AES-256-GCM); while locked the upper is stored as `container/data.enc` and plaintext `upper/`/`work/`
+  are removed. Stop/exit auto-locks (`autoLock`); `container lock|unlock|backup-key` manage it,
+  `backup-key` writes `container/master-key.backup` or `--out` (0600 recovery file — keep it offline).
+  The password is never stored by the daemon; after a daemon restart the key must be re-entered
+  (`--password` / `SANDBOX_CONTAINER_PASSWORD` / TUI prompt) for start/lock, and a box stopped
+  after a daemon restart stays unlocked until locked/unlocked with the password (auto-lock cannot
+  encrypt without the cached master key). This is a built-in gocryptfs-like at-rest container
+  (no FUSE mount, no `gocryptfs` dependency).
+- RAM-disk data path (`ramDisk: true`, `--ram-disk`): box data lives under
+  `/dev/shm/sandbox-<uid>/boxes/<name>` (tmpfs); changing `--ram-disk/--no-ram-disk` or `--data-dir`
+  while stopped migrates the data. Data disappears on reboot and counts against `/dev/shm`.
+- `.box` image: single-file box export/import (`boxes.export`/`boxes.import`, `sandbox export|import`)
+  with manifest + config + upper/container (+ optional snapshots). Plain images start with
+  `SBXBOX0\n` + tar.gz; encrypted images use `SBXENC1` (scrypt + AES-256-GCM, `--password` /
+  `SANDBOX_BOX_PASSWORD`). Import validates archive paths, allows renaming with `--name`, and
+  preserves locked container state. `storagePath` is not exported (portable).
+- secure erase (`boxes.secureErase`, `sandbox erase <name> [--snapshots] [--logs] [--passes N]`):
+  overwrites regular files in `upper/`, `work/` and `container/data.enc` with random bytes before
+  unlinking, recreates empty upper/work (or keeps a locked container empty), and optionally wipes
+  snapshots and logs. Best effort: CoW filesystems (btrfs), SSD wear-leveling and snapshots may
+  retain old blocks; full-disk encryption is recommended for strong guarantees.
 
 ## Storage
 
 - configs: `~/.config/sandbox/boxes/<name>.json`
-- state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,audit.log,trace.log,dns-stats.json,netns.json,runtime.json,snapshots,seccomp.bpf,landlock.conf,machine-id,passwd,group,hostname,mask-empty}`
+- state: `~/.local/share/sandbox/boxes/<name>/{upper,work,log.txt,audit.log,trace.log,dns-stats.json,netns.json,runtime.json,snapshots,container,seccomp.bpf,landlock.conf,machine-id,passwd,group,hostname,mask-empty}`
+  - `snapshots/` holds `*.tar.gz`, `*.tar.gz.enc`, `*.json` metadata, `.incremental.snar` chain state
+    and native `*.btrfs` snapshot directories;
+  - `container/` holds `header.json` (KDF params + wrapped master key), `state.json`,
+    `data.enc` (locked upper) and optional `master-key.backup`;
+  - with `ramDisk: true` the same layout lives under `/dev/shm/sandbox-<uid>/boxes/<name>/`;
   (rotated logs keep `.1`..`.N`; `slirp4netns` API sockets live under `/tmp/sandbox-net-<uid>/`)
   (shown as `data path` in TUI; override per box with `--data-dir <path>` / `Data dir` field; changing it
-  while stopped moves the whole box directory to the new location)
+  or toggling RAM disk while stopped moves the whole box directory to the new location; overlay
+  `work/` is skipped during cross-filesystem copy and recreated)
 - socket: `$XDG_RUNTIME_DIR/sandbox/sandboxd.sock`

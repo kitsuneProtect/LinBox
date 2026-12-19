@@ -179,6 +179,39 @@ export interface PrivacyInput {
 
 export const DEFAULT_SECRET_MASK_PATHS = ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"] as const;
 
+export interface EncryptionConfig {
+  /** Encrypt the box upper directory at rest in a password-protected container */
+  enabled: boolean;
+  /** Automatically lock (encrypt upper and remove plaintext) when the box stops/exits */
+  autoLock: boolean;
+  /** Encrypt snapshots created for this box by default */
+  encryptSnapshots: boolean;
+}
+
+export interface EncryptionInput {
+  enabled?: boolean;
+  autoLock?: boolean;
+  encryptSnapshots?: boolean;
+}
+
+export interface ContainerStatus {
+  name: string;
+  enabled: boolean;
+  initialized: boolean;
+  locked: boolean;
+  /** Master key is currently held in daemon memory (unlocked in this daemon session) */
+  keyLoaded: boolean;
+  autoLock: boolean;
+  encryptSnapshots: boolean;
+  algorithm?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  size?: number;
+  hasBackup?: boolean;
+  backupPath?: string;
+  dataPath?: string;
+}
+
 export interface BoxConfig {
   name: string;
   description: string;
@@ -193,6 +226,9 @@ export interface BoxConfig {
   gui: GuiConfig;
   security: SecurityConfig;
   privacy: PrivacyConfig;
+  encryption: EncryptionConfig;
+  /** Store box data on a tmpfs RAM disk (/dev/shm) instead of persistent storage */
+  ramDisk: boolean;
   limits: LimitsConfig;
   /** LD_PRELOAD audit shim for attributing file writes to processes (default true) */
   audit: boolean;
@@ -297,6 +333,10 @@ export interface CreateBoxInput {
   gui?: Partial<GuiConfig>;
   security?: SecurityInput;
   privacy?: PrivacyInput;
+  encryption?: EncryptionInput;
+  ramDisk?: boolean;
+  /** Initial container password (only used at creation when encryption.enabled) */
+  containerPassword?: string;
   limits?: LimitsConfig;
   audit?: boolean;
   trace?: boolean;
@@ -327,11 +367,43 @@ export interface CommitResult {
   errors: string[];
 }
 
+export type SnapshotKind = "full" | "incremental" | "btrfs" | "zfs";
+
 export interface SnapshotInfo {
   id: string;
   path: string;
   size: number;
   createdAt: string;
+  kind?: SnapshotKind;
+  parent?: string;
+  encrypted?: boolean;
+  keyMode?: "password" | "container";
+  note?: string;
+}
+
+export interface SnapshotFileEntry {
+  /** Path relative to the box upper directory (e.g. "0/home/user/file") */
+  path: string;
+  size: number;
+  type: "file" | "dir" | "symlink" | "other";
+}
+
+export interface SecureEraseResult {
+  wiped: number;
+  bytes: number;
+  snapshots: number;
+  logs: number;
+}
+
+export interface BoxExportResult {
+  path: string;
+  size: number;
+  encrypted: boolean;
+}
+
+export interface BoxImportResult {
+  name: string;
+  config: BoxConfig;
 }
 
 export interface ConnectionEntry {
@@ -535,6 +607,15 @@ export function normalizeSecurityConfig(input?: SecurityInput | null): SecurityC
   };
 }
 
+export function normalizeEncryptionConfig(input?: EncryptionInput | null): EncryptionConfig {
+  const raw = input ?? {};
+  return {
+    enabled: raw.enabled ?? false,
+    autoLock: raw.autoLock ?? true,
+    encryptSnapshots: raw.encryptSnapshots ?? false,
+  };
+}
+
 export function normalizePrivacyConfig(input?: PrivacyInput | null): PrivacyConfig {
   const raw = input ?? {};
   const fpRaw = raw.fingerprint ?? {};
@@ -627,6 +708,8 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
     },
     security: normalizeSecurityConfig(input.security),
     privacy: normalizePrivacyConfig(input.privacy),
+    encryption: normalizeEncryptionConfig(input.encryption),
+    ramDisk: input.ramDisk ?? false,
     limits: normalizeLimitsConfig(input.limits),
     audit: input.audit ?? true,
     trace: input.trace ?? false,
@@ -653,6 +736,8 @@ export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
     gui: { ...defaults.gui, ...(config.gui ?? {}) },
     security: normalizeSecurityConfig({ ...defaults.security, ...(config.security ?? {}) }),
     privacy: normalizePrivacyConfig(config.privacy ?? defaults.privacy),
+    encryption: normalizeEncryptionConfig(config.encryption ?? defaults.encryption),
+    ramDisk: typeof config.ramDisk === "boolean" ? config.ramDisk : false,
     limits: normalizeLimitsConfig({ ...defaults.limits, ...(config.limits ?? {}) }),
     env: { ...(config.env ?? {}) },
   };

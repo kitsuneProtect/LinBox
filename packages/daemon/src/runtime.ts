@@ -48,6 +48,7 @@ import {
   validateNetworkConfig,
 } from "./netns";
 import { rotateBoxLogs } from "./logs";
+import { autoLockContainer, containerStatus, prepareContainerForStart, requireContainerUnlocked } from "./container";
 import { closeRelays, startVethPortRelays, vethNames, type RelayHandle } from "./veth";
 
 const children = new Map<string, ChildProcess>();
@@ -74,7 +75,7 @@ function shellQuote(value: string): string {
 }
 
 function overlayIndexDirs(name: string, config: BoxConfig, index: number) {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   const upper = path.join(p.upper, String(index));
   const work = path.join(p.work, String(index));
   ensureDir(upper);
@@ -401,7 +402,7 @@ function expandLandlockPath(input: string): string {
 }
 
 function ensureLandlockConfig(name: string, config: BoxConfig): string {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "landlock.conf");
   const ll = config.security.landlock;
@@ -459,7 +460,7 @@ function findPasta(): string | null {
 }
 
 function managedPaths(name: string, config: BoxConfig) {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   return {
     root: p.root,
     netnsJson: path.join(p.root, "netns.json"),
@@ -470,8 +471,8 @@ function managedPaths(name: string, config: BoxConfig) {
 }
 
 function cleanupManagedFiles(name: string, config?: BoxConfig): void {
-  const storagePath = config?.storagePath ?? readConfig(name)?.storagePath;
-  const p = boxPaths(name, storagePath);
+  const cfg = config ?? readConfig(name);
+  const p = boxPaths(name, cfg?.storagePath, cfg?.ramDisk);
   for (const file of ["netns.json", "netns.pid", "dns.sock", "resolv.conf"]) {
     try {
       unlinkSync(path.join(p.root, file));
@@ -487,7 +488,7 @@ function cleanupManagedFiles(name: string, config?: BoxConfig): void {
 }
 
 function auditLogPath(name: string, config: BoxConfig): string {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "audit.log");
   if (!existsSync(file)) writeFileSync(file, "", { mode: 0o600 });
@@ -495,7 +496,7 @@ function auditLogPath(name: string, config: BoxConfig): string {
 }
 
 function traceLogPath(name: string, config: BoxConfig): string {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "trace.log");
   if (!existsSync(file)) writeFileSync(file, "", { mode: 0o600 });
@@ -594,7 +595,7 @@ function privacyPaths(config: BoxConfig): string[] {
 }
 
 function ensureMaskEmptyFile(name: string, config: BoxConfig): string {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "mask-empty");
   if (!existsSync(file)) writeFileSync(file, "", { mode: 0o400 });
@@ -607,7 +608,7 @@ function ensureMaskEmptyFile(name: string, config: BoxConfig): string {
 }
 
 function ensureMachineIdFile(name: string, config: BoxConfig): string {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "machine-id");
   writePrivateFile(file, `${boxMachineId(name)}\n`, 0o444);
@@ -630,7 +631,7 @@ function parseHostGroups(): Map<number, string> {
 }
 
 function ensurePasswdFiles(name: string, config: BoxConfig): { passwd: string; group: string } {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const info = safeUserInfo();
   const passwdFile = path.join(p.root, "passwd");
@@ -664,7 +665,7 @@ function ensurePasswdFiles(name: string, config: BoxConfig): { passwd: string; g
 }
 
 function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): void {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   let emptyFile: string | undefined;
   const getEmpty = () => (emptyFile ??= ensureMaskEmptyFile(name, config));
@@ -726,7 +727,7 @@ function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): vo
 }
 
 function ensureSeccompFile(name: string, config: BoxConfig): string {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "seccomp.bpf");
   const bytes = buildSeccompFilter(config.security.disableUserns, config.security.seccompMode === "allowlist");
@@ -749,7 +750,7 @@ function buildBwrapArgs(
   opts?: { proxyEnvUrl?: string },
 ): string[] {
   const name = config.name;
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   ensureDir(p.upper);
   ensureDir(p.work);
@@ -939,7 +940,7 @@ async function prepareManagedNetwork(
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
   }
   const backend = resolveManagedBackend(config.network);
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const paths = managedPaths(name, config);
   let identity: ReturnType<typeof deriveNetworkIdentity>;
@@ -1146,7 +1147,7 @@ async function prepareManagedNetwork(
 }
 
 async function startManagedBox(name: string, config: BoxConfig, commandOverride?: string) {
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const startedAt = new Date().toISOString();
   const command = commandOverride ?? config.command;
@@ -1332,6 +1333,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
         exitCode: prev.exitCode ?? code ?? (signal ? 128 : null),
         cgroup: undefined,
       });
+      autoLockContainer(name, config);
     }
   };
   sup.on("exit", (code, signal) => {
@@ -1415,15 +1417,27 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
   return { pid: bwrapPid, startedAt, command };
 }
 
-export async function startBox(name: string, config: BoxConfig, commandOverride?: string) {
+export async function startBox(name: string, config: BoxConfig, commandOverride?: string, password?: string) {
   const current = readRuntime(name);
   if (current.status === "running" && current.pid) {
     throw new RpcError("ALREADY_RUNNING", `Box "${name}" is already running (pid ${current.pid})`);
   }
+  const encBefore = config.encryption.enabled ? containerStatus(name, config) : null;
+  const wasLocked = encBefore ? encBefore.locked || !encBefore.keyLoaded : false;
+  prepareContainerForStart(name, config, password);
+  try {
+    return await startBoxInner(name, config, commandOverride);
+  } catch (error) {
+    if (wasLocked) autoLockContainer(name, config);
+    throw error;
+  }
+}
+
+async function startBoxInner(name: string, config: BoxConfig, commandOverride: string | undefined) {
   if (config.network.mode === "managed") {
     return startManagedBox(name, config, commandOverride);
   }
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   rotateBoxLogs(name, config);
   const logFd = openSync(p.log, "a");
@@ -1465,6 +1479,7 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
         cgroup: undefined,
       });
       rotateBoxLogs(name, config);
+      autoLockContainer(name, config);
     }
   });
   child.on("error", (err) => {
@@ -1561,12 +1576,15 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     exitCode: null,
     cgroup: undefined,
   });
-  if (config) rotateBoxLogs(name, config);
+  if (config) {
+    rotateBoxLogs(name, config);
+    autoLockContainer(name, config);
+  }
   return { stopped: true };
 }
 
 export function readLogs(name: string, lines = 200): LogsResult {
-  const p = boxPaths(name, readConfig(name)?.storagePath);
+  const p = (() => { const c = readConfig(name); return boxPaths(name, c?.storagePath, c?.ramDisk); })();
   if (!existsSync(p.log)) return { content: "", path: p.log };
   const text = readFileSync(p.log, "utf8");
   const all = text.split("\n");
@@ -1574,7 +1592,7 @@ export function readLogs(name: string, lines = 200): LogsResult {
 }
 
 export function clearLogs(name: string): void {
-  const p = boxPaths(name, readConfig(name)?.storagePath);
+  const p = (() => { const c = readConfig(name); return boxPaths(name, c?.storagePath, c?.ramDisk); })();
   ensureDir(p.root);
   writeFileSync(p.log, "");
 }
@@ -1821,6 +1839,7 @@ export async function execBox(
   timeoutMs = 30000,
   env: Record<string, string> = {},
 ): Promise<ExecResult> {
+  requireContainerUnlocked(config.name, config, "running commands");
   if (config.network.mode === "managed") {
     return execManagedBox(config, command, timeoutMs, env);
   }
@@ -1949,7 +1968,7 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
   }
   const target = findDescendantPid(runtime.pid);
   if (!target) throw new RpcError("NOT_RUNNING", `Box "${name}" has no live sandbox process`);
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const startedAt = new Date().toISOString();
   appendFileSync(p.log, `\n=== ${startedAt} exec: ${command} ===\n`);
@@ -2020,7 +2039,7 @@ export async function runInBox(
   const runtime = readRuntime(name);
   if (runtime.status === "running" && runtime.pid) {
     const res = await execInRunningBox(config, runtime.pid, command, timeoutMs, runtime.cgroup);
-    const p = boxPaths(name, config.storagePath);
+    const p = boxPaths(name, config.storagePath, config.ramDisk);
     ensureDir(p.root);
     appendFileSync(
       p.log,
@@ -2043,7 +2062,7 @@ export async function runInBox(
 export function resetBoxDnsStats(name: string) {
   const config = readConfig(name);
   if (!config) throw new RpcError("NOT_FOUND", `Box "${name}" not found`);
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   return resetDnsStats(name, path.join(p.root, "dns-stats.json"));
 }
 
@@ -2094,7 +2113,7 @@ export function networkStatus(config: BoxConfig): NetworkStatus {
     } catch {
       /* invalid config is reported on start */
     }
-    const p = boxPaths(config.name, config.storagePath);
+    const p = boxPaths(config.name, config.storagePath, config.ramDisk);
     status.dnsStats = getDnsStats(config.name, path.join(p.root, "dns-stats.json"));
     if (runtime.status === "running" && runtime.pid) {
       const parts: string[] = [];
@@ -2120,7 +2139,7 @@ export function networkStatus(config: BoxConfig): NetworkStatus {
 }
 
 export function upperSize(name: string): number {
-  const upper = boxPaths(name, readConfig(name)?.storagePath).upper;
+  const upper = (() => { const c = readConfig(name); return boxPaths(name, c?.storagePath, c?.ramDisk); })().upper;
   if (!existsSync(upper)) return 0;
   let total = 0;
   const walk = (dir: string) => {

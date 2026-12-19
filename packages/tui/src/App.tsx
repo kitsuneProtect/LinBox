@@ -8,6 +8,7 @@ import type {
   CommitResult,
   ConnectionEntry,
   ConnectionsResult,
+  ContainerStatus,
   FileActivity,
   FileGraphResult,
   FilesystemMode,
@@ -19,12 +20,24 @@ import type {
   ProcessesResult,
   ProxyMode,
   SeccompMode,
+  SnapshotFileEntry,
+  SnapshotInfo,
 } from "@sandbox/shared";
 import { theme, statusColor, statusDot } from "./theme";
 import { copyToClipboard } from "./clipboard";
 import { buildConnectionGraph, buildFileGraph } from "./graph";
 
-type View = "main" | "new" | "edit" | "logs" | "run" | "help" | "confirm-delete";
+type View =
+  | "main"
+  | "new"
+  | "edit"
+  | "logs"
+  | "run"
+  | "help"
+  | "confirm-delete"
+  | "snapshots"
+  | "snapshot-files"
+  | "password";
 type PreviewTab = "log" | "files" | "net";
 const PREVIEW_TABS: PreviewTab[] = ["log", "files", "net"];
 const SIDEBAR_WIDTH = 40;
@@ -39,6 +52,8 @@ const FORM_FIELDS = [
   "description",
   "command",
   "dataDir",
+  "ramDisk",
+  "encrypt",
   "filesystem",
   "network",
   "netMode",
@@ -64,6 +79,7 @@ const EDIT_FIELDS = [
   "command",
   "hostname",
   "dataDir",
+  "ramDisk",
   "filesystem",
   "network",
   "netMode",
@@ -95,6 +111,7 @@ function truncate(s: string, max: number): string {
 }
 
 const EDIT_TOGGLES = [
+  "ramDisk",
   "filesystem",
   "network",
   "netMode",
@@ -114,7 +131,7 @@ const EDIT_TOGGLES = [
   "audit",
   "trace",
 ] as const;
-const NEW_TOGGLES = ["filesystem", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "security", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "audit", "trace"] as const;
+const NEW_TOGGLES = ["ramDisk", "encrypt", "filesystem", "network", "netMode", "netBackend", "proxyMode", "wayland", "x11", "audio", "gpu", "dbus", "security", "seccompMode", "landlock", "maskSecrets", "antiFingerprint", "audit", "trace"] as const;
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -169,6 +186,8 @@ export function App() {
   const [fDesc, setFDesc] = createSignal("");
   const [fCommand, setFCommand] = createSignal("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
   const [fDataDir, setFDataDir] = createSignal("");
+  const [fRamDisk, setFRamDisk] = createSignal(false);
+  const [fEncrypt, setFEncrypt] = createSignal(false);
   const [fMode, setFMode] = createSignal<FilesystemMode>("overlay");
   const [fNet, setFNet] = createSignal(false);
   const [fNetMode, setFNetMode] = createSignal<NetworkMode>("isolated");
@@ -194,6 +213,7 @@ export function App() {
   const [eCommand, setECommand] = createSignal("");
   const [eHostname, setEHostname] = createSignal("");
   const [eDataDir, setEDataDir] = createSignal("");
+  const [eRamDisk, setERamDisk] = createSignal(false);
   const [eMode, setEMode] = createSignal<FilesystemMode>("overlay");
   const [eNet, setENet] = createSignal(false);
   const [eNetMode, setENetMode] = createSignal<NetworkMode>("isolated");
@@ -235,6 +255,43 @@ export function App() {
 
   // run-command form
   const [runCommand, setRunCommand] = createSignal("");
+
+  // snapshots modal
+  const [snapshots, setSnapshots] = createSignal<SnapshotInfo[]>([]);
+  const [snapIndex, setSnapIndex] = createSignal(0);
+  const [snapContainer, setSnapContainer] = createSignal<ContainerStatus | null>(null);
+  const [snapFiles, setSnapFiles] = createSignal<SnapshotFileEntry[]>([]);
+  const [snapFileIndex, setSnapFileIndex] = createSignal(0);
+  const [snapFileSelected, setSnapFileSelected] = createSignal<Set<string>>(new Set());
+  const [snapFilePassword, setSnapFilePassword] = createSignal<string | undefined>(undefined);
+  const [snapFileTotal, setSnapFileTotal] = createSignal(0);
+
+  // password prompt modal
+  const [passwordTitle, setPasswordTitle] = createSignal("Password");
+  const [passwordHint, setPasswordHint] = createSignal("");
+  const [passwordValue, setPasswordValue] = createSignal("");
+  let passwordResolver: ((value: string | null) => void) | null = null;
+  let passwordReturnView: View = "main";
+
+  function askPassword(title: string, hint: string): Promise<string | null> {
+    if (passwordResolver) passwordResolver(null);
+    setPasswordTitle(title);
+    setPasswordHint(hint);
+    setPasswordValue("");
+    passwordReturnView = view() === "password" ? "main" : view();
+    setView("password");
+    return new Promise((resolve) => {
+      passwordResolver = resolve;
+    });
+  }
+
+  function finishPassword(value: string | null) {
+    const resolve = passwordResolver;
+    passwordResolver = null;
+    setPasswordValue("");
+    setView(passwordReturnView);
+    resolve?.(value);
+  }
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   function showToast(kind: "info" | "error" | "success", text: string) {
@@ -317,6 +374,7 @@ Keys:
   c            run custom command in the box
   s            stop running sandbox
   l            view full logs (y copies all)
+  S            snapshots & container (create/restore/selective recovery, lock/unlock, backup key)
   Tab / Shift+Tab  switch preview tab: log / files / net
   g            toggle table / graph in the files or net tab
   Shift+↑/↓    scroll preview one line (log / files / net; mouse wheel too)
@@ -436,6 +494,8 @@ Esc clears the selection.
     setFDesc("");
     setFCommand("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
     setFDataDir("");
+    setFRamDisk(false);
+    setFEncrypt(false);
     setFMode("overlay");
     setFNet(false);
     setFNetMode("isolated");
@@ -462,6 +522,12 @@ Esc clears the selection.
       showToast("error", "Name: [a-zA-Z0-9][a-zA-Z0-9._-]{0,47}");
       return;
     }
+    let containerPassword: string | undefined;
+    if (fEncrypt()) {
+      const pw = await askPassword("Container password", `Encrypt container for "${name}"`);
+      if (!pw) return;
+      containerPassword = pw;
+    }
     setBusy(true);
     try {
       await rpcCall("boxes.create", {
@@ -470,6 +536,13 @@ Esc clears the selection.
           description: fDesc().trim(),
           command: fCommand().trim() || undefined,
           storagePath: fDataDir().trim() || undefined,
+          ramDisk: fRamDisk(),
+          encryption: {
+            enabled: fEncrypt(),
+            autoLock: true,
+            encryptSnapshots: false,
+          },
+          containerPassword,
           filesystemMode: fMode(),
           networkEnabled: fNetMode() !== "isolated",
           networkMode: fNetMode(),
@@ -529,6 +602,7 @@ Esc clears the selection.
     setECommand(c.command);
     setEHostname(c.hostname ?? c.name);
     setEDataDir(c.storagePath ?? "");
+    setERamDisk(c.ramDisk);
     setEMode(c.filesystem.mode);
     setENet(c.network.enabled);
     setENetMode(c.network.mode);
@@ -584,6 +658,7 @@ Esc clears the selection.
         command: eCommand().trim() || box.config.command,
         hostname: eHostname().trim() || box.config.name,
         storagePath: eDataDir().trim() || undefined,
+        ramDisk: eRamDisk(),
         filesystem: { ...box.config.filesystem, mode: eMode() },
         network: {
           ...box.config.network,
@@ -632,9 +707,28 @@ Esc clears the selection.
   async function startSelected(commandOverride?: string) {
     const box = selectedBox();
     if (!box) return;
+    let password: string | undefined;
+    if (box.config.encryption.enabled) {
+      try {
+        const st = await rpcCall<ContainerStatus>("boxes.container", { name: box.config.name });
+        setSnapContainer(st);
+        if (!st.initialized) {
+          showToast("error", "Container not initialized: sandbox container " + box.config.name + " init");
+          return;
+        }
+        if (st.locked || !st.keyLoaded) {
+          const pw = await askPassword("Unlock container", `Box: ${box.config.name}`);
+          if (!pw) return;
+          password = pw;
+        }
+      } catch (error) {
+        showToast("error", error instanceof Error ? error.message : String(error));
+        return;
+      }
+    }
     setBusy(true);
     try {
-      await rpcCall("boxes.start", { name: box.config.name, command: commandOverride });
+      await rpcCall("boxes.start", { name: box.config.name, command: commandOverride, password });
       setView("main");
       await refresh(false);
       showToast("success", `Started "${box.config.name}"`);
@@ -815,6 +909,303 @@ Esc clears the selection.
     }
   }
 
+  const selectedSnapshot = createMemo(() => {
+    const list = snapshots();
+    if (list.length === 0) return undefined;
+    return list[Math.min(snapIndex(), list.length - 1)];
+  });
+
+  async function refreshSnapshots(silent = true): Promise<void> {
+    const box = selectedBox();
+    if (!box) return;
+    const name = box.config.name;
+    try {
+      const [list, container] = await Promise.all([
+        rpcCall<SnapshotInfo[]>("snapshots.list", { name }),
+        rpcCall<ContainerStatus>("boxes.container", { name }),
+      ]);
+      if (selectedBox()?.config.name !== name) return;
+      setSnapshots(list);
+      setSnapContainer(container);
+      if (snapIndex() >= list.length) setSnapIndex(Math.max(0, list.length - 1));
+    } catch (error) {
+      if (!silent) showToast("error", error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function openSnapshots() {
+    const box = selectedBox();
+    if (!box) return;
+    setSnapIndex(0);
+    setSnapFileSelected(new Set<string>());
+    setSnapFilePassword(undefined);
+    setView("snapshots");
+    await refreshSnapshots();
+  }
+
+  function snapshotNeedsPassword(snap: SnapshotInfo): boolean {
+    if (!snap.encrypted) return false;
+    const st = snapContainer();
+    if (snap.keyMode === "container" && st && st.keyLoaded && !st.locked) return false;
+    return true;
+  }
+
+  async function ensureContainerUnlockedUI(): Promise<boolean> {
+    const box = selectedBox();
+    if (!box) return false;
+    if (!box.config.encryption.enabled) return true;
+    const name = box.config.name;
+    let st: ContainerStatus;
+    try {
+      st = await rpcCall<ContainerStatus>("boxes.container", { name });
+      setSnapContainer(st);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+      return false;
+    }
+    if (!st.initialized) {
+      showToast("error", "Container not initialized: sandbox container " + name + " init");
+      return false;
+    }
+    if (!st.locked && st.keyLoaded) return true;
+    const pw = await askPassword("Unlock container", `Box: ${name}`);
+    if (!pw) return false;
+    setBusy(true);
+    try {
+      const res = await rpcCall<ContainerStatus>("boxes.containerUnlock", { name, password: pw });
+      setSnapContainer(res);
+      showToast("success", `Container unlocked for "${name}"`);
+      return true;
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createSnapshotUI(kind: "full" | "incremental" | "native" | "encrypted") {
+    const box = selectedBox();
+    if (!box) return;
+    const name = box.config.name;
+    if (box.config.encryption.enabled && !(await ensureContainerUnlockedUI())) return;
+    const encrypt = kind === "encrypted" ? true : kind === "native" ? false : box.config.encryption.encryptSnapshots;
+    let password: string | undefined;
+    if (encrypt) {
+      const st = snapContainer() ?? (await rpcCall<ContainerStatus>("boxes.container", { name }));
+      if (!(st.initialized && !st.locked && st.keyLoaded)) {
+        const pw = await askPassword(
+          "Snapshot password",
+          kind === "encrypted" ? `Encrypt snapshot for ${name}` : `Box ${name} encrypts snapshots by default`,
+        );
+        if (!pw) return;
+        password = pw;
+      }
+    }
+    setBusy(true);
+    try {
+      const res = await rpcCall<SnapshotInfo>("snapshots.create", {
+        name,
+        incremental: kind === "incremental",
+        native: kind === "native",
+        encrypt,
+        password,
+      });
+      await refreshSnapshots();
+      showToast(
+        "success",
+        `Created ${res.kind ?? "full"} snapshot ${res.id}${res.encrypted ? " (encrypted)" : ""}`,
+      );
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restoreSnapshotUI() {
+    const box = selectedBox();
+    const snap = selectedSnapshot();
+    if (!box || !snap) return;
+    const name = box.config.name;
+    if (!(await ensureContainerUnlockedUI())) return;
+    let password: string | undefined;
+    if (snapshotNeedsPassword(snap)) {
+      const pw = await askPassword("Snapshot password", `Decrypt snapshot ${snap.id}`);
+      if (!pw) return;
+      password = pw;
+    }
+    setBusy(true);
+    try {
+      await rpcCall("snapshots.restore", { name, id: snap.id, password });
+      await refreshSnapshots();
+      await refresh(false);
+      showToast("success", `Restored snapshot ${snap.id}`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openSnapshotFilesUI() {
+    const box = selectedBox();
+    const snap = selectedSnapshot();
+    if (!box || !snap) return;
+    const name = box.config.name;
+    let password: string | undefined;
+    if (snapshotNeedsPassword(snap)) {
+      const pw = await askPassword("Snapshot password", `Open snapshot ${snap.id}`);
+      if (!pw) return;
+      password = pw;
+    }
+    setBusy(true);
+    try {
+      const files = await rpcCall<SnapshotFileEntry[]>("snapshots.listFiles", { name, id: snap.id, password });
+      setSnapFiles(files);
+      setSnapFileSelected(new Set<string>());
+      setSnapFileIndex(0);
+      setSnapFilePassword(password);
+      setSnapFileTotal(files.length);
+      setView("snapshot-files");
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restoreSelectedSnapshotFilesUI() {
+    const box = selectedBox();
+    const snap = selectedSnapshot();
+    if (!box || !snap) return;
+    const name = box.config.name;
+    const paths = [...snapFileSelected()];
+    if (paths.length === 0) {
+      showToast("info", "Select files with Space first");
+      return;
+    }
+    if (!(await ensureContainerUnlockedUI())) return;
+    let password = snapFilePassword();
+    if (snap.encrypted && snapshotNeedsPassword(snap) && !password) {
+      const pw = await askPassword("Snapshot password", `Decrypt snapshot ${snap.id}`);
+      if (!pw) return;
+      password = pw;
+    }
+    setBusy(true);
+    try {
+      await rpcCall("snapshots.restore", { name, id: snap.id, paths, password });
+      setView("snapshots");
+      await refreshSnapshots();
+      await refresh(false);
+      showToast("success", `Recovered ${paths.length} path(s) from ${snap.id}`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteSnapshotUI() {
+    const box = selectedBox();
+    const snap = selectedSnapshot();
+    if (!box || !snap) return;
+    setBusy(true);
+    try {
+      await rpcCall("snapshots.delete", { name: box.config.name, id: snap.id });
+      await refreshSnapshots();
+      showToast("info", `Deleted snapshot ${snap.id}`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function containerUnlockUI() {
+    const box = selectedBox();
+    if (!box) return;
+    const name = box.config.name;
+    const pw = await askPassword("Unlock container", `Box: ${name}`);
+    if (!pw) return;
+    setBusy(true);
+    try {
+      const res = await rpcCall<ContainerStatus>("boxes.containerUnlock", { name, password: pw });
+      setSnapContainer(res);
+      showToast("success", `Container unlocked for "${name}"`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function containerLockUI() {
+    const box = selectedBox();
+    if (!box) return;
+    const name = box.config.name;
+    const st = snapContainer();
+    if (st?.initialized && st.locked) {
+      showToast("info", "Container is already locked");
+      return;
+    }
+    let password: string | undefined;
+    if (!st?.keyLoaded) {
+      const pw = await askPassword("Lock container", `Confirm password for ${name}`);
+      if (!pw) return;
+      password = pw;
+    }
+    setBusy(true);
+    try {
+      const res = await rpcCall<ContainerStatus>("boxes.containerLock", { name, password });
+      setSnapContainer(res);
+      showToast("success", `Container locked for "${name}" (upper encrypted)`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function containerBackupUI() {
+    const box = selectedBox();
+    if (!box) return;
+    const name = box.config.name;
+    const pw = await askPassword("Backup master key", `Confirm container password for ${name}`);
+    if (!pw) return;
+    setBusy(true);
+    try {
+      const res = await rpcCall<{ path: string; masterKey: string; createdAt: string }>("boxes.containerBackup", {
+        name,
+        password: pw,
+      });
+      await refreshSnapshots();
+      showToast("success", `Master-key backup saved: ${res.path}`);
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function snapshotsAsText(): string {
+    const box = selectedBox();
+    const lines: string[] = [];
+    if (box) lines.push(`snapshots for ${box.config.name}`);
+    const st = snapContainer();
+    if (st) {
+      lines.push(
+        `container: ${st.initialized ? (st.locked ? "locked" : "unlocked") : "not initialized"} · auto-lock ${st.autoLock ? "on" : "off"} · encrypt snapshots ${st.encryptSnapshots ? "on" : "off"}${st.hasBackup ? " · backup present" : ""}`,
+      );
+    }
+    for (const snap of snapshots()) {
+      lines.push(
+        `${snap.id}  ${snap.kind ?? "full"}${snap.encrypted ? `  encrypted:${snap.keyMode ?? "password"}` : ""}${snap.parent ? `  parent=${snap.parent}` : ""}  ${formatBytes(snap.size)}  ${snap.createdAt}`,
+      );
+    }
+    return lines.join("\n");
+  }
+
   function currentTextField(): { get: () => string; set: (v: string) => void } | undefined {
     switch (field()) {
       case "name":
@@ -869,7 +1260,9 @@ Esc clears the selection.
 
   usePaste((event) => {
     const text = new TextDecoder().decode(event.bytes).replace(/\r?\n/g, " ");
-    if (view() === "new") {
+    if (view() === "password") {
+      setPasswordValue(passwordValue() + text);
+    } else if (view() === "new") {
       const tf = currentTextField();
       if (tf) tf.set(tf.get() + text);
     } else if (view() === "edit") {
@@ -906,9 +1299,39 @@ Esc clears the selection.
       }
     }
 
+    if (view() === "password") {
+      if (name === "escape") {
+        key.preventDefault?.();
+        finishPassword(null);
+        return;
+      }
+      if (name === "return" || name === "enter") {
+        key.preventDefault?.();
+        finishPassword(passwordValue());
+        return;
+      }
+      if (name === "backspace") {
+        setPasswordValue((v) => v.slice(0, -1));
+        return;
+      }
+      if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32) {
+        setPasswordValue((v) => v + key.sequence);
+        return;
+      }
+      return;
+    }
+
     if (name === "escape") {
       if (renderer.getSelection()) {
         renderer.clearSelection();
+        return;
+      }
+      if (view() === "snapshot-files") {
+        setView("snapshots");
+        return;
+      }
+      if (view() === "snapshots") {
+        setView("main");
         return;
       }
       if (view() !== "main") {
@@ -929,6 +1352,119 @@ Esc clears the selection.
     if (view() === "confirm-delete") {
       if (name === "y") void deleteSelected();
       else if (name === "n" || name === "escape") setView("main");
+      return;
+    }
+
+    if (view() === "snapshots") {
+      const list = snapshots();
+      if (name === "up" || name === "k") {
+        setSnapIndex((i) => Math.max(0, i - 1));
+        return;
+      }
+      if (name === "down" || name === "j") {
+        setSnapIndex((i) => Math.min(Math.max(0, list.length - 1), i + 1));
+        return;
+      }
+      if (name === "c") {
+        void createSnapshotUI("full");
+        return;
+      }
+      if (name === "i") {
+        void createSnapshotUI("incremental");
+        return;
+      }
+      if (name === "n") {
+        void createSnapshotUI("native");
+        return;
+      }
+      if (name === "x") {
+        void createSnapshotUI("encrypted");
+        return;
+      }
+      if (name === "r") {
+        void restoreSnapshotUI();
+        return;
+      }
+      if (name === "v" || name === "return" || name === "enter") {
+        void openSnapshotFilesUI();
+        return;
+      }
+      if (name === "d") {
+        void deleteSnapshotUI();
+        return;
+      }
+      if (name === "u") {
+        void containerUnlockUI();
+        return;
+      }
+      if (name === "l") {
+        void containerLockUI();
+        return;
+      }
+      if (name === "b") {
+        void containerBackupUI();
+        return;
+      }
+      if (name === "y") {
+        void copyText(snapshotsAsText(), "snapshots");
+        return;
+      }
+      return;
+    }
+
+    if (view() === "snapshot-files") {
+      const files = snapFiles();
+      if (name === "up" || name === "k") {
+        setSnapFileIndex((i) => Math.max(0, i - 1));
+        return;
+      }
+      if (name === "down" || name === "j") {
+        setSnapFileIndex((i) => Math.min(Math.max(0, files.length - 1), i + 1));
+        return;
+      }
+      if (name === "pageup") {
+        setSnapFileIndex((i) => Math.max(0, i - 10));
+        return;
+      }
+      if (name === "pagedown") {
+        setSnapFileIndex((i) => Math.min(Math.max(0, files.length - 1), i + 10));
+        return;
+      }
+      if (name === "home") {
+        setSnapFileIndex(0);
+        return;
+      }
+      if (name === "end") {
+        setSnapFileIndex(Math.max(0, files.length - 1));
+        return;
+      }
+      if (name === "space") {
+        const file = files[Math.min(snapFileIndex(), Math.max(0, files.length - 1))];
+        if (file) {
+          setSnapFileSelected((prev) => {
+            const next = new Set(prev);
+            if (next.has(file.path)) next.delete(file.path);
+            else next.add(file.path);
+            return next;
+          });
+        }
+        return;
+      }
+      if (name === "a") {
+        setSnapFileSelected((prev) => {
+          if (prev.size === files.length) return new Set<string>();
+          return new Set(files.map((f) => f.path));
+        });
+        return;
+      }
+      if (name === "return" || name === "enter") {
+        void restoreSelectedSnapshotFilesUI();
+        return;
+      }
+      if (name === "y") {
+        void copyText([...snapFileSelected()].join("\n"), "selected paths");
+        return;
+      }
       return;
     }
 
@@ -958,6 +1494,9 @@ Esc clears the selection.
       }
       if (name === "left" || name === "right" || name === "space") {
         switch (eField()) {
+          case "ramDisk":
+            setERamDisk(!eRamDisk());
+            return;
           case "filesystem": {
             const idx = FS_MODES.indexOf(eMode());
             const delta = name === "left" ? -1 : 1;
@@ -1071,6 +1610,12 @@ Esc clears the selection.
       }
       if (name === "left" || name === "right" || name === "space") {
         switch (field()) {
+          case "ramDisk":
+            setFRamDisk(!fRamDisk());
+            return;
+          case "encrypt":
+            setFEncrypt(!fEncrypt());
+            return;
           case "filesystem": {
             const idx = FS_MODES.indexOf(fMode());
             const delta = name === "left" ? -1 : 1;
@@ -1232,6 +1777,10 @@ Esc clears the selection.
           void startSelected();
         }
       }
+      return;
+    }
+    if (name === "s" && key.shift) {
+      void openSnapshots();
       return;
     }
     if (name === "s") {
@@ -1406,6 +1955,23 @@ Esc clears the selection.
       return `Tab switch · g ${filesMode() === "graph" ? "table" : "graph"} · Shift+↑↓/PgUp/PgDn · Shift+C commit`;
     }
     return `Tab switch · g ${netMode() === "graph" ? "table" : "graph"} · Shift+↑↓/PgUp/PgDn`;
+  };
+
+  const snapVisibleRows = () => Math.max(3, termHeight() - 13);
+  const snapWindow = () => {
+    const list = snapshots();
+    const h = snapVisibleRows();
+    const idx = Math.min(snapIndex(), Math.max(0, list.length - 1));
+    const start = Math.max(0, Math.min(idx - Math.floor(h / 2), Math.max(0, list.length - h)));
+    return { start, lines: list.slice(start, start + h) };
+  };
+  const snapFileVisibleRows = () => Math.max(3, termHeight() - 13);
+  const snapFileWindow = () => {
+    const list = snapFiles();
+    const h = snapFileVisibleRows();
+    const idx = Math.min(snapFileIndex(), Math.max(0, list.length - 1));
+    const start = Math.max(0, Math.min(idx - Math.floor(h / 2), Math.max(0, list.length - h)));
+    return { start, lines: list.slice(start, start + h) };
   };
 
   let previewBodyEl: { height: number } | undefined;
@@ -1615,6 +2181,24 @@ Esc clears the selection.
                         {box().config.filesystem.mode}
                       </text>
                     </box>
+                    <Show when={box().config.ramDisk || box().config.encryption.enabled}>
+                      <box flexDirection="row" gap={2}>
+                        <text fg={theme.dim}>storage</text>
+                        <text fg={theme.muted}>
+                          {truncate(
+                            [
+                              box().config.ramDisk ? "RAM disk (tmpfs)" : "disk",
+                              box().config.encryption.enabled
+                                ? `encrypted${box().config.encryption.autoLock ? " + auto-lock" : ""}${box().config.encryption.encryptSnapshots ? " + snapshots" : ""}`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · "),
+                            28,
+                          )}
+                        </text>
+                      </box>
+                    </Show>
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>network</text>
                       <text
@@ -1793,7 +2377,10 @@ Esc clears the selection.
                 </box>
                 <box flexDirection="row" gap={2} flexShrink={0}>
                   <text fg={theme.dim}>data path</text>
-                  <text fg={theme.muted}>{box().paths.root}</text>
+                  <text fg={theme.muted}>
+                    {box().config.ramDisk ? "[RAM disk] " : ""}
+                    {box().paths.root}
+                  </text>
                 </box>
 
                 {/* Preview panel: log / files / net tabs */}
@@ -2019,6 +2606,10 @@ Esc clears the selection.
               <text fg={theme.accent}>l</text>
               <text fg={theme.dim}>logs</text>
             </box>
+            <box flexDirection="row" gap={1} onMouseDown={() => void openSnapshots()}>
+              <text fg={theme.accent}>S</text>
+              <text fg={theme.dim}>snaps</text>
+            </box>
             <box flexDirection="row" gap={1}>
               <text fg={theme.accent}>y</text>
               <text fg={theme.dim}>copy</text>
@@ -2061,7 +2652,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 32) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 34) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -2086,6 +2677,14 @@ Esc clears the selection.
               value={eDataDir()}
               focused={eField() === "dataDir"}
               placeholder={selectedBox()?.paths.root ?? "default path"}
+            />
+            <ToggleRow
+              label="RAM disk"
+              focused={eField() === "ramDisk"}
+              on={eRamDisk()}
+              onText="true"
+              offText="false"
+              note="tmpfs data path (/dev/shm)"
             />
             <box flexDirection="row" gap={1}>
               <text fg={theme.dim}>{eField() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
@@ -2183,7 +2782,7 @@ Esc clears the selection.
         <box
           position="absolute"
           left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - 28) / 2))}
+          top={Math.max(0, Math.floor((termHeight() - 32) / 2))}
           width={78}
           flexDirection="column"
           border
@@ -2204,6 +2803,22 @@ Esc clears the selection.
             <FormTextRow label="Description" value={fDesc()} focused={field() === "description"} placeholder="optional" />
             <FormTextRow label="Command" value={fCommand()} focused={field() === "command"} placeholder="default shell command" />
             <FormTextRow label="Data dir" value={fDataDir()} focused={field() === "dataDir"} placeholder="default (~/.local/share/sandbox/boxes/<name>)" />
+            <ToggleRow
+              label="RAM disk"
+              focused={field() === "ramDisk"}
+              on={fRamDisk()}
+              onText="true"
+              offText="false"
+              note="tmpfs data path (/dev/shm)"
+            />
+            <ToggleRow
+              label="Encrypt"
+              focused={field() === "encrypt"}
+              on={fEncrypt()}
+              onText="true"
+              offText="false"
+              note="encrypted container (asks password)"
+            />
             <box flexDirection="row" gap={1}>
               <text fg={theme.dim}>{field() === "filesystem" ? "▸" : " "} {"Filesystem".padEnd(12)}</text>
               <text fg={field() === "filesystem" ? theme.accent : theme.text}>‹ {fMode()} ›</text>
@@ -2421,6 +3036,7 @@ Esc clears the selection.
             <text fg={theme.text}>c            run custom command in the box</text>
             <text fg={theme.text}>s            stop running sandbox</text>
             <text fg={theme.text}>l            view full logs</text>
+            <text fg={theme.text}>S            snapshots / container (unlock, lock, backup key)</text>
             <text fg={theme.text}>Tab          switch preview panel tab (log / files / net)</text>
             <text fg={theme.text}>g            toggle table / graph (files / net tab)</text>
             <text fg={theme.text}>Shift+↑↓/PgUp/PgDn scroll preview (all tabs; wheel too)</text>
@@ -2434,6 +3050,200 @@ Esc clears the selection.
             <text fg={theme.text}>q / Ctrl+C   quit</text>
           </box>
           <text fg={theme.dim}>Esc / Enter close · y copy help</text>
+        </box>
+      </Show>
+
+      <Show when={view() === "snapshots"}>
+        <box
+          position="absolute"
+          left={4}
+          right={4}
+          top={3}
+          bottom={3}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.bg}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title={` Snapshots — ${selectedBox()?.config.name ?? ""} `}
+          titleColor={theme.accent}
+          gap={0}
+        >
+          <Show when={snapContainer()} fallback={<text fg={theme.dim}>Loading container status…</text>}>
+            {(st) => (
+              <box flexDirection="row" gap={2} flexShrink={0}>
+                <box flexDirection="row" gap={1}>
+                  <text fg={theme.muted}>container:</text>
+                  <text
+                    fg={
+                      st().enabled
+                        ? st().initialized
+                          ? st().locked
+                            ? theme.warning
+                            : theme.success
+                          : theme.warning
+                        : theme.dim
+                    }
+                  >
+                    {st().enabled
+                      ? st().initialized
+                        ? st().locked
+                          ? "locked"
+                          : "unlocked"
+                        : "not initialized"
+                      : "disabled"}
+                  </text>
+                </box>
+                <Show when={st().enabled}>
+                  <text fg={theme.dim}>auto-lock {st().autoLock ? "on" : "off"}</text>
+                  <text fg={theme.dim}>enc snapshots {st().encryptSnapshots ? "on" : "off"}</text>
+                  <Show when={st().keyLoaded}>
+                    <text fg={theme.success}>key loaded</text>
+                  </Show>
+                  <Show when={st().hasBackup}>
+                    <text fg={theme.info}>backup ✓</text>
+                  </Show>
+                </Show>
+                <text fg={theme.dim}>RAM disk {selectedBox()?.config.ramDisk ? "on" : "off"}</text>
+              </box>
+            )}
+          </Show>
+          <Show when={selectedBox()?.runtime.status === "running"}>
+            <text fg={theme.warning}>Box is running — stop it (Esc, then s) before creating or restoring snapshots.</text>
+          </Show>
+          <box flexDirection="column" flexGrow={1} minHeight={0} overflow="hidden" paddingTop={1}>
+            <Show
+              when={snapshots().length > 0}
+              fallback={
+                <text fg={theme.dim}>No snapshots yet — press c to create one (i incremental, n native, x encrypted).</text>
+              }
+            >
+              <text fg={theme.muted}>
+                <strong>{`  ${"ID".padEnd(20)} ${"KIND".padEnd(11)} ${"ENC".padEnd(14)} ${"SIZE".padEnd(10)} CREATED`}</strong>
+              </text>
+              <For each={snapWindow().lines}>
+                {(snap, i) => {
+                  const actual = () => snapWindow().start + i();
+                  const active = () => actual() === snapIndex();
+                  return (
+                    <box flexDirection="row" gap={1} backgroundColor={active() ? theme.panelAlt : undefined}>
+                      <text fg={active() ? theme.accent : theme.dim}>{active() ? "▸" : " "}</text>
+                      <text fg={active() ? theme.textBright : theme.text}>{truncate(snap.id, 20).padEnd(20)}</text>
+                      <text fg={theme.info}>{truncate(snap.kind ?? "full", 11).padEnd(11)}</text>
+                      <text fg={snap.encrypted ? theme.warning : theme.dim}>
+                        {truncate(snap.encrypted ? `enc:${snap.keyMode ?? "pw"}` : "plain", 14).padEnd(14)}
+                      </text>
+                      <text fg={theme.muted}>{formatBytes(snap.size).padEnd(10)}</text>
+                      <text fg={theme.dim}>
+                        {snap.createdAt.replace("T", " ").slice(0, 19)}
+                        {snap.parent ? `  parent=${snap.parent}` : ""}
+                      </text>
+                    </box>
+                  );
+                }}
+              </For>
+            </Show>
+          </box>
+          <text fg={theme.dim}>↑↓ select · c full · i incr · n native · x encrypted · r restore · v/Enter files · d delete</text>
+          <text fg={theme.dim}>u unlock · l lock · b backup key · y copy · Esc close</text>
+        </box>
+      </Show>
+
+      <Show when={view() === "snapshot-files"}>
+        <box
+          position="absolute"
+          left={4}
+          right={4}
+          top={3}
+          bottom={3}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.bg}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title={` Snapshot files — ${selectedSnapshot()?.id ?? ""} `}
+          titleColor={theme.accent}
+          gap={0}
+        >
+          <box flexDirection="row" gap={2} flexShrink={0}>
+            <text fg={theme.muted}>box: {selectedBox()?.config.name}</text>
+            <text fg={theme.info}>
+              selected {snapFileSelected().size}/{snapFiles().length}
+            </text>
+            <Show when={selectedSnapshot()?.encrypted}>
+              <text fg={theme.warning}>encrypted</text>
+            </Show>
+          </box>
+          <box flexDirection="column" flexGrow={1} minHeight={0} overflow="hidden" paddingTop={1}>
+            <Show when={snapFiles().length > 0} fallback={<text fg={theme.dim}>Snapshot is empty.</text>}>
+              <For each={snapFileWindow().lines}>
+                {(file, i) => {
+                  const actual = () => snapFileWindow().start + i();
+                  const active = () => actual() === snapFileIndex();
+                  const checked = () => snapFileSelected().has(file.path);
+                  return (
+                    <box flexDirection="row" gap={1} backgroundColor={active() ? theme.panelAlt : undefined}>
+                      <text fg={active() ? theme.accent : theme.dim}>{active() ? "▸" : " "}</text>
+                      <text fg={checked() ? theme.success : theme.dim}>{checked() ? "[x]" : "[ ]"}</text>
+                      <text
+                        fg={file.type === "dir" ? theme.info : file.type === "symlink" ? theme.warning : theme.muted}
+                      >
+                        {file.type === "dir" ? "d" : file.type === "symlink" ? "l" : file.type === "file" ? "-" : "?"}
+                      </text>
+                      <text fg={theme.dim}>
+                        {file.type === "file" ? formatBytes(file.size).padStart(10) : " ".repeat(10)}
+                      </text>
+                      <text fg={active() ? theme.textBright : theme.text}>
+                        {truncate(file.path, Math.max(20, termWidth() - 28))}
+                      </text>
+                    </box>
+                  );
+                }}
+              </For>
+            </Show>
+          </box>
+          <text fg={theme.dim}>
+            ↑↓/PgUp/PgDn move · Space toggle · a all/none · Enter restore selected · y copy paths · Esc back
+          </text>
+        </box>
+      </Show>
+
+      <Show when={view() === "password"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 64) / 2))}
+          top={Math.max(2, Math.floor(termHeight() / 2) - 4)}
+          width={64}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title={` ${passwordTitle()} `}
+          titleColor={theme.accent}
+          gap={1}
+        >
+          <Show when={passwordHint()}>
+            <text fg={theme.muted}>{passwordHint()}</text>
+          </Show>
+          <box flexDirection="row" gap={1}>
+            <text fg={theme.accent}>›</text>
+            <text fg={theme.textBright}>{"•".repeat(passwordValue().length)}</text>
+            <text fg={theme.accent}>▌</text>
+          </box>
+          <text fg={theme.dim}>Enter confirm · Esc cancel</text>
         </box>
       </Show>
     </box>

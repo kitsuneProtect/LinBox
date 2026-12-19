@@ -4,6 +4,7 @@ import {
   createDefaultBoxConfig,
   isValidBoxName,
   normalizeBoxConfig,
+  normalizeEncryptionConfig,
   normalizeLimitsConfig,
   normalizeNetworkConfig,
   normalizePrivacyConfig,
@@ -90,7 +91,8 @@ export function writeConfig(config: BoxConfig): void {
 }
 
 export function readRuntime(name: string): BoxRuntime {
-  const paths = boxPaths(name, readConfig(name)?.storagePath);
+  const cfg = readConfig(name);
+  const paths = boxPaths(name, cfg?.storagePath, cfg?.ramDisk);
   if (!existsSync(paths.runtime)) return { status: "stopped" };
   try {
     const runtime = JSON.parse(readFileSync(paths.runtime, "utf8")) as BoxRuntime;
@@ -111,7 +113,8 @@ export function readRuntime(name: string): BoxRuntime {
 }
 
 export function writeRuntime(name: string, runtime: BoxRuntime): void {
-  const paths = boxPaths(name, readConfig(name)?.storagePath);
+  const cfg = readConfig(name);
+  const paths = boxPaths(name, cfg?.storagePath, cfg?.ramDisk);
   ensureDir(paths.root);
   writeFileSync(paths.runtime, JSON.stringify(runtime, null, 2) + "\n");
 }
@@ -137,7 +140,7 @@ export function createBox(input: CreateBoxInput): BoxConfig {
   } catch (error) {
     throw new RpcError("INVALID_PATH", error instanceof Error ? error.message : String(error));
   }
-  const root = boxPaths(config.name, config.storagePath).root;
+  const root = boxPaths(config.name, config.storagePath, config.ramDisk).root;
   if (existsSync(root) && readdirSync(root).length > 0) {
     throw new RpcError("ALREADY_EXISTS", `Data path already exists and is not empty: ${root}`);
   }
@@ -149,46 +152,72 @@ export function createBox(input: CreateBoxInput): BoxConfig {
 export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
   const current = readConfig(name);
   if (!current) throw new RpcError("NOT_FOUND", `Box "${name}" not found`);
+  const nextRamDisk = typeof patch.ramDisk === "boolean" ? patch.ramDisk : current.ramDisk;
   let nextStorage = current.storagePath;
   if (Object.prototype.hasOwnProperty.call(patch, "storagePath")) {
-    let newPath: string | undefined;
     try {
-      newPath = resolveStoragePath(patch.storagePath);
+      nextStorage = resolveStoragePath(patch.storagePath);
     } catch (error) {
       throw new RpcError("INVALID_PATH", error instanceof Error ? error.message : String(error));
     }
-    const oldPath = resolveStoragePath(current.storagePath);
-    if (newPath !== oldPath) {
-      const runtime = readRuntime(name);
-      if (runtime.status === "running") {
-        throw new RpcError("ALREADY_RUNNING", "Stop the box before changing its data path");
-      }
-      const oldRoot = boxPaths(name, current.storagePath).root;
-      const newRoot = boxPaths(name, newPath).root;
-      if (existsSync(oldRoot)) {
-        if (existsSync(newRoot)) {
+  }
+  const oldRoot = boxPaths(name, current.storagePath, current.ramDisk).root;
+  const newRoot = boxPaths(name, nextStorage, nextRamDisk).root;
+  if (newRoot !== oldRoot) {
+    const runtime = readRuntime(name);
+    if (runtime.status === "running") {
+      throw new RpcError("ALREADY_RUNNING", "Stop the box before changing its data path");
+    }
+    if (existsSync(oldRoot)) {
+      if (existsSync(newRoot)) {
+        if (readdirSync(newRoot).length > 0) {
           throw new RpcError("ALREADY_EXISTS", `Target data path already exists: ${newRoot}`);
         }
-        ensureDir(dirname(newRoot));
-        try {
-          renameSync(oldRoot, newRoot);
-        } catch {
-          try {
-            cpSync(oldRoot, newRoot, { recursive: true });
-            forceRemoveTree(oldRoot);
-          } catch (error) {
-            throw new RpcError("MOVE_FAILED", error instanceof Error ? error.message : String(error));
-          }
-        }
-      } else {
-        ensureDir(newRoot);
+        rmSync(newRoot, { recursive: true, force: true });
       }
-      nextStorage = newPath;
+      ensureDir(dirname(newRoot));
+      try {
+        renameSync(oldRoot, newRoot);
+      } catch {
+        try {
+          const oldWork = `${oldRoot}/work`;
+          cpSync(oldRoot, newRoot, {
+            recursive: true,
+            filter: (src) => src !== oldWork && !src.startsWith(oldWork + "/"),
+          });
+          ensureDir(`${newRoot}/work`);
+          forceRemoveTree(oldRoot);
+        } catch (error) {
+          throw new RpcError("MOVE_FAILED", error instanceof Error ? error.message : String(error));
+        }
+      }
     } else {
-      nextStorage = newPath;
+      ensureDir(newRoot);
     }
   }
-  const { storagePath: _ignoredStoragePath, ...restPatch } = patch;
+  const nextEncryption = normalizeEncryptionConfig({
+    ...current.encryption,
+    ...(patch.encryption ?? {}),
+  });
+  if (current.encryption.enabled && !nextEncryption.enabled) {
+    const containerDir = `${newRoot}/container`;
+    const headerFile = `${containerDir}/header.json`;
+    if (existsSync(headerFile)) {
+      let locked = true;
+      try {
+        const st = JSON.parse(readFileSync(`${containerDir}/state.json`, "utf8")) as { locked?: boolean };
+        locked = typeof st.locked === "boolean" ? st.locked : true;
+      } catch {
+        locked = true;
+      }
+      if (existsSync(`${containerDir}/data.enc`) || !existsSync(`${newRoot}/upper`)) locked = true;
+      if (locked) {
+        throw new RpcError("CONTAINER_LOCKED", "Unlock the container before disabling encryption");
+      }
+      forceRemoveTree(containerDir);
+    }
+  }
+  const { storagePath: _ignoredStoragePath, ramDisk: _ignoredRamDisk, encryption: _ignoredEncryption, ...restPatch } = patch;
   const nextSecurity = patch.security
     ? normalizeSecurityConfig({
         ...current.security,
@@ -222,6 +251,8 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     gui: { ...current.gui, ...(patch.gui ?? {}) },
     security: nextSecurity,
     privacy: nextPrivacy,
+    encryption: nextEncryption,
+    ramDisk: nextRamDisk,
     limits: patch.limits ? normalizeLimitsConfig(patch.limits) : current.limits,
     env: { ...current.env, ...(patch.env ?? {}) },
     createdAt: current.createdAt,
@@ -261,7 +292,7 @@ export function deleteBox(name: string, purge = true): void {
     }
   }
   rmSync(boxConfigPath(name), { force: true });
-  if (purge) forceRemoveTree(boxPaths(name, config.storagePath).root);
+  if (purge) forceRemoveTree(boxPaths(name, config.storagePath, config.ramDisk).root);
   else writeRuntime(name, { status: "stopped" });
 }
 
@@ -269,7 +300,7 @@ export function getBox(name: string): BoxInfo {
   const config = readConfig(name);
   if (!config) throw new RpcError("NOT_FOUND", `Box "${name}" not found`);
   const runtime = readRuntime(name);
-  const p = boxPaths(name, config.storagePath);
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
   return {
     config,
     runtime,
