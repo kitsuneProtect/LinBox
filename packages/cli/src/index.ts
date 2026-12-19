@@ -77,7 +77,7 @@ Usage:
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
-                 [--preset hardened|security-only|private|headless|private-compat|compat|vault]
+                 [--preset hardened|security-only|private|headless|private-compat|compat|virtual|vault]
                  [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]... [--trigger-exit CMD]...
                  [--trigger-recovery CMD]... [--trigger-timeout MS]
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--privileged|--no-privileged]

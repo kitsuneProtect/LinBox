@@ -3476,7 +3476,7 @@ PY`;
     await mkBox("audit_preset", baseBox("audit_preset", { gui: { enabled: true } }));
     await rpc("boxes.applyPreset", { name: "audit_preset", preset: "privacy" });
     const pcfg = (await rpc<any>("boxes.get", { name: "audit_preset" })).config;
-    const expectedPresets = ["hardened", "security-only", "private", "headless", "private-compat", "compat", "vault"];
+    const expectedPresets = ["hardened", "security-only", "private", "headless", "private-compat", "compat", "virtual", "vault"];
     const presetNames = presets.map((p) => p.name);
     const traitMatrixOk =
       presets.some((p) => p.name === "hardened" && p.traits?.securityHardened === true && p.traits?.dataProtection === true && p.traits?.compatibility === false) &&
@@ -3484,20 +3484,26 @@ PY`;
       presets.some((p) => p.name === "private" && p.traits?.dataProtection === true && p.traits?.compatibility === false) &&
       presets.some((p) => p.name === "private-compat" && p.traits?.dataProtection === true && p.traits?.compatibility === true) &&
       presets.some((p) => p.name === "compat" && p.traits?.compatibility === true && p.traits?.securityHardened === false) &&
+      presets.some((p) => p.name === "virtual" && p.traits?.virtualization === true && p.traits?.compatibility === false && p.traits?.encrypted === false) &&
+      presets.every((p) => p.name === "virtual" || p.traits?.virtualization === false) &&
       presets.some((p) => p.name === "vault" && p.traits?.encrypted === true && p.traits?.confidential === true && p.requiresPassword === true);
+    await rpc("boxes.applyPreset", { name: "audit_preset", preset: "virtual" });
+    const vcfg = (await rpc<any>("boxes.get", { name: "audit_preset" })).config;
+    const virtualOk = vcfg.preset === "virtual" && vcfg.isolation?.backend === "microvm" && vcfg.gui?.enabled === false;
     check(
       "Пресеты/шаблоны (сравнение профилей)",
       expectedPresets.every((n) => presetNames.includes(n)) &&
         traitMatrixOk &&
+        virtualOk &&
         !presets.some((p) => /firefox/i.test(p.name) || /firefox/i.test(p.label ?? "")) &&
         pcfg.preset === "private" &&
         pcfg.gui.protect === true &&
         pcfg.gui.nestedWayland === true &&
         pcfg.gui.clipboard === "private" &&
         pcfg.privacy.maskSecrets === true,
-      "PRESETS + boxes.applyPreset (traits: Security Hardened / Data Protection / Compatibility / Encrypted / Confidential)",
-      `доступно ${presets.length} пресетов (${presetNames.join(",")}); матрица traits заполнена; Firefox-пресетов нет; алиас privacy→private применил protect/nested/private/maskSecrets`,
-      `пресеты не применились: ${JSON.stringify({ count: presets.length, names: presetNames, traitMatrixOk, preset: pcfg.preset, protect: pcfg.gui?.protect })}`,
+      "PRESETS + boxes.applyPreset (traits: Security Hardened / Data Protection / Compatibility / Virtualization / Encrypted / Confidential)",
+      `доступно ${presets.length} пресетов (${presetNames.join(",")}); матрица traits заполнена; пресет virtual включает isolation.backend=microvm; Firefox-пресетов нет; алиас privacy→private применил protect/nested/private/maskSecrets`,
+      `пресеты не применились: ${JSON.stringify({ count: presets.length, names: presetNames, traitMatrixOk, virtualOk, virtualBackend: vcfg.isolation?.backend, preset: pcfg.preset, protect: pcfg.gui?.protect })}`,
     );
 
     const addonDir = path.join(workdir, "config", "addons");

@@ -53,8 +53,8 @@ Long-running per-user daemon listening on a Unix socket
 | `pty.write` | `{id, data}` | `{ok:true}` — writes raw input to the PTY |
 | `pty.resize` | `{id, cols, rows}` | `{ok:true}` — resizes the PTY (TIOCSWINSZ) |
 | `pty.close` | `{id}` | `{ok:true}` — closes the PTY session and terminates the shell |
-| `presets.list` | — | `PresetDefinition[]` — 7 профилей с `traits` для сравнения (securityHardened/dataProtection/compatibility/encrypted/confidential), `requiresPassword` и `patch` |
-| `boxes.applyPreset` | `{name, preset, password?}` | `BoxConfig` — применяет patch (включая filesystem/encryption), сохраняет `preset`; если пресет включает шифрованный контейнер и он ещё не инициализирован, требует `password` и вызывает `initContainer` |
+| `presets.list` | — | `PresetDefinition[]` — 8 профилей с `traits` для сравнения (securityHardened/dataProtection/compatibility/virtualization/encrypted/confidential), `requiresPassword` и `patch` |
+| `boxes.applyPreset` | `{name, preset, password?}` | `BoxConfig` — применяет patch (включая filesystem/isolation/encryption), сохраняет `preset`; если пресет включает шифрованный контейнер и он ещё не инициализирован, требует `password` и вызывает `initContainer` |
 | `addons.list` | — | `AddonInfo[]` — built-in + user addons from `<configDir>/addons/*.json` |
 | `addons.apply` | `{box, addon}` | `BoxConfig` — merges addon patch into box config |
 | `privileged.status` | — | `{available, helper, helperStatus, netHelper, polkitPolicy, capabilities, message}` |
@@ -228,20 +228,23 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   command, executable path or basename) across boxes sorted by name and calls `boxes.spawn` on the
   first match.
 - Presets (`PRESETS`, `PRESET_TRAIT_COLUMNS`, `PRESET_ALIASES`, `resolvePresetName`, `applyPreset`
-  in `packages/shared`): 7 профилей с матрицей сравнения — `hardened` (Security Hardened + Data
+  in `packages/shared`): 8 профилей с матрицей сравнения — `hardened` (Security Hardened + Data
   Protection), `security-only`, `private` (Data Protection), `headless` (baseline), `private-compat`
-  (Data + Compatibility), `compat` (Compatibility), `vault` (Compatibility + Encrypted +
-  Confidential, `requiresPassword: true`). `compat-firefox` удалён. Старые имена (`security`,
+  (Data + Compatibility), `compat` (Compatibility), `virtual` (Virtualization: `isolation.backend =
+  "microvm"`, headless, isolated network), `vault` (Compatibility + Encrypted + Confidential,
+  `requiresPassword: true`). `compat-firefox` удалён. Старые имена (`security`,
   `privacy`, `compat-chromium`, `compat-headless`, `privacy-compat`) — deprecated-алиасы,
   `resolvePresetName`/`applyPreset` преобразуют их в канонические имена; CLI печатает warning.
-  У каждого пресета есть `traits: {securityHardened, dataProtection, compatibility, encrypted,
-  confidential}`. `applyPreset` deep-merges gui/security/privacy/network/filesystem/encryption
-  patches and sets canonical `config.preset`; server `boxes.applyPreset` calls `updateBox` (and
-  `initContainer` when a password-protected preset enables encryption); CLI `--preset` uses the RPC
-  (update applies preset first, then explicit flags), CLI `presets [--json]` prints the comparison
-  matrix and alias list; TUI `Preset` row applies the same patch to form signals (including
-  encryption/filesystem) without storing a preset name, resolves legacy `config.preset` aliases on
-  edit, and key `p` opens the comparison modal (Esc/q close, y copy).
+  У каждого пресета есть `traits: {securityHardened, dataProtection, compatibility, virtualization,
+  encrypted, confidential}`. `applyPreset` deep-merges gui/security/privacy/network/filesystem/
+  isolation/encryption patches and sets canonical `config.preset`; server `boxes.applyPreset` calls
+  `updateBox` (and `initContainer` when a password-protected preset enables encryption); CLI
+  `update --preset` applies preset first, then explicit flags override fields, while `create --preset`
+  applies the preset in the daemon after input fields (preset overrides patched fields); CLI
+  `presets [--json]` prints the comparison matrix and alias list; TUI `Preset` row applies the same
+  patch to form signals (including isolation/encryption/filesystem) without storing a preset name,
+  resolves legacy `config.preset` aliases on edit, and key `p` opens the comparison modal
+  (Esc/q close, y copy).
 - Addons (`packages/daemon/src/addons.ts`): built-in manifests plus user JSON from
   `<configDir>/addons/*.json` (`name`, `description`, `patch`); `applyAddon` unions
   programs/triggers arrays and merges gui/security/privacy/network/env/audit/trace through
@@ -382,8 +385,8 @@ modes/changes/commit/data paths/RAM disk/encrypted container/snapshots/`.box`/ar
 erase; isolated and managed network/nftables/DNS/TCP+UDP port forwarding/static IP-MAC/proxy
 env/transparent fail-closed/real IPv6 transparent proxy (IPv6 proxy endpoint + IPv6 CONNECT)/
 SOCKS5 UDP; desktop (nested Wayland, filtered D-Bus + secrets deny, protect, pulse-only,
-clipboard, X11/GPU off); triggers/programs/force rules/presets (7 профилей, traits для сравнения
-профилей; `vault` requires password) /addons; microVM (QEMU/KVM
+clipboard, X11/GPU off); triggers/programs/force rules/presets (8 профилей, traits для сравнения
+профилей включая Virtualization; `virtual` → microVM; `vault` requires password) /addons; microVM (QEMU/KVM
 separate kernel + disk) and privileged helpers. Output is PEAS-style colored sections with `[isolated]`,
 `[Not isolated]`, `[skipped]` per check plus `где:`/`как:` lines and a summary; `--json`,
 `--quick`, `--no-color`, `--keep`, `--workdir` are supported. The temporary daemon and boxes
@@ -412,7 +415,7 @@ returns `write`/`resize`/`close` methods while delivering snapshot/data/exit eve
 
 ### CLI (packages/cli)
 
-`sandbox list|create|info|update|start|stop|logs|exec|network|changes|commit|connections|filegraph|trace|snapshots|snapshot|container|erase|export|import|archive|presets|addons|addon|privileged|microvm|launch|rm|tui` (global `--portable <dir>`). `presets` печатает таблицу сравнения профилей (Security Hardened / Data Protection / Compatibility / Encrypted / Confidential) и список deprecated-алиасов, `presets --json` — те же данные с `traits`.
+`sandbox list|create|info|update|start|stop|logs|exec|network|changes|commit|connections|filegraph|trace|snapshots|snapshot|container|erase|export|import|archive|presets|addons|addon|privileged|microvm|launch|rm|tui` (global `--portable <dir>`). `presets` печатает таблицу сравнения профилей (Security Hardened / Data Protection / Compatibility / Virtualization / Encrypted / Confidential) и список deprecated-алиасов, `presets --json` — те же данные с `traits`.
 `create`/`update` accept `--net-backend auto|pasta|slirp4netns|veth`, `--mask-secrets`,
 `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` (and `--no-*`),
 `--encrypt/--no-encrypt`, `--password`, `--encrypt-snapshots/--no-encrypt-snapshots`,
@@ -440,7 +443,7 @@ Screens:
   table/graph in files/net, `Shift+↑`/`Shift+↓`/`PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll
   the active tab, `Shift+C` commits files, `y` copies active tab
 - `p`: preset comparison modal (comparison matrix: Security Hardened / Data Protection /
-  Compatibility / Encrypted / Confidential; Esc/q close, `y` copies the table). `?` help also lists it.
+  Compatibility / Virtualization / Encrypted / Confidential; Esc/q close, `y` copies the table). `?` help also lists it.
 - `n`: new sandbox form — compact hierarchical menu with row window scrolling: basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, filesystem, `Preset`) plus collapsed groups with summaries: `Network` (mode/backend/proxy/DNS enabled+mode+lists/servers/rules/ports/static IP+MAC/incoming), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter + allow/deny lists, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, drop caps, Landlock + mode/allow/deny/access/net/connect/bind ports), `Privacy` (mask secrets, mask paths, anti-fingerprint master + per-part machine-id/passwd/MAC/IP), `Triggers` (init/start/stop/exit/recovery host commands separated by ` ;; ` + timeout ms), `Programs` (force/start rules), `Privileged` (enabled/UID/GID), `Isolation` (backend namespace/microvm, vCPUs, memory MB, disk MB, kernel), `Limits` (memory, PIDs, CPU, process memory, memory high, swap max, CPU/IO weight, IO max, cpuset CPUs/mems), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
 - `e`: edit sandbox settings — same groups plus hostname/work dir and encrypted-container toggles (encrypt enable/disable with password prompt + container init, auto-lock, encrypt snapshots); all groups start collapsed with live summaries.
 - `Ctrl+F` (main/new/edit): search modal. In main it filters boxes by name/description/status/config and Enter selects the box; in new/edit it searches all setting labels/groups/current values across collapsed groups, Enter expands ancestor groups and focuses the matching field.

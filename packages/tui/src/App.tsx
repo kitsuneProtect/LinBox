@@ -1799,6 +1799,16 @@ Esc clears the selection.
       if (patch.network.proxy !== undefined) setFProxy(patch.network.proxy ?? "");
       if (patch.network.proxyMode !== undefined) setFProxyMode(patch.network.proxyMode);
     }
+    if (patch.isolation) {
+      if (patch.isolation.backend !== undefined) setFIsolationBackend(patch.isolation.backend);
+      const vm = patch.isolation.microvm;
+      if (vm) {
+        if (vm.vcpus !== undefined) setFVmCpus(String(vm.vcpus));
+        if (vm.memoryMb !== undefined) setFVmMemory(String(vm.memoryMb));
+        if (vm.diskMb !== undefined) setFVmDisk(String(vm.diskMb));
+        if (vm.kernel !== undefined) setFVmKernel(vm.kernel ?? "");
+      }
+    }
     if (patch.filesystem?.mode !== undefined) setFMode(patch.filesystem.mode);
     if (patch.encryption) {
       if (patch.encryption.enabled !== undefined) setFEncrypt(patch.encryption.enabled);
@@ -1880,6 +1890,16 @@ Esc clears the selection.
       }
       if (patch.network.proxy !== undefined) setEProxy(patch.network.proxy ?? "");
       if (patch.network.proxyMode !== undefined) setEProxyMode(patch.network.proxyMode);
+    }
+    if (patch.isolation) {
+      if (patch.isolation.backend !== undefined) setEIsolationBackend(patch.isolation.backend);
+      const vm = patch.isolation.microvm;
+      if (vm) {
+        if (vm.vcpus !== undefined) setEVmCpus(String(vm.vcpus));
+        if (vm.memoryMb !== undefined) setEVmMemory(String(vm.memoryMb));
+        if (vm.diskMb !== undefined) setEVmDisk(String(vm.diskMb));
+        if (vm.kernel !== undefined) setEVmKernel(vm.kernel ?? "");
+      }
     }
     if (patch.filesystem?.mode !== undefined) setEMode(patch.filesystem.mode);
     if (patch.encryption) {
@@ -3722,7 +3742,8 @@ Esc clears the selection.
       );
     }
     lines.push("");
-    lines.push("SECURITY=strict hardening · DATA=mask/anti-fp · COMPAT=full GUI · ENCRYPTED=container · CONFID=encrypted vault");
+    lines.push("SECURITY=strict hardening · DATA=mask/anti-fp · COMPAT=full GUI · VIRTUAL=microVM");
+    lines.push("ENCRYPTED=container · CONFID=encrypted vault");
     lines.push("");
     lines.push("Presets:");
     for (const p of PRESETS) {

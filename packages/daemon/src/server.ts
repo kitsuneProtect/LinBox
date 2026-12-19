@@ -225,6 +225,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
         privacy: next.privacy,
         network: next.network,
         filesystem: next.filesystem,
+        isolation: next.isolation,
         encryption: next.encryption,
         audit: next.audit,
         trace: next.trace,

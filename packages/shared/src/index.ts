@@ -368,6 +368,7 @@ export interface PresetPatch {
   privacy?: PrivacyInput;
   network?: Partial<NetworkConfig>;
   filesystem?: Partial<FilesystemConfig>;
+  isolation?: IsolationInput;
   encryption?: Partial<EncryptionConfig>;
   audit?: boolean;
   trace?: boolean;
@@ -377,6 +378,7 @@ export interface PresetTraits {
   securityHardened: boolean;
   dataProtection: boolean;
   compatibility: boolean;
+  virtualization: boolean;
   encrypted: boolean;
   confidential: boolean;
 }
@@ -385,6 +387,7 @@ export const PRESET_TRAIT_COLUMNS: ReadonlyArray<{ key: keyof PresetTraits; labe
   { key: "securityHardened", label: "Security Hardened", short: "SECURITY" },
   { key: "dataProtection", label: "Data Protection", short: "DATA" },
   { key: "compatibility", label: "Compatibility", short: "COMPAT" },
+  { key: "virtualization", label: "Virtualization", short: "VIRTUAL" },
   { key: "encrypted", label: "Encrypted", short: "ENCRYPTED" },
   { key: "confidential", label: "Confidential", short: "CONFIDENTIAL" },
 ];
@@ -1045,6 +1048,7 @@ export const PRESETS: PresetDefinition[] = [
       securityHardened: true,
       dataProtection: true,
       compatibility: false,
+      virtualization: false,
       encrypted: false,
       confidential: false,
     },
@@ -1085,6 +1089,7 @@ export const PRESETS: PresetDefinition[] = [
       securityHardened: true,
       dataProtection: false,
       compatibility: false,
+      virtualization: false,
       encrypted: false,
       confidential: false,
     },
@@ -1137,6 +1142,7 @@ export const PRESETS: PresetDefinition[] = [
       securityHardened: false,
       dataProtection: true,
       compatibility: false,
+      virtualization: false,
       encrypted: false,
       confidential: false,
     },
@@ -1177,6 +1183,7 @@ export const PRESETS: PresetDefinition[] = [
       securityHardened: false,
       dataProtection: false,
       compatibility: false,
+      virtualization: false,
       encrypted: false,
       confidential: false,
     },
@@ -1218,6 +1225,7 @@ export const PRESETS: PresetDefinition[] = [
       securityHardened: false,
       dataProtection: true,
       compatibility: true,
+      virtualization: false,
       encrypted: false,
       confidential: false,
     },
@@ -1258,6 +1266,7 @@ export const PRESETS: PresetDefinition[] = [
       securityHardened: false,
       dataProtection: false,
       compatibility: true,
+      virtualization: false,
       encrypted: false,
       confidential: false,
     },
@@ -1291,6 +1300,56 @@ export const PRESETS: PresetDefinition[] = [
     },
   },
   {
+    name: "virtual",
+    label: "Virtual",
+    description:
+      "KVM microVM backend (QEMU -M microvm): separate guest kernel, ext4 disk, headless, isolated network",
+    traits: {
+      securityHardened: false,
+      dataProtection: false,
+      compatibility: false,
+      virtualization: true,
+      encrypted: false,
+      confidential: false,
+    },
+    patch: {
+      filesystem: { mode: "overlay" },
+      isolation: { backend: "microvm" },
+      security: {
+        seccomp: true,
+        seccompMode: "deny",
+        disableUserns: false,
+        dropCaps: true,
+        landlock: { enabled: false },
+      },
+      privacy: {
+        maskSecrets: false,
+        maskPaths: [],
+        antiFingerprint: false,
+        fingerprint: { machineId: false, passwd: false, mac: false, ip: false },
+      },
+      gui: {
+        enabled: false,
+        wayland: false,
+        x11: false,
+        audio: false,
+        gpu: false,
+        dbus: false,
+        dbusFilter: true,
+        nestedWayland: false,
+        clipboard: "host",
+        audioPolicy: "full",
+        protect: false,
+      },
+      network: {
+        mode: "isolated",
+        enabled: false,
+        proxy: undefined,
+        proxyMode: "off",
+      },
+    },
+  },
+  {
     name: "vault",
     label: "Confidential Vault",
     description:
@@ -1299,6 +1358,7 @@ export const PRESETS: PresetDefinition[] = [
       securityHardened: false,
       dataProtection: false,
       compatibility: true,
+      virtualization: false,
       encrypted: true,
       confidential: true,
     },
@@ -1390,6 +1450,13 @@ export function applyPreset(config: BoxConfig, name: string): BoxConfig {
           tmpfs: [...(patch.filesystem.tmpfs ?? config.filesystem.tmpfs)],
         }
       : config.filesystem,
+    isolation: patch.isolation
+      ? normalizeIsolationConfig({
+          ...config.isolation,
+          ...patch.isolation,
+          microvm: { ...config.isolation.microvm, ...(patch.isolation.microvm ?? {}) },
+        })
+      : config.isolation,
     encryption: patch.encryption
       ? normalizeEncryptionConfig({ ...config.encryption, ...patch.encryption })
       : config.encryption,
