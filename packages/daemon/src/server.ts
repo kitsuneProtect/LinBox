@@ -211,15 +211,29 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     case "boxes.applyPreset": {
       const box = getBox(params?.name);
       const next = applyPreset(box.config, String(params?.preset ?? ""));
-      return updateBox(box.config.name, {
+      const password = params?.password !== undefined ? String(params.password) : undefined;
+      const currentContainer = containerStatus(box.config.name, box.config);
+      if (next.encryption.enabled && !currentContainer.initialized && !password) {
+        throw new RpcError(
+          "PASSWORD_REQUIRED",
+          `Preset "${next.preset}" enables the encrypted container; provide a password (CLI: --password / SANDBOX_CONTAINER_PASSWORD)`,
+        );
+      }
+      const updated = updateBox(box.config.name, {
         gui: next.gui,
         security: next.security,
         privacy: next.privacy,
         network: next.network,
+        filesystem: next.filesystem,
+        encryption: next.encryption,
         audit: next.audit,
         trace: next.trace,
         preset: next.preset,
       });
+      if (updated.encryption.enabled && !currentContainer.initialized && password) {
+        initContainer(updated.name, password, updated);
+      }
+      return updated;
     }
     case "addons.list":
       return listAddons();

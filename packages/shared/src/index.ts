@@ -367,14 +367,36 @@ export interface PresetPatch {
   security?: SecurityInput;
   privacy?: PrivacyInput;
   network?: Partial<NetworkConfig>;
+  filesystem?: Partial<FilesystemConfig>;
+  encryption?: Partial<EncryptionConfig>;
   audit?: boolean;
   trace?: boolean;
 }
+
+export interface PresetTraits {
+  securityHardened: boolean;
+  dataProtection: boolean;
+  compatibility: boolean;
+  encrypted: boolean;
+  confidential: boolean;
+}
+
+export const PRESET_TRAIT_COLUMNS: ReadonlyArray<{ key: keyof PresetTraits; label: string; short: string }> = [
+  { key: "securityHardened", label: "Security Hardened", short: "SECURITY" },
+  { key: "dataProtection", label: "Data Protection", short: "DATA" },
+  { key: "compatibility", label: "Compatibility", short: "COMPAT" },
+  { key: "encrypted", label: "Encrypted", short: "ENCRYPTED" },
+  { key: "confidential", label: "Confidential", short: "CONFIDENTIAL" },
+];
 
 export interface PresetDefinition {
   name: string;
   label: string;
   description: string;
+  /** Comparison matrix columns. */
+  traits: PresetTraits;
+  /** Preset enables the encrypted container and therefore needs a password. */
+  requiresPassword?: boolean;
   patch: PresetPatch;
 }
 
@@ -1015,36 +1037,109 @@ export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
 
 export const PRESETS: PresetDefinition[] = [
   {
-    name: "compat-chromium",
-    label: "Chromium / Electron",
-    description: "Compat seccomp, GPU + Wayland/X11/audio/D-Bus, filtered D-Bus, no strict userns",
+    name: "hardened",
+    label: "Security Hardened",
+    description:
+      "Strict userns + seccomp allowlist + Landlock, privacy masking/fingerprinting, desktop protection (nested Wayland, private clipboard, pulse-only, filtered D-Bus)",
+    traits: {
+      securityHardened: true,
+      dataProtection: true,
+      compatibility: false,
+      encrypted: false,
+      confidential: false,
+    },
     patch: {
       security: {
         seccomp: true,
-        seccompMode: "deny",
-        disableUserns: false,
+        seccompMode: "allowlist",
+        disableUserns: true,
         dropCaps: true,
-        landlock: { enabled: false },
+        landlock: { enabled: true, mode: "denylist", deny: ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"] },
+      },
+      privacy: {
+        maskSecrets: true,
+        maskPaths: [],
+        antiFingerprint: true,
+        fingerprint: { machineId: true, passwd: true, mac: true, ip: true },
       },
       gui: {
         enabled: true,
         wayland: true,
-        x11: true,
+        x11: false,
         audio: true,
         gpu: true,
         dbus: true,
         dbusFilter: true,
+        nestedWayland: true,
+        clipboard: "private",
+        audioPolicy: "pulse",
+        protect: true,
+      },
+    },
+  },
+  {
+    name: "security-only",
+    label: "Security Only",
+    description: "Strict userns + seccomp allowlist + Landlock, GUI off, isolated network; без маскировки данных",
+    traits: {
+      securityHardened: true,
+      dataProtection: false,
+      compatibility: false,
+      encrypted: false,
+      confidential: false,
+    },
+    patch: {
+      security: {
+        seccomp: true,
+        seccompMode: "allowlist",
+        disableUserns: true,
+        dropCaps: true,
+        landlock: {
+          enabled: true,
+          mode: "denylist",
+          allow: [],
+          deny: ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"],
+          access: "full",
+          network: { enabled: false, connectPorts: [], bindPorts: [] },
+        },
+      },
+      privacy: {
+        maskSecrets: false,
+        maskPaths: [],
+        antiFingerprint: false,
+        fingerprint: { machineId: false, passwd: false, mac: false, ip: false },
+      },
+      gui: {
+        enabled: false,
+        wayland: false,
+        x11: false,
+        audio: false,
+        gpu: false,
+        dbus: false,
         nestedWayland: false,
         clipboard: "host",
         audioPolicy: "full",
         protect: false,
       },
+      network: {
+        mode: "isolated",
+        enabled: false,
+        proxy: undefined,
+        proxyMode: "off",
+      },
     },
   },
   {
-    name: "compat-firefox",
-    label: "Firefox",
-    description: "Compat seccomp, GPU + Wayland/X11/audio/D-Bus, filtered D-Bus",
+    name: "private",
+    label: "Data Protection",
+    description: "Mask secrets, anti-fingerprinting, nested Wayland, private clipboard, filtered D-Bus, pulse-only audio",
+    traits: {
+      securityHardened: false,
+      dataProtection: true,
+      compatibility: false,
+      encrypted: false,
+      confidential: false,
+    },
     patch: {
       security: {
         seccomp: true,
@@ -1052,26 +1147,39 @@ export const PRESETS: PresetDefinition[] = [
         disableUserns: false,
         dropCaps: true,
         landlock: { enabled: false },
+      },
+      privacy: {
+        maskSecrets: true,
+        maskPaths: [],
+        antiFingerprint: true,
+        fingerprint: { machineId: true, passwd: true, mac: true, ip: true },
       },
       gui: {
         enabled: true,
         wayland: true,
-        x11: true,
+        x11: false,
         audio: true,
         gpu: true,
         dbus: true,
         dbusFilter: true,
-        nestedWayland: false,
-        clipboard: "host",
-        audioPolicy: "full",
-        protect: false,
+        nestedWayland: true,
+        clipboard: "private",
+        audioPolicy: "pulse",
+        protect: true,
       },
     },
   },
   {
-    name: "compat-headless",
-    label: "Headless",
-    description: "Compat seccomp, GUI disabled, isolated network",
+    name: "headless",
+    label: "Headless (Baseline)",
+    description: "Compat seccomp, GUI disabled, isolated network; без дополнительных защит",
+    traits: {
+      securityHardened: false,
+      dataProtection: false,
+      compatibility: false,
+      encrypted: false,
+      confidential: false,
+    },
     patch: {
       security: {
         seccomp: true,
@@ -1079,6 +1187,12 @@ export const PRESETS: PresetDefinition[] = [
         disableUserns: false,
         dropCaps: true,
         landlock: { enabled: false },
+      },
+      privacy: {
+        maskSecrets: false,
+        maskPaths: [],
+        antiFingerprint: false,
+        fingerprint: { machineId: false, passwd: false, mac: false, ip: false },
       },
       gui: {
         enabled: false,
@@ -1097,75 +1211,156 @@ export const PRESETS: PresetDefinition[] = [
     },
   },
   {
-    name: "privacy",
-    label: "Privacy",
-    description: "Mask secrets, anti-fingerprinting, nested Wayland, private clipboard, filtered D-Bus, pulse-only audio",
+    name: "private-compat",
+    label: "Data + Compatibility",
+    description: "Mask secrets, anti-fingerprinting, filtered D-Bus with full GUI (Wayland/X11/audio/GPU, host clipboard)",
+    traits: {
+      securityHardened: false,
+      dataProtection: true,
+      compatibility: true,
+      encrypted: false,
+      confidential: false,
+    },
     patch: {
+      security: {
+        seccomp: true,
+        seccompMode: "deny",
+        disableUserns: false,
+        dropCaps: true,
+        landlock: { enabled: false },
+      },
       privacy: {
         maskSecrets: true,
+        maskPaths: [],
         antiFingerprint: true,
         fingerprint: { machineId: true, passwd: true, mac: true, ip: true },
       },
       gui: {
         enabled: true,
         wayland: true,
-        x11: false,
+        x11: true,
         audio: true,
         gpu: true,
         dbus: true,
         dbusFilter: true,
-        nestedWayland: true,
-        clipboard: "private",
-        audioPolicy: "pulse",
-        protect: true,
+        nestedWayland: false,
+        clipboard: "host",
+        audioPolicy: "full",
+        protect: false,
       },
     },
   },
   {
-    name: "security",
-    label: "Security",
-    description: "Strict userns + seccomp allowlist + Landlock, privacy masking/fingerprinting, desktop protection",
+    name: "compat",
+    label: "Compatibility",
+    description: "Compat seccomp, GPU + Wayland/X11/audio/D-Bus, filtered D-Bus, no strict userns (Chromium/Electron and desktop apps)",
+    traits: {
+      securityHardened: false,
+      dataProtection: false,
+      compatibility: true,
+      encrypted: false,
+      confidential: false,
+    },
     patch: {
       security: {
         seccomp: true,
-        seccompMode: "allowlist",
-        disableUserns: true,
+        seccompMode: "deny",
+        disableUserns: false,
         dropCaps: true,
-        landlock: { enabled: true, mode: "denylist", deny: ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"] },
+        landlock: { enabled: false },
       },
       privacy: {
-        maskSecrets: true,
-        antiFingerprint: true,
-        fingerprint: { machineId: true, passwd: true, mac: true, ip: true },
+        maskSecrets: false,
+        maskPaths: [],
+        antiFingerprint: false,
+        fingerprint: { machineId: false, passwd: false, mac: false, ip: false },
       },
       gui: {
         enabled: true,
         wayland: true,
-        x11: false,
+        x11: true,
         audio: true,
         gpu: true,
         dbus: true,
         dbusFilter: true,
-        nestedWayland: true,
-        clipboard: "private",
-        audioPolicy: "pulse",
-        protect: true,
+        nestedWayland: false,
+        clipboard: "host",
+        audioPolicy: "full",
+        protect: false,
       },
+    },
+  },
+  {
+    name: "vault",
+    label: "Confidential Vault",
+    description:
+      "Compatibility GUI + encrypted container (AES-256-GCM/scrypt), auto-lock and encrypted snapshots; requires password",
+    traits: {
+      securityHardened: false,
+      dataProtection: false,
+      compatibility: true,
+      encrypted: true,
+      confidential: true,
+    },
+    requiresPassword: true,
+    patch: {
+      filesystem: { mode: "overlay" },
+      security: {
+        seccomp: true,
+        seccompMode: "deny",
+        disableUserns: false,
+        dropCaps: true,
+        landlock: { enabled: false },
+      },
+      privacy: {
+        maskSecrets: false,
+        maskPaths: [],
+        antiFingerprint: false,
+        fingerprint: { machineId: false, passwd: false, mac: false, ip: false },
+      },
+      gui: {
+        enabled: true,
+        wayland: true,
+        x11: true,
+        audio: true,
+        gpu: true,
+        dbus: true,
+        dbusFilter: true,
+        nestedWayland: false,
+        clipboard: "host",
+        audioPolicy: "full",
+        protect: false,
+      },
+      encryption: { enabled: true, autoLock: true, encryptSnapshots: true },
     },
   },
 ];
 
+export const PRESET_ALIASES: Readonly<Record<string, string>> = {
+  security: "hardened",
+  privacy: "private",
+  "compat-chromium": "compat",
+  "compat-headless": "headless",
+  "privacy-compat": "private-compat",
+};
+
+export function resolvePresetName(name: string): string {
+  const trimmed = name.trim();
+  return PRESET_ALIASES[trimmed] ?? trimmed;
+}
+
 export const PRESET_NAMES = ["none", ...PRESETS.map((p) => p.name)] as const;
 
 export function applyPreset(config: BoxConfig, name: string): BoxConfig {
-  const preset = PRESETS.find((p) => p.name === name);
+  const resolvedName = resolvePresetName(name);
+  const preset = PRESETS.find((p) => p.name === resolvedName);
   if (!preset) {
     throw new Error(`Unknown preset "${name}" (available: ${PRESETS.map((p) => p.name).join(", ")})`);
   }
   const patch = preset.patch;
   return normalizeBoxConfig({
     ...config,
-    preset: name,
+    preset: resolvedName,
     gui: normalizeGuiConfig({ ...config.gui, ...(patch.gui ?? {}) }),
     security: normalizeSecurityConfig({
       ...config.security,
@@ -1185,6 +1380,19 @@ export function applyPreset(config: BoxConfig, name: string): BoxConfig {
       fingerprint: { ...config.privacy.fingerprint, ...(patch.privacy?.fingerprint ?? {}) },
     }),
     network: patch.network ? normalizeNetworkConfig({ ...config.network, ...patch.network }) : config.network,
+    filesystem: patch.filesystem
+      ? {
+          ...config.filesystem,
+          ...patch.filesystem,
+          overlayPaths: [...(patch.filesystem.overlayPaths ?? config.filesystem.overlayPaths)],
+          rwPaths: [...(patch.filesystem.rwPaths ?? config.filesystem.rwPaths)],
+          roPaths: [...(patch.filesystem.roPaths ?? config.filesystem.roPaths)],
+          tmpfs: [...(patch.filesystem.tmpfs ?? config.filesystem.tmpfs)],
+        }
+      : config.filesystem,
+    encryption: patch.encryption
+      ? normalizeEncryptionConfig({ ...config.encryption, ...patch.encryption })
+      : config.encryption,
     audit: patch.audit !== undefined ? patch.audit : config.audit,
     trace: patch.trace !== undefined ? patch.trace : config.trace,
   });

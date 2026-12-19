@@ -1,4 +1,4 @@
-// OpenCode-inspired dark palette
+// Dark terminal palette
 export const theme = {
   bg: "#0d0d0d",
   panel: "#141414",

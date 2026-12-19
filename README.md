@@ -1,6 +1,6 @@
 # Sandbox
 
-> **Linux-native менеджер изолированных песочниц** с TUI в стиле OpenCode, CLI, JSON-RPC демоном, сетевым firewall, шифрованными контейнерами, снапшотами и автономным тестером безопасности.
+> **Linux-native менеджер изолированных песочниц** с TUI (OpenTUI + SolidJS), CLI, JSON-RPC демоном, сетевым firewall, шифрованными контейнерами, снапшотами и автономным тестером безопасности.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -61,9 +61,9 @@
 | **Лимиты** | cgroup v2: memory, high, swap, pids, cpu, cpu.weight, io.weight, io.max, cpuset; `RLIMIT_AS` на процесс |
 | **Шифрование** | встроенный AES-256-GCM/scrypt контейнер (upper → `data.enc`), auto-lock, backup master key, шифрованные снапшоты |
 | **Снапшоты и образы** | full, incremental, native btrfs/zfs, encrypted; selective recovery; `.box` (plain/encrypted), tar/tar.gz/tar.xz/7z |
-| **Автоматизация** | триггеры жизненного цикла, `programs.start`, force-правила + `sandbox launch`, пресеты, аддоны |
+| **Автоматизация** | триггеры жизненного цикла, `programs.start`, force-правила + `sandbox launch`, пресеты со сравнением профилей, аддоны |
 | **Kernel boundary** | опциональный KVM microVM (QEMU `-M microvm`) со своим гостевым ядром и ext4-диском |
-| **Интерфейс** | OpenCode-style TUI (SolidJS/OpenTUI), CLI, JSON-RPC, event stream, встроенный PTY-терминал |
+| **Интерфейс** | TUI (SolidJS/OpenTUI), CLI, JSON-RPC, event stream, встроенный PTY-терминал |
 | **Аудит** | автономный `./sandbox-audit` (PEAS-style): проверяет защиты реальными пробами, показывает `isolated` / `Not isolated` / `skipped`, `где` и `как` |
 
 ---
@@ -275,6 +275,7 @@ stat -fc %T /sys/fs/cgroup    # должно быть cgroup2fs
 | `g` | переключить таблицу ↔ граф в `files` / `net` |
 | `Shift+C` | commit изменённых файлов на хост (вкладка `files`) |
 | `y` | копировать активную вкладку / выделение / последнюю ошибку |
+| `p` | сравнение пресетов (Security / Data / Compat / Encrypted / Confidential; `y` копирует таблицу) |
 | `?` | справка |
 | `q` | выход |
 | `Shift+↑/↓`, `PgUp/PgDn`, `Home/End`, колесо | прокрутка панели |
@@ -464,9 +465,11 @@ $CLI create hooked --no-gui \
 
 $CLI create work --force-programs "firefox,code" --start-programs "xterm"
 $CLI launch -- firefox --new-window      # найдёт force-правило и запустит в work
-$CLI presets
-$CLI create private --preset privacy
-$CLI update private --preset security --x11
+$CLI presets                               # таблица сравнения пресетов (профили)
+$CLI presets --json                        # те же пресеты с traits для автоматизации
+$CLI create private --preset private
+$CLI update private --preset hardened --x11
+$CLI create vault --preset vault --password 's3cret' --no-gui   # требует пароль
 $CLI addons
 $CLI addon apply demo privacy-hardened
 ```
@@ -953,18 +956,75 @@ BoxConfig
 }
 ```
 
-### Пресеты и аддоны
+### Пресеты (сравнение профилей)
 
-| Пресет | Назначение |
+Пресеты — это готовые профили бокса. Сравнение доступно тремя способами:
+
+- CLI: `sandbox presets` (таблица) или `sandbox presets --json` (машинночитаемые `traits`);
+- TUI: клавиша `p` открывает модалку **Presets — comparison** (Esc/q — закрыть, `y` — копировать);
+- RPC: `presets.list` возвращает `PresetDefinition[]` с полями `traits` и `requiresPassword`.
+
+| Пресет | Label | Security Hardened | Data Protection | Compatibility | Encrypted | Confidential |
+|---|---|:---:|:---:|:---:|:---:|:---:|
+| `hardened` | Security Hardened | ✅ | ✅ | — | — | — |
+| `security-only` | Security Only | ✅ | — | — | — | — |
+| `private` | Data Protection | — | ✅ | — | — | — |
+| `headless` | Headless (Baseline) | — | — | — | — | — |
+| `private-compat` | Data + Compatibility | — | ✅ | ✅ | — | — |
+| `compat` | Compatibility | — | — | ✅ | — | — |
+| `vault` | Confidential Vault | — | — | ✅ | ✅ | ✅ |
+
+Старые имена (`security`, `privacy`, `compat-chromium`, `compat-headless`, `privacy-compat`)
+поддерживаются как **deprecated-алиасы** с предупреждением в CLI и автоматически преобразуются
+в новые (`security → hardened`, `privacy → private`, `compat-chromium → compat`,
+`compat-headless → headless`, `privacy-compat → private-compat`).
+
+Что означают колонки:
+
+| Колонка | Что даёт пресет |
 |---|---|
-| `compat-chromium` | compat seccomp, GUI (Wayland/X11/audio/GPU/D-Bus), фильтруемый D-Bus, без strict userns |
-| `compat-firefox` | совместимый GUI/сетевой профиль для Firefox |
-| `compat-headless` | headless-профиль без GUI |
-| `privacy` | `protect`, nested Wayland, private clipboard, `maskSecrets` |
-| `security` | strict seccomp, allowlist, Landlock, маскировка секретов, anti-fingerprint |
+| **Security Hardened** | strict userns (`--disable-userns`), seccomp allowlist, Landlock, `dropCaps`; у `hardened`/`security-only` |
+| **Data Protection** | `maskSecrets`, `antiFingerprint` (machine-id/passwd/MAC/IP), nested Wayland, `protect`, private clipboard, pulse-only, фильтруемый D-Bus |
+| **Compatibility** | compat seccomp (`unshare`/`chroot`/`ptrace` разрешены), полный GUI (Wayland/X11/audio/GPU/D-Bus), host clipboard и full audio |
+| **Encrypted** | `encryption.enabled=true` — контейнер AES-256-GCM/scrypt; требует `--password` / `SANDBOX_CONTAINER_PASSWORD` (в TUI — запрос пароля) |
+| **Confidential** | `vault`: шифрованный контейнер + `autoLock` + `encryptSnapshots` (шифрованные снапшоты) |
 
-`update --preset X` сначала применяет пресет, затем явные флаги переопределяют поля.
-Встроенные аддоны: `gpu-dev`, `browser-compat`, `privacy-hardened`, `tracing`. Пользовательские
+Описания профилей:
+
+- **`hardened`** — максимум защиты и приватности: strict seccomp allowlist + Landlock + маскировка
+  секретов + anti-fingerprinting + nested Wayland/protect/private clipboard/pulse-only/D-Bus filter.
+- **`security-only`** — только security hardening: strict seccomp allowlist + Landlock, GUI выключен,
+  сеть isolated; без маскировки данных и anti-fingerprinting.
+- **`private`** — только защита данных: `maskSecrets`, anti-fingerprint, nested Wayland, `protect`,
+  private clipboard, pulse-only, фильтруемый D-Bus; seccomp compat, Landlock выключен.
+- **`headless`** — базовый headless-профиль: compat seccomp, GUI выключен, сеть isolated,
+  без дополнительных защит.
+- **`private-compat`** — защита данных + совместимость: маскировка секретов и anti-fingerprint,
+  фильтруемый D-Bus, но полный GUI (Wayland/X11/audio/GPU, host clipboard, full audio).
+- **`compat`** — совместимость: compat seccomp, полный GUI, фильтруемый D-Bus, без strict userns
+  (Chromium/Electron и обычные desktop-приложения).
+- **`vault`** — конфиденциальный сейф: совместимый GUI + шифрованный контейнер (AES-256-GCM/scrypt),
+  `autoLock` и шифрованные снапшоты. При создании/применении к нешифрованному боксу требует пароль
+  (`--password`, `SANDBOX_CONTAINER_PASSWORD`, либо запрос в TUI); контейнер инициализируется сразу.
+
+```sh
+$CLI presets
+$CLI presets --json
+$CLI create hardened --preset hardened
+$CLI create secure-headless --preset security-only --no-gui
+$CLI create private --preset private
+$CLI create compat --preset private-compat
+$CLI create work --preset compat
+$CLI create vault --preset vault --password 's3cret'
+$CLI update work --preset hardened --x11
+$CLI update legacy --preset privacy                  # старый алиас → private (warning)
+```
+
+`update --preset X` сначала применяет пресет, затем явные флаги переопределяют поля. Пресет
+`vault` при применении к уже зашифрованному инициализированному боксу пароль не требует; при
+применении к нешифрованному — требует и инициализирует контейнер.
+
+**Аддоны:** встроенные `gpu-dev`, `browser-compat`, `privacy-hardened`, `tracing`. Пользовательские
 аддоны — `<configDir>/addons/<name>.json` с `{ "name", "description", "patch": { ... } }`;
 `addon apply <box> <addon>` мержит патч (массивы programs/triggers объединяются).
 
@@ -1229,7 +1289,7 @@ SANDBOX_HOME=/media/usb/sbx ./sandbox-audit --box mybox   # песочница �
 | Триггеры init/start/stop/exit/recovery | Все 5 событий срабатывают, вывод в `log.txt` |
 | `programs.start` | Команда автозапуска выполняется внутри бокса и пишет файл в overlay |
 | Force rules + `sandbox launch` | `sandbox launch -- echo FORCE_RULE_OK` находит правило и запускает команду в нужном боксе |
-| Пресеты/шаблоны | `presets.list` + `boxes.applyPreset` (`privacy` применяет protect/nested/private/maskSecrets) |
+| Пресеты/шаблоны (сравнение профилей) | `presets.list` + `boxes.applyPreset`: 7 пресетов (`hardened`, `security-only`, `private`, `headless`, `private-compat`, `compat`, `vault`) с матрицей `traits` (Security Hardened / Data Protection / Compatibility / Encrypted / Confidential), старые имена работают как алиасы, `compat-firefox` отсутствует, `vault` помечен `requiresPassword`; алиас `privacy → private` применяет protect/nested/private/maskSecrets |
 | Аддоны | Встроенные + пользовательский JSON-аддон применяют patch (`env`, `gui`, `programs`) |
 
 #### Раздел 6. MicroVM (QEMU/KVM), privileged helpers

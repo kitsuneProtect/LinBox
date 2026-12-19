@@ -2,7 +2,7 @@
   "name": "sandbox",
   "version": "0.1.0",
   "private": true,
-  "description": "Sandbox — Linux-native process isolation manager with an OpenCode-style TUI",
+  "description": "Sandbox — Linux-native process isolation manager with a keyboard-driven TUI",
   "type": "module",
   "workspaces": [
     "packages/*"

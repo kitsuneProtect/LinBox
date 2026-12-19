@@ -10,6 +10,10 @@ import {
   normalizeProgramsConfig,
   normalizeSecurityConfig,
   normalizeTriggersConfig,
+  PRESETS,
+  PRESET_ALIASES,
+  PRESET_TRAIT_COLUMNS,
+  resolvePresetName,
 } from "@sandbox/shared";
 import type {
   BoxConfig,
@@ -34,6 +38,7 @@ import type {
   NetworkRule,
   NetworkStatus,
   PortForward,
+  PresetDefinition,
   PrivacyConfig,
   PrivilegedConfig,
   ProgramsConfig,
@@ -72,7 +77,7 @@ Usage:
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
-                 [--preset compat-chromium|compat-firefox|compat-headless|privacy|security]
+                 [--preset hardened|security-only|private|headless|private-compat|compat|vault]
                  [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]... [--trigger-exit CMD]...
                  [--trigger-recovery CMD]... [--trigger-timeout MS]
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--privileged|--no-privileged]
@@ -134,7 +139,7 @@ Usage:
   sandbox import <file> [--name <new>] [--password <pw>]
   sandbox archive export <name> <file> [--format ...] [--snapshots]
   sandbox archive import <file> [--name <new>] [--password <pw>]
-  sandbox presets
+  sandbox presets [--json]
   sandbox addons
   sandbox addon apply <box> <addon>
   sandbox privileged
@@ -583,6 +588,14 @@ function programMatches(pattern: string, command: string): boolean {
   return re.test(cmd) || re.test(exe) || re.test(base);
 }
 
+function normalizePresetFlag(raw: string): string {
+  const canonical = resolvePresetName(raw);
+  if (canonical !== raw) {
+    console.warn(`Warning: preset "${raw}" is deprecated; use "${canonical}"`);
+  }
+  return canonical;
+}
+
 function passwordFlag(flags: Record<string, string | boolean>, envName: string): string | undefined {
   if (typeof flags["--password"] === "string") return flags["--password"];
   const env = process.env[envName];
@@ -709,6 +722,15 @@ async function main() {
       if (encryption.enabled && !passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD")) {
         throw new Error("--encrypt requires --password or SANDBOX_CONTAINER_PASSWORD");
       }
+      const rawPresetName = typeof flags["--preset"] === "string" && flags["--preset"] !== "none" ? flags["--preset"] : undefined;
+      const presetName = rawPresetName ? normalizePresetFlag(rawPresetName) : undefined;
+      const presetDef = presetName ? PRESETS.find((p) => p.name === presetName) : undefined;
+      if (presetName && !presetDef) {
+        throw new Error(`Unknown preset "${presetName}" (available: ${PRESETS.map((p) => p.name).join(", ")})`);
+      }
+      if (presetDef?.requiresPassword && !passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD")) {
+        throw new Error(`--preset ${presetDef.name} requires --password or SANDBOX_CONTAINER_PASSWORD`);
+      }
       const triggers = applyTriggerFlags(normalizeTriggersConfig({}), flags, repeated);
       const programs = applyProgramFlags(normalizeProgramsConfig({}), flags);
       const privileged = applyPrivilegedFlags(normalizePrivilegedConfig({}), flags);
@@ -752,7 +774,7 @@ async function main() {
         programs,
         privileged,
         isolation,
-        preset: typeof flags["--preset"] === "string" && flags["--preset"] !== "none" ? flags["--preset"] : undefined,
+        preset: presetName,
         containerPassword: passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD"),
         audit: flags["--no-audit"] ? false : flags["--audit"] ? true : undefined,
         trace: flags["--no-trace"] ? false : flags["--trace"] ? true : undefined,
@@ -774,7 +796,16 @@ async function main() {
       let box = await rpcCall<BoxInfo>("boxes.get", { name });
       let presetApplied = false;
       if (typeof flags["--preset"] === "string" && flags["--preset"] !== "none") {
-        await rpcCall("boxes.applyPreset", { name, preset: flags["--preset"] });
+        const presetName = normalizePresetFlag(flags["--preset"]);
+        const presetDef = PRESETS.find((p) => p.name === presetName);
+        if (!presetDef) {
+          throw new Error(`Unknown preset "${presetName}" (available: ${PRESETS.map((p) => p.name).join(", ")})`);
+        }
+        const pw = passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD");
+        if (presetDef.requiresPassword && !box.config.encryption.enabled && !pw) {
+          throw new Error(`--preset ${presetDef.name} requires --password or SANDBOX_CONTAINER_PASSWORD`);
+        }
+        await rpcCall("boxes.applyPreset", { name, preset: presetName, password: pw });
         box = await rpcCall<BoxInfo>("boxes.get", { name });
         presetApplied = true;
       }
@@ -1158,8 +1189,45 @@ async function main() {
       break;
     }
     case "presets": {
-      const list = await rpcCall<Array<{ name: string; label: string; description: string }>>("presets.list");
-      for (const p of list) console.log(`${p.name.padEnd(18)} ${p.label.padEnd(20)} ${p.description}`);
+      const list = await rpcCall<PresetDefinition[]>("presets.list");
+      if (flags["--json"] === true) {
+        console.log(JSON.stringify(list, null, 2));
+        break;
+      }
+      const yesNo = (v: boolean) => (v ? "YES" : "NO");
+      const colWidths = PRESET_TRAIT_COLUMNS.map((c) => Math.max(c.short.length, 5));
+      const nameW = Math.max(16, ...list.map((p) => p.name.length));
+      const labelW = Math.max(20, ...list.map((p) => p.label.length));
+      const header =
+        "  " +
+        "Preset".padEnd(nameW) +
+        "  " +
+        "Label".padEnd(labelW) +
+        "  " +
+        PRESET_TRAIT_COLUMNS.map((c, i) => c.short.padEnd(colWidths[i])).join("  ");
+      console.log("Box preset comparison:\n");
+      console.log(header);
+      console.log("  " + "─".repeat(header.length - 2));
+      for (const p of list) {
+        const row =
+          "  " +
+          p.name.padEnd(nameW) +
+          "  " +
+          p.label.padEnd(labelW) +
+          "  " +
+          PRESET_TRAIT_COLUMNS.map((c, i) => yesNo(Boolean(p.traits?.[c.key])).padEnd(colWidths[i])).join("  ");
+        console.log(row);
+      }
+      console.log("\nDescriptions:");
+      for (const p of list) {
+        console.log(`  ${p.name.padEnd(nameW)}  ${p.description}${p.requiresPassword ? " [requires --password / SANDBOX_CONTAINER_PASSWORD]" : ""}`);
+      }
+      const aliases = Object.entries(PRESET_ALIASES)
+        .map(([from, to]) => `${from} → ${to}`)
+        .join(", ");
+      console.log(`\nAliases (deprecated): ${aliases}`);
+      console.log("Применить: sandbox create <name> --preset <preset>  |  sandbox update <name> --preset <preset>");
+      console.log("JSON: sandbox presets --json");
       break;
     }
     case "addons": {

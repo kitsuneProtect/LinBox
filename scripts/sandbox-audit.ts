@@ -405,7 +405,7 @@ function remediationFor(name: string): Remediation {
   if (n.includes("Force rules"))
     return r("programs.force", `${upd} --force-programs "firefox,code"`, `${upd} --no-programs`, "e → Programs → Force cmds");
   if (n.includes("Пресеты"))
-    return r("preset", `${upd} --preset privacy`, `поля меняются отдельно; --preset none не применяет пресет`, "Preset");
+    return r("preset", `${upd} --preset private`, `поля меняются отдельно; --preset none не применяет пресет`, "Preset");
   if (n.includes("Аддоны"))
     return r("addons", `sandbox addon apply ${box} <addon>`, `изменить соответствующие поля через ${upd}`, "—");
   if (n.includes("Kernel-level isolation") || n.includes("MicroVM") || n.includes("microVM"))
@@ -3476,18 +3476,28 @@ PY`;
     await mkBox("audit_preset", baseBox("audit_preset", { gui: { enabled: true } }));
     await rpc("boxes.applyPreset", { name: "audit_preset", preset: "privacy" });
     const pcfg = (await rpc<any>("boxes.get", { name: "audit_preset" })).config;
+    const expectedPresets = ["hardened", "security-only", "private", "headless", "private-compat", "compat", "vault"];
+    const presetNames = presets.map((p) => p.name);
+    const traitMatrixOk =
+      presets.some((p) => p.name === "hardened" && p.traits?.securityHardened === true && p.traits?.dataProtection === true && p.traits?.compatibility === false) &&
+      presets.some((p) => p.name === "security-only" && p.traits?.securityHardened === true && p.traits?.dataProtection === false) &&
+      presets.some((p) => p.name === "private" && p.traits?.dataProtection === true && p.traits?.compatibility === false) &&
+      presets.some((p) => p.name === "private-compat" && p.traits?.dataProtection === true && p.traits?.compatibility === true) &&
+      presets.some((p) => p.name === "compat" && p.traits?.compatibility === true && p.traits?.securityHardened === false) &&
+      presets.some((p) => p.name === "vault" && p.traits?.encrypted === true && p.traits?.confidential === true && p.requiresPassword === true);
     check(
-      "Пресеты/шаблоны (privacy/security и др.)",
-      presets.length >= 5 &&
-        presets.some((p) => p.name === "security") &&
-        pcfg.preset === "privacy" &&
+      "Пресеты/шаблоны (сравнение профилей)",
+      expectedPresets.every((n) => presetNames.includes(n)) &&
+        traitMatrixOk &&
+        !presets.some((p) => /firefox/i.test(p.name) || /firefox/i.test(p.label ?? "")) &&
+        pcfg.preset === "private" &&
         pcfg.gui.protect === true &&
         pcfg.gui.nestedWayland === true &&
         pcfg.gui.clipboard === "private" &&
         pcfg.privacy.maskSecrets === true,
-      "PRESETS + boxes.applyPreset",
-      `доступно ${presets.length} пресетов (${presets.map((p) => p.name).join(",")}); privacy применил protect/nested/private/maskSecrets`,
-      `пресеты не применились: ${JSON.stringify({ count: presets.length, preset: pcfg.preset, protect: pcfg.gui?.protect })}`,
+      "PRESETS + boxes.applyPreset (traits: Security Hardened / Data Protection / Compatibility / Encrypted / Confidential)",
+      `доступно ${presets.length} пресетов (${presetNames.join(",")}); матрица traits заполнена; Firefox-пресетов нет; алиас privacy→private применил protect/nested/private/maskSecrets`,
+      `пресеты не применились: ${JSON.stringify({ count: presets.length, names: presetNames, traitMatrixOk, preset: pcfg.preset, protect: pcfg.gui?.protect })}`,
     );
 
     const addonDir = path.join(workdir, "config", "addons");

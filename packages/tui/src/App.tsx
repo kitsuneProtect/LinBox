@@ -35,7 +35,7 @@ import type {
 } from "@sandbox/shared";
 import { theme, statusColor, statusDot } from "./theme";
 import { copyToClipboard } from "./clipboard";
-import { PRESET_NAMES, PRESETS } from "@sandbox/shared";
+import { PRESET_NAMES, PRESET_TRAIT_COLUMNS, PRESETS, resolvePresetName } from "@sandbox/shared";
 import { buildConnectionGraph, buildFileGraph } from "./graph";
 import { TerminalScreen, type TermSnapshot } from "./terminal";
 
@@ -46,6 +46,7 @@ type View =
   | "logs"
   | "run"
   | "help"
+  | "presets"
   | "confirm-delete"
   | "snapshots"
   | "snapshot-files"
@@ -107,6 +108,47 @@ const EDIT_FIELDS = [
   "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
 ] as const;
 type EditField = (typeof EDIT_FIELDS)[number];
+
+function presetComparisonCopyText(): string {
+  const yesNo = (v: boolean) => (v ? "YES" : "NO");
+  const nameW = Math.max(16, ...PRESETS.map((p) => p.name.length));
+  const labelW = Math.max(22, ...PRESETS.map((p) => p.label.length));
+  const cols = PRESET_TRAIT_COLUMNS.map((c) => Math.max(c.label.length, 5));
+  const lines: string[] = [];
+  lines.push("Box preset comparison:");
+  lines.push("");
+  const header =
+    "  " +
+    "Preset".padEnd(nameW) +
+    "  " +
+    "Label".padEnd(labelW) +
+    "  " +
+    PRESET_TRAIT_COLUMNS.map((c, i) => c.label.padEnd(cols[i])).join("  ");
+  lines.push(header);
+  lines.push("  " + "─".repeat(header.length - 2));
+  for (const p of PRESETS) {
+    lines.push(
+      "  " +
+        p.name.padEnd(nameW) +
+        "  " +
+        p.label.padEnd(labelW) +
+        "  " +
+        PRESET_TRAIT_COLUMNS.map((c, i) => yesNo(Boolean(p.traits[c.key])).padEnd(cols[i])).join("  "),
+    );
+  }
+  lines.push("");
+  lines.push("Traits:");
+  for (const c of PRESET_TRAIT_COLUMNS) lines.push(`  ${c.label}: ${c.short}`);
+  lines.push("");
+  lines.push("Presets:");
+  for (const p of PRESETS) {
+    lines.push(`  ${p.name} — ${p.label}: ${p.description}${p.requiresPassword ? " [requires password]" : ""}`);
+  }
+  lines.push("");
+  lines.push("Apply: sandbox create <name> --preset <preset> | sandbox update <name> --preset <preset>");
+  return lines.join("\n");
+}
+const PRESET_COMPARISON_TEXT = presetComparisonCopyText();
 
 function truncate(s: string, max: number): string {
   if (s.length <= max) return s;
@@ -1073,6 +1115,7 @@ Keys:
   d            delete selected sandbox
   Shift+R      refresh now
   Ctrl+F       search boxes or settings in the current form
+  p            preset comparison (y copies table)
   ? / h        this help (y copies help)
   q / Ctrl+C   quit
 
@@ -1630,7 +1673,8 @@ Esc clears the selection.
     setEFpPasswd(Boolean(c.privacy.fingerprint?.passwd));
     setEFpMac(Boolean(c.privacy.fingerprint?.mac));
     setEFpIp(Boolean(c.privacy.fingerprint?.ip));
-    setEPreset(c.preset && (PRESET_NAMES as readonly string[]).includes(c.preset) ? c.preset : "none");
+    const resolvedPreset = c.preset ? resolvePresetName(c.preset) : "";
+    setEPreset(resolvedPreset && (PRESET_NAMES as readonly string[]).includes(resolvedPreset) ? resolvedPreset : "none");
     setETrigInit(joinCmdList(c.triggers?.init));
     setETrigStart(joinCmdList(c.triggers?.start));
     setETrigStop(joinCmdList(c.triggers?.stop));
@@ -1755,6 +1799,12 @@ Esc clears the selection.
       if (patch.network.proxy !== undefined) setFProxy(patch.network.proxy ?? "");
       if (patch.network.proxyMode !== undefined) setFProxyMode(patch.network.proxyMode);
     }
+    if (patch.filesystem?.mode !== undefined) setFMode(patch.filesystem.mode);
+    if (patch.encryption) {
+      if (patch.encryption.enabled !== undefined) setFEncrypt(patch.encryption.enabled);
+      if (patch.encryption.autoLock !== undefined) setFAutoLock(patch.encryption.autoLock);
+      if (patch.encryption.encryptSnapshots !== undefined) setFEncryptSnapshots(patch.encryption.encryptSnapshots);
+    }
     if (patch.audit !== undefined) setFAudit(patch.audit);
     if (patch.trace !== undefined) setFTrace(patch.trace);
   }
@@ -1830,6 +1880,12 @@ Esc clears the selection.
       }
       if (patch.network.proxy !== undefined) setEProxy(patch.network.proxy ?? "");
       if (patch.network.proxyMode !== undefined) setEProxyMode(patch.network.proxyMode);
+    }
+    if (patch.filesystem?.mode !== undefined) setEMode(patch.filesystem.mode);
+    if (patch.encryption) {
+      if (patch.encryption.enabled !== undefined) setEEncrypt(patch.encryption.enabled);
+      if (patch.encryption.autoLock !== undefined) setEAutoLock(patch.encryption.autoLock);
+      if (patch.encryption.encryptSnapshots !== undefined) setEEncryptSnapshots(patch.encryption.encryptSnapshots);
     }
     if (patch.audit !== undefined) setEAudit(patch.audit);
     if (patch.trace !== undefined) setETrace(patch.trace);
@@ -2817,6 +2873,15 @@ Esc clears the selection.
       return;
     }
 
+    if (view() === "presets") {
+      if (name === "y") {
+        void copyText(PRESET_COMPARISON_TEXT, "presets");
+        return;
+      }
+      if (name === "return" || name === "enter" || name === "?" || name === "q" || name === "escape") setView("main");
+      return;
+    }
+
     if (view() === "help") {
       if (name === "y") {
         void copyText(HELP_TEXT, "help");
@@ -3502,6 +3567,10 @@ Esc clears the selection.
       cyclePreviewTab(key.shift ? -1 : 1);
       return;
     }
+    if (name === "p") {
+      setView("presets");
+      return;
+    }
     if (name === "?" || name === "h") {
       setView("help");
       return;
@@ -3623,6 +3692,47 @@ Esc clears the selection.
 
   const termWidth = () => dimensions().width;
   const termHeight = () => dimensions().height;
+  const presetComparisonLines = () => {
+    const modalW = Math.max(64, Math.min(termWidth() - 6, 104));
+    const inner = modalW - 6;
+    const nameW = Math.max(16, ...PRESETS.map((p) => p.name.length));
+    const labelW = Math.max(20, ...PRESETS.map((p) => p.label.length));
+    const cols = PRESET_TRAIT_COLUMNS.map((c) => Math.max(c.short.length, 5));
+    const yesNo = (v: boolean) => (v ? "YES" : "NO");
+    const lines: string[] = [];
+    lines.push("Box preset comparison");
+    lines.push("");
+    const header =
+      "  " +
+      "Preset".padEnd(nameW) +
+      "  " +
+      "Label".padEnd(labelW) +
+      "  " +
+      PRESET_TRAIT_COLUMNS.map((c, i) => c.short.padEnd(cols[i])).join("  ");
+    lines.push(header);
+    lines.push("  " + "─".repeat(Math.max(10, header.length - 2)));
+    for (const p of PRESETS) {
+      lines.push(
+        "  " +
+          p.name.padEnd(nameW) +
+          "  " +
+          p.label.padEnd(labelW) +
+          "  " +
+          PRESET_TRAIT_COLUMNS.map((c, i) => yesNo(Boolean(p.traits[c.key])).padEnd(cols[i])).join("  "),
+      );
+    }
+    lines.push("");
+    lines.push("SECURITY=strict hardening · DATA=mask/anti-fp · COMPAT=full GUI · ENCRYPTED=container · CONFID=encrypted vault");
+    lines.push("");
+    lines.push("Presets:");
+    for (const p of PRESETS) {
+      lines.push(`  ${p.name} — ${p.label}${p.requiresPassword ? " [password]" : ""}`);
+      lines.push(`    ${p.description}`);
+    }
+    lines.push("");
+    lines.push("Apply: sandbox create <name> --preset <preset> | sandbox update <name> --preset <preset>");
+    return lines.map((l) => truncate(l, inner));
+  };
   const formMaxRows = () => Math.max(8, termHeight() - 8);
   const editFormView = () => {
     const rows = editVisibleRows();
@@ -4577,7 +4687,7 @@ Esc clears the selection.
 
   return (
     <box flexDirection="column" width="100%" height="100%" backgroundColor={theme.bg}>
-      {/* Header — OpenCode-style top bar */}
+      {/* Header — top bar */}
       <box
         flexDirection="row"
         justifyContent="space-between"
@@ -4704,6 +4814,10 @@ Esc clears the selection.
                   <box flexDirection="row" gap={1}>
                     <text fg={theme.accent}>n</text>
                     <text fg={theme.text}>create sandbox</text>
+                  </box>
+                  <box flexDirection="row" gap={1}>
+                    <text fg={theme.accent}>p</text>
+                    <text fg={theme.text}>presets</text>
                   </box>
                   <box flexDirection="row" gap={1}>
                     <text fg={theme.accent}>?</text>
@@ -5258,6 +5372,10 @@ Esc clears the selection.
               <text fg={theme.accent}>n</text>
               <text fg={theme.dim}>new</text>
             </box>
+            <box flexDirection="row" gap={1} onMouseDown={() => setView("presets")}>
+              <text fg={theme.accent}>p</text>
+              <text fg={theme.dim}>presets</text>
+            </box>
             <box flexDirection="row" gap={1}>
               <text fg={theme.accent}>d</text>
               <text fg={theme.dim}>del</text>
@@ -5454,6 +5572,30 @@ Esc clears the selection.
         </box>
       </Show>
 
+      <Show when={view() === "presets"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - Math.max(64, Math.min(termWidth() - 6, 104))) / 2))}
+          top={Math.max(1, Math.floor((termHeight() - (presetComparisonLines().length + 4)) / 2))}
+          width={Math.max(64, Math.min(termWidth() - 6, 104))}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title=" Presets — comparison "
+          titleColor={theme.accent}
+          gap={0}
+        >
+          <For each={presetComparisonLines()}>{(line) => <text fg={line.startsWith("Box preset") ? theme.accent : line.startsWith("Presets:") ? theme.textBright : theme.text}>{line}</text>}</For>
+          <text fg={theme.dim}>Esc / q close · y copy comparison</text>
+        </box>
+      </Show>
+
       <Show when={view() === "help"}>
         <box
           position="absolute"
@@ -5497,6 +5639,7 @@ Esc clears the selection.
             <text fg={theme.text}>d            delete selected sandbox</text>
             <text fg={theme.text}>Shift+R      refresh now</text>
             <text fg={theme.text}>Ctrl+F       search boxes / settings</text>
+            <text fg={theme.text}>p            preset comparison</text>
             <text fg={theme.text}>? / h        this help</text>
             <text fg={theme.text}>q / Ctrl+C   quit</text>
           </box>
