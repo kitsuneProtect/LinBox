@@ -1,14 +1,20 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <ifaddrs.h>
 #include <limits.h>
+#include <linux/if_packet.h>
+#include <net/ethernet.h>
+#include <net/if.h>
 #include <mntent.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -16,8 +22,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <net/if_arp.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -32,6 +40,16 @@
 
 extern char **environ;
 static __thread int in_hook = 0;
+#ifndef PR_SET_TSC
+#define PR_SET_TSC 26
+#endif
+#ifndef PR_TSC_ENABLE
+#define PR_TSC_ENABLE 1
+#endif
+#ifndef PR_TSC_SIGSEGV
+#define PR_TSC_SIGSEGV 2
+#endif
+static int tsc_active = 0;
 
 static int raw_open(const char *path, int flags, mode_t mode) {
     return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
@@ -62,6 +80,27 @@ static int env_on(const char *name) {
  * generated spoof files bind-mounted under /tmp. */
 static const char *spoof_redirect_path(const char *pathname) {
     if (!pathname || pathname[0] != '/') return pathname;
+    static __thread char spoof_root_buf[PATH_MAX];
+    const char *sroot = getenv("SANDBOX_SPOOF_ROOT");
+    if (sroot && sroot[0]) {
+        const char *rest = NULL;
+        if (strncmp(pathname, "/proc/asound", 12) == 0 &&
+            (pathname[12] == '\0' || pathname[12] == '/')) {
+            rest = pathname + 12;
+        } else if (strncmp(pathname, "/sys/class/sound", 16) == 0 &&
+                   (pathname[16] == '\0' || pathname[16] == '/')) {
+            rest = pathname + 16;
+        }
+        if (rest) {
+            snprintf(spoof_root_buf, sizeof(spoof_root_buf), "%s%s", sroot, pathname);
+            return spoof_root_buf;
+        }
+    }
+    const char *gpu_dev = getenv("SANDBOX_SPOOF_GPU_DEVICE");
+    if (gpu_dev && gpu_dev[0] &&
+        (strcmp(pathname, "/dev/dri/renderD128") == 0 || strcmp(pathname, "/dev/dri/card0") == 0)) {
+        return gpu_dev;
+    }
     const char *mounts = getenv("SANDBOX_SPOOF_MOUNTS");
     if (mounts && mounts[0] && (strcmp(pathname, "/proc/mounts") == 0 ||
         strcmp(pathname, "/proc/self/mounts") == 0 || strcmp(pathname, "/etc/mtab") == 0)) {
@@ -783,6 +822,10 @@ static int do_execve(const char *pathname, char *const argv[], char *const envp[
     int modified = rewrite_argv(pathname, argv, &newargv);
     char *const *use = modified ? newargv : argv;
     trace_exec_argv(pathname, (char **)use);
+    /* TIF_NOTSC survives execve; clear it before the new image's dynamic
+     * loader runs RDTSC (its constructors have not installed our handler yet). */
+    int tsc_was = tsc_active;
+    if (tsc_was) prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
     int rc;
     if (use_execveat) {
         rc = (int)syscall(SYS_execveat, dirfd, pathname, use, envp ? envp : environ, flags);
@@ -790,6 +833,7 @@ static int do_execve(const char *pathname, char *const argv[], char *const envp[
         rc = (int)syscall(SYS_execve, pathname, use, envp ? envp : environ);
     }
     int saved = errno;
+    if (tsc_was && rc != 0) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
     if (modified) argv_free(newargv);
     errno = saved;
     return rc;
@@ -828,6 +872,14 @@ static int exec_search_path(const char *file, char *const argv[], char *const en
 #define ARCH_SET_CPUID 0x1012
 #endif
 static int cpuid_active = 0;
+static int tsc_installing = 0;
+static unsigned long long tsc_start_ns = 0;
+static unsigned long long tsc_fake_base = 0;
+static unsigned long long tsc_offset = 0;
+static unsigned long long tsc_freq_mhz = 0;
+static unsigned long long tsc_aux = 0;
+static unsigned long tsc_vdso_start = 0;
+static unsigned long tsc_vdso_end = 0;
 static int cpuid_hide_hv = 0;
 static unsigned cpuid_family = 0, cpuid_model = 0, cpuid_stepping = 0;
 static char cpuid_vendor[13] = "GenuineIntel";
@@ -860,12 +912,78 @@ static void cpuid_chain(int sig, siginfo_t *si, void *uctx) {
     sigaction(sig, &dfl, NULL);
 }
 
+static unsigned long long tsc_read_real_raw(void) {
+    unsigned lo = 0, hi = 0;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((unsigned long long)hi << 32) | lo;
+}
+
+static unsigned long long tsc_read_real(void) {
+    prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
+    unsigned long long v = tsc_read_real_raw();
+    prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+    return v;
+}
+
+static unsigned long long tsc_now_ns(void) {
+    struct timespec ts;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
+}
+
+static unsigned long long tsc_fake_value(void) {
+    if (tsc_freq_mhz > 0 && tsc_start_ns > 0) {
+        unsigned long long now = tsc_now_ns();
+        if (now >= tsc_start_ns) {
+            unsigned long long elapsed = now - tsc_start_ns;
+            return tsc_fake_base + (unsigned long long)(((__uint128_t)elapsed * tsc_freq_mhz) / 1000ULL);
+        }
+    }
+    return tsc_read_real() + tsc_offset;
+}
+
+static int tsc_in_vdso(unsigned long rip) {
+    return tsc_vdso_start && rip >= tsc_vdso_start && rip < tsc_vdso_end;
+}
+
+static void tsc_detect_vdso(void) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, "[vdso]")) continue;
+        unsigned long a = 0, b = 0;
+        if (sscanf(line, "%lx-%lx", &a, &b) == 2) {
+            tsc_vdso_start = a;
+            tsc_vdso_end = b;
+            break;
+        }
+    }
+    fclose(f);
+}
+
 static void cpuid_segv_handler(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     if (!uc) { cpuid_chain(sig, si, uctx); return; }
     unsigned long rip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
     const unsigned char *code = (const unsigned char *)rip;
-    if (code && code[0] == 0x0f && code[1] == 0xa2) {
+    if (tsc_active && code && code[0] == 0x0f && code[1] == 0x31) {
+        unsigned long long v = tsc_in_vdso(rip) ? tsc_read_real() : tsc_fake_value();
+        uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(unsigned)(v & 0xffffffffULL);
+        uc->uc_mcontext.gregs[REG_RDX] = (greg_t)(unsigned)(v >> 32);
+        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + 2);
+        return;
+    }
+    if (tsc_active && code && code[0] == 0x0f && code[1] == 0x01 && code[2] == 0xf9) {
+        int vdso = tsc_in_vdso(rip);
+        unsigned long long v = vdso ? tsc_read_real() : tsc_fake_value();
+        uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(unsigned)(v & 0xffffffffULL);
+        uc->uc_mcontext.gregs[REG_RDX] = (greg_t)(unsigned)(v >> 32);
+        uc->uc_mcontext.gregs[REG_RCX] = (greg_t)(unsigned)(vdso ? 0 : tsc_aux);
+        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + 3);
+        return;
+    }
+    if (cpuid_active && code && code[0] == 0x0f && code[1] == 0xa2) {
         unsigned leaf = (unsigned)uc->uc_mcontext.gregs[REG_RAX];
         unsigned sub = (unsigned)uc->uc_mcontext.gregs[REG_RCX];
         syscall(SYS_arch_prctl, ARCH_SET_CPUID, 1);
@@ -910,7 +1028,7 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
     static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *) = NULL;
     if (!real_sigaction) real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
     if (!real_sigaction) { errno = ENOSYS; return -1; }
-    if (cpuid_active && signum == SIGSEGV && !cpuid_installing) {
+    if ((cpuid_active || tsc_active) && signum == SIGSEGV && !cpuid_installing && !tsc_installing) {
         if (act) {
             cpuid_app_sigsegv = *act;
             cpuid_app_sigsegv_set = 1;
@@ -925,7 +1043,7 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
 
 typedef void (*sighandler_t_alias)(int);
 sighandler_t_alias signal(int signum, sighandler_t_alias handler) {
-    if (cpuid_active && signum == SIGSEGV) {
+    if ((cpuid_active || tsc_active) && signum == SIGSEGV) {
         struct sigaction sa, old;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = handler;
@@ -981,8 +1099,76 @@ static void spoof_cpuid_init(void) {
     cpuid_installing = 0;
     cpuid_active = 1;
 }
+static void tsc_apply_thread(void) {
+    if (tsc_active) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+}
+
+static void tsc_atfork_child(void) {
+    tsc_apply_thread();
+}
+
+typedef int (*pthread_create_real_t)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static pthread_create_real_t pthread_create_real = NULL;
+struct tsc_thread_start {
+    void *(*fn)(void *);
+    void *arg;
+};
+static void *tsc_thread_trampoline(void *p) {
+    struct tsc_thread_start *st = (struct tsc_thread_start *)p;
+    void *(*fn)(void *) = st->fn;
+    void *arg = st->arg;
+    free(st);
+    tsc_apply_thread();
+    return fn(arg);
+}
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
+    if (!pthread_create_real) pthread_create_real = (pthread_create_real_t)dlsym(RTLD_NEXT, "pthread_create");
+    if (!pthread_create_real) { errno = ENOSYS; return ENOSYS; }
+    if (!tsc_active) return pthread_create_real(thread, attr, start_routine, arg);
+    struct tsc_thread_start *st = malloc(sizeof(*st));
+    if (!st) return pthread_create_real(thread, attr, start_routine, arg);
+    st->fn = start_routine;
+    st->arg = arg;
+    int rc = pthread_create_real(thread, attr, tsc_thread_trampoline, st);
+    if (rc != 0) free(st);
+    return rc;
+}
+
+static void spoof_tsc_init(void) {
+    if (!env_on("SANDBOX_SPOOF_TSC")) return;
+    const char *mhz = getenv("SANDBOX_SPOOF_TSC_MHZ");
+    if (mhz && mhz[0]) tsc_freq_mhz = strtoull(mhz, NULL, 10);
+    const char *off = getenv("SANDBOX_SPOOF_TSC_OFFSET");
+    if (off && off[0]) tsc_offset = strtoull(off, NULL, 0);
+    const char *aux = getenv("SANDBOX_SPOOF_TSC_AUX");
+    if (aux && aux[0]) tsc_aux = strtoull(aux, NULL, 10);
+    tsc_detect_vdso();
+    tsc_start_ns = tsc_now_ns();
+    tsc_fake_base = tsc_read_real_raw() + tsc_offset;
+    static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *) = NULL;
+    if (!real_sigaction) real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    if (!real_sigaction) return;
+    if (!cpuid_active) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = cpuid_segv_handler;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        if (real_sigaction(SIGSEGV, &sa, &cpuid_prev_sigsegv) != 0) return;
+    }
+    tsc_installing = 1;
+    if (prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0) != 0) {
+        tsc_installing = 0;
+        if (!cpuid_active) real_sigaction(SIGSEGV, &cpuid_prev_sigsegv, NULL);
+        return;
+    }
+    tsc_installing = 0;
+    tsc_active = 1;
+    pthread_atfork(NULL, NULL, tsc_atfork_child);
+}
 #else
 static void spoof_cpuid_init(void) {}
+static void spoof_tsc_init(void) {}
 #endif
 
 __attribute__((constructor)) static void audit_init(void) {
@@ -990,6 +1176,7 @@ __attribute__((constructor)) static void audit_init(void) {
     if (conf && conf[0] == '1') prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     if (getenv("SANDBOX_CMDLINE_RULES")) load_cmdline_rules();
     spoof_cpuid_init();
+    spoof_tsc_init();
     audit_log("proc", NULL, NULL, 0);
     if (trace_enabled()) trace_log("proc", NULL, NULL, 0, NULL);
 }
@@ -1493,7 +1680,10 @@ int posix_spawn(pid_t *pid, const char *path,
     if (!real_spawn) { errno = ENOSYS; return ENOSYS; }
     char **newargv = NULL;
     int modified = rewrite_argv(path, argv, &newargv);
+    int tsc_was = tsc_active;
+    if (tsc_was) prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
     int rc = real_spawn(pid, path, file_actions, attrp, modified ? newargv : argv, envp);
+    if (tsc_was) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
     if (modified) argv_free(newargv);
     return rc;
 }
@@ -1507,7 +1697,197 @@ int posix_spawnp(pid_t *pid, const char *file,
     if (!real_spawnp) { errno = ENOSYS; return ENOSYS; }
     char **newargv = NULL;
     int modified = rewrite_argv(file, argv, &newargv);
+    int tsc_was = tsc_active;
+    if (tsc_was) prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
     int rc = real_spawnp(pid, file, file_actions, attrp, modified ? newargv : argv, envp);
+    if (tsc_was) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
     if (modified) argv_free(newargv);
     return rc;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Network identity spoofing (getifaddrs / SIOCGIF* ioctl)             */
+/* ------------------------------------------------------------------ */
+
+static int spoof_parse_ip(const char *env, struct in_addr *out) {
+    const char *v = getenv(env);
+    if (!v || !v[0]) return 0;
+    return inet_pton(AF_INET, v, out) == 1;
+}
+
+static int spoof_parse_prefix(void) {
+    const char *v = getenv("SANDBOX_SPOOF_PREFIX");
+    int p = v && v[0] ? atoi(v) : 24;
+    if (p < 0 || p > 32) p = 24;
+    return p;
+}
+
+static uint32_t spoof_prefix_mask(int prefix) {
+    if (prefix <= 0) return 0;
+    if (prefix >= 32) return 0xffffffffu;
+    return htonl(~((1u << (32 - prefix)) - 1u));
+}
+
+static int spoof_parse_mac(unsigned char out[6]) {
+    const char *v = getenv("SANDBOX_SPOOF_MAC");
+    if (!v) return 0;
+    unsigned b[6];
+    if (sscanf(v, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return 0;
+    for (int i = 0; i < 6; i++) out[i] = (unsigned char)b[i];
+    return 1;
+}
+
+int getifaddrs(struct ifaddrs **ifap) {
+    static int (*real_getifaddrs)(struct ifaddrs **) = NULL;
+    if (!real_getifaddrs) real_getifaddrs = (int (*)(struct ifaddrs **))dlsym(RTLD_NEXT, "getifaddrs");
+    if (!real_getifaddrs) { errno = ENOSYS; return -1; }
+    int rc = real_getifaddrs(ifap);
+    if (rc != 0 || !ifap || !*ifap || !env_on("SANDBOX_SPOOF_NET")) return rc;
+    struct in_addr ip, mask;
+    int have_ip = spoof_parse_ip("SANDBOX_SPOOF_IP", &ip);
+    int prefix = spoof_parse_prefix();
+    mask.s_addr = spoof_prefix_mask(prefix);
+    unsigned char mac[6];
+    int have_mac = spoof_parse_mac(mac);
+    const char *want_iface = getenv("SANDBOX_SPOOF_IFACE");
+    for (struct ifaddrs *ifa = *ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || strcmp(ifa->ifa_name, "lo") == 0) continue;
+        if (want_iface && want_iface[0] && strcmp(ifa->ifa_name, want_iface) != 0) {
+            /* keep real interface name for the kernel route; only spoof addresses */
+        }
+        if (!ifa->ifa_addr) continue;
+        if (ifa->ifa_addr->sa_family == AF_INET && have_ip) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            sin->sin_addr = ip;
+            if (ifa->ifa_netmask) ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr = mask;
+            if (ifa->ifa_broadaddr) {
+                struct sockaddr_in *br = (struct sockaddr_in *)ifa->ifa_broadaddr;
+                br->sin_addr.s_addr = ip.s_addr | ~mask.s_addr;
+            }
+        } else if (ifa->ifa_addr->sa_family == AF_PACKET && have_mac) {
+            struct sockaddr_ll *sll = (struct sockaddr_ll *)ifa->ifa_addr;
+            if (sll->sll_halen >= 6) memcpy(sll->sll_addr, mac, 6);
+        }
+    }
+    return rc;
+}
+
+int ioctl(int fd, unsigned long request, ...) {
+    static int (*real_ioctl)(int, unsigned long, void *) = NULL;
+    if (!real_ioctl) real_ioctl = (int (*)(int, unsigned long, void *))dlsym(RTLD_NEXT, "ioctl");
+    if (!real_ioctl) { errno = ENOSYS; return -1; }
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    size_t drm_name_len = 0, drm_date_len = 0, drm_desc_len = 0;
+    if (request == 0xc0406400UL && arg && env_on("SANDBOX_SPOOF_GPU")) {
+        struct spoof_drm_len_probe {
+            int a, b, c;
+            size_t name_len;
+            char *name;
+            size_t date_len;
+            char *date;
+            size_t desc_len;
+            char *desc;
+        } *p = (struct spoof_drm_len_probe *)arg;
+        drm_name_len = p->name_len;
+        drm_date_len = p->date_len;
+        drm_desc_len = p->desc_len;
+    }
+    int rc = real_ioctl(fd, request, arg);
+    if (rc != 0 || !arg) return rc;
+    if (env_on("SANDBOX_SPOOF_NET")) {
+        struct ifreq *ifr = (struct ifreq *)arg;
+        if (ifr->ifr_name[0] && strcmp(ifr->ifr_name, "lo") != 0) {
+            struct in_addr ip, mask;
+            int have_ip = spoof_parse_ip("SANDBOX_SPOOF_IP", &ip);
+            int prefix = spoof_parse_prefix();
+            mask.s_addr = spoof_prefix_mask(prefix);
+            unsigned char mac[6];
+            int have_mac = spoof_parse_mac(mac);
+            if (request == SIOCGIFADDR && have_ip) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)&ifr->ifr_addr;
+                sin->sin_family = AF_INET;
+                sin->sin_addr = ip;
+            } else if (request == SIOCGIFNETMASK && have_ip) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)&ifr->ifr_netmask;
+                sin->sin_family = AF_INET;
+                sin->sin_addr = mask;
+            } else if (request == SIOCGIFBRDADDR && have_ip) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)&ifr->ifr_broadaddr;
+                sin->sin_family = AF_INET;
+                sin->sin_addr.s_addr = ip.s_addr | ~mask.s_addr;
+            } else if (request == SIOCGIFHWADDR && have_mac) {
+                ifr->ifr_hwaddr.sa_family = ARPHRD_ETHER;
+                memcpy(ifr->ifr_hwaddr.sa_data, mac, 6);
+            }
+        }
+    }
+    if (request == 0xc0406400UL && env_on("SANDBOX_SPOOF_GPU")) {
+        /* DRM_IOCTL_VERSION: struct drm_version { int major, minor, patch; size_t name_len; char *name; size_t date_len; char *date; size_t desc_len; char *desc; } */
+        struct spoof_drm_version {
+            int version_major;
+            int version_minor;
+            int version_patchlevel;
+            size_t name_len;
+            char *name;
+            size_t date_len;
+            char *date;
+            size_t desc_len;
+            char *desc;
+        } *v = (struct spoof_drm_version *)arg;
+        const char *driver = getenv("SANDBOX_SPOOF_GPU_DRIVER");
+        const char *model = getenv("SANDBOX_SPOOF_GPU_MODEL");
+        if (v && v->name && drm_name_len > 0 && driver && driver[0]) {
+            snprintf(v->name, drm_name_len, "%s", driver);
+        }
+        if (v && v->date && drm_date_len > 0) {
+            snprintf(v->date, drm_date_len, "%s", "20240101");
+        }
+        if (v && v->desc && drm_desc_len > 0 && model && model[0]) {
+            snprintf(v->desc, drm_desc_len, "%s", model);
+        }
+    }
+    return rc;
+}
+
+
+DIR *opendir(const char *name) {
+    static DIR *(*real_opendir)(const char *) = NULL;
+    if (!real_opendir) real_opendir = (DIR *(*)(const char *))dlsym(RTLD_NEXT, "opendir");
+    if (!real_opendir) { errno = ENOSYS; return NULL; }
+    return real_opendir(spoof_redirect_path(name));
+}
+
+int stat(const char *pathname, struct stat *statbuf) {
+    static int (*real_stat)(const char *, struct stat *) = NULL;
+    if (!real_stat) real_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "stat");
+    if (!real_stat) { errno = ENOSYS; return -1; }
+    return real_stat(spoof_redirect_path(pathname), statbuf);
+}
+
+int lstat(const char *pathname, struct stat *statbuf) {
+    static int (*real_lstat)(const char *, struct stat *) = NULL;
+    if (!real_lstat) real_lstat = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "lstat");
+    if (!real_lstat) { errno = ENOSYS; return -1; }
+    return real_lstat(spoof_redirect_path(pathname), statbuf);
+}
+
+
+int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    static int (*real_fstatat)(int, const char *, struct stat *, int) = NULL;
+    if (!real_fstatat) real_fstatat = (int (*)(int, const char *, struct stat *, int))dlsym(RTLD_NEXT, "fstatat");
+    if (!real_fstatat) { errno = ENOSYS; return -1; }
+    const char *p = (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) ? spoof_redirect_path(pathname) : pathname;
+    return real_fstatat(dirfd, p, statbuf, flags);
+}
+
+int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *statxbuf) {
+    static int (*real_statx)(int, const char *, int, unsigned int, struct statx *) = NULL;
+    if (!real_statx) real_statx = (int (*)(int, const char *, int, unsigned int, struct statx *))dlsym(RTLD_NEXT, "statx");
+    if (!real_statx) { errno = ENOSYS; return -1; }
+    const char *p = (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) ? spoof_redirect_path(pathname) : pathname;
+    return real_statx(dirfd, p, flags, mask, statxbuf);
 }

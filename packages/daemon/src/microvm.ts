@@ -33,9 +33,20 @@ import { autoLockContainer } from "./container";
 import { cleanupDesktopHost } from "./desktop";
 import { ensureAuditLib } from "./auditlib";
 import { buildSpoofModel, ensureSpoofingTree, spoofTcpSysctls, spoofingMaskPaths } from "./spoofing";
+import { browserTlsEnabled } from "./tls";
+import { resolveBoxUser } from "./user";
+import { deriveNetworkIdentity } from "./netns";
 
 const VM_AGENT_SRC = fileURLToPath(new URL("../native/sandbox-vm-init.c", import.meta.url));
 const VM_AGENT_BIN = fileURLToPath(new URL("../bin/sandbox-vm-init", import.meta.url));
+const VM_LAUNCHER_SRC = fileURLToPath(new URL("../native/sandbox-launcher.c", import.meta.url));
+const VM_LAUNCHER_BIN = fileURLToPath(new URL("../bin/sandbox-launcher", import.meta.url));
+const VM_TSCFREQ_SRC = fileURLToPath(new URL("../native/sandbox-tscfreq.c", import.meta.url));
+const VM_TSCFREQ_BIN = fileURLToPath(new URL("../bin/sandbox-tscfreq", import.meta.url));
+const VM_DNS_SRC = fileURLToPath(new URL("../native/sandbox-vm-dns.c", import.meta.url));
+const VM_DNS_BIN = fileURLToPath(new URL("../bin/sandbox-vm-dns", import.meta.url));
+const VM_TLSRELAY_SRC = fileURLToPath(new URL("../native/sandbox-vm-tlsrelay.c", import.meta.url));
+const VM_TLSRELAY_BIN = fileURLToPath(new URL("../bin/sandbox-vm-tlsrelay", import.meta.url));
 
 function ensureDir(dir: string): void {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -211,6 +222,97 @@ export function ensureVmAgentBin(): string {
   }
 }
 
+function ensureVmLauncherBin(): string | null {
+  try {
+    if (!existsSync(VM_LAUNCHER_SRC)) return existsSync(VM_LAUNCHER_BIN) ? VM_LAUNCHER_BIN : null;
+    if (existsSync(VM_LAUNCHER_BIN) && statSync(VM_LAUNCHER_BIN).mtimeMs >= statSync(VM_LAUNCHER_SRC).mtimeMs) {
+      return VM_LAUNCHER_BIN;
+    }
+    ensureDir(path.dirname(VM_LAUNCHER_BIN));
+    const tmp = `${VM_LAUNCHER_BIN}.tmp-${process.pid}`;
+    const res = spawnSync("gcc", ["-O2", "-o", tmp, VM_LAUNCHER_SRC], { encoding: "utf8", timeout: 60000 });
+    if (res.error || res.status !== 0 || !existsSync(tmp)) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+      return existsSync(VM_LAUNCHER_BIN) ? VM_LAUNCHER_BIN : null;
+    }
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, VM_LAUNCHER_BIN);
+    return VM_LAUNCHER_BIN;
+  } catch {
+    return existsSync(VM_LAUNCHER_BIN) ? VM_LAUNCHER_BIN : null;
+  }
+}
+
+function ensureTscFreqBin(): string | null {
+  try {
+    if (!existsSync(VM_TSCFREQ_SRC)) return existsSync(VM_TSCFREQ_BIN) ? VM_TSCFREQ_BIN : null;
+    if (existsSync(VM_TSCFREQ_BIN) && statSync(VM_TSCFREQ_BIN).mtimeMs >= statSync(VM_TSCFREQ_SRC).mtimeMs) {
+      return VM_TSCFREQ_BIN;
+    }
+    ensureDir(path.dirname(VM_TSCFREQ_BIN));
+    const tmp = `${VM_TSCFREQ_BIN}.tmp-${process.pid}`;
+    const res = spawnSync("gcc", ["-O2", "-o", tmp, VM_TSCFREQ_SRC], { encoding: "utf8", timeout: 60000 });
+    if (res.error || res.status !== 0 || !existsSync(tmp)) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+      return existsSync(VM_TSCFREQ_BIN) ? VM_TSCFREQ_BIN : null;
+    }
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, VM_TSCFREQ_BIN);
+    return VM_TSCFREQ_BIN;
+  } catch {
+    return existsSync(VM_TSCFREQ_BIN) ? VM_TSCFREQ_BIN : null;
+  }
+}
+
+function ensureStaticVmHelper(src: string, bin: string): string | null {
+  try {
+    if (!existsSync(src)) return existsSync(bin) ? bin : null;
+    if (existsSync(bin) && statSync(bin).mtimeMs >= statSync(src).mtimeMs && statSync(bin).size > 0) {
+      return bin;
+    }
+    ensureDir(path.dirname(bin));
+    const tmp = `${bin}.tmp-${process.pid}`;
+    const res = spawnSync("gcc", ["-static", "-O2", "-o", tmp, src], { encoding: "utf8", timeout: 60000 });
+    if (res.error || res.status !== 0 || !existsSync(tmp)) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+      return existsSync(bin) ? bin : null;
+    }
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, bin);
+    return bin;
+  } catch {
+    return existsSync(bin) ? bin : null;
+  }
+}
+
+let cachedHostTscKhz: number | null = null;
+function hostTscKhz(): number {
+  if (cachedHostTscKhz !== null) return cachedHostTscKhz;
+  const bin = ensureTscFreqBin();
+  if (bin) {
+    const res = spawnSync(bin, [], { encoding: "utf8", timeout: 5000 });
+    const value = Number((res.stdout || "").trim());
+    if (res.status === 0 && Number.isFinite(value) && value > 0) {
+      cachedHostTscKhz = Math.round(value);
+      return cachedHostTscKhz;
+    }
+  }
+  cachedHostTscKhz = 0;
+  return 0;
+}
+
 export function microVmStatus(): MicroVmStatus {
   let qemu: string | null = null;
   try {
@@ -352,6 +454,20 @@ function collectVmModules(modulesDir: string | null): Array<{ name: string; file
     { base: "overlay.ko", required: true },
     { base: "virtio_mmio.ko", required: false },
     { base: "virtio_net.ko", required: false },
+    // Guest nftables (network rules/DNS/transparent TLS relay)
+    { base: "nf_tables.ko", required: false },
+    { base: "nf_conntrack.ko", required: false },
+    { base: "nf_nat.ko", required: false },
+    { base: "nft_ct.ko", required: false },
+    { base: "nft_compat.ko", required: false },
+    { base: "nft_limit.ko", required: false },
+    { base: "nft_log.ko", required: false },
+    { base: "nft_reject.ko", required: false },
+    { base: "nft_reject_inet.ko", required: false },
+    { base: "nft_chain_nat.ko", required: false },
+    { base: "nft_redir.ko", required: false },
+    { base: "nft_masq.ko", required: false },
+    { base: "nft_nat.ko", required: false },
   ];
   const ordered: string[] = [];
   const seen = new Set<string>();
@@ -383,6 +499,9 @@ function collectVmModules(modulesDir: string | null): Array<{ name: string; file
 function ensureInitramfs(kernel: string, modulesDir: string | null): string {
   const agent = ensureVmAgentBin();
   const shim = ensureAuditLib();
+  const launcher = ensureVmLauncherBin();
+  const vmDns = ensureStaticVmHelper(VM_DNS_SRC, VM_DNS_BIN);
+  const vmTlsRelay = ensureStaticVmHelper(VM_TLSRELAY_SRC, VM_TLSRELAY_BIN);
   const modules = collectVmModules(modulesDir);
   const hash = createHash("sha256");
   hash.update("sandbox-vm-initramfs-v2\0");
@@ -403,6 +522,23 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
     try {
       const st = statSync(shim);
       hash.update(`\0shim:${st.size}:${st.mtimeMs}`);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (launcher) {
+    try {
+      const st = statSync(launcher);
+      hash.update(`\0launcher:${st.size}:${st.mtimeMs}`);
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const helper of [vmDns, vmTlsRelay]) {
+    if (!helper) continue;
+    try {
+      const st = statSync(helper);
+      hash.update(`\0helper:${helper}:${st.size}:${st.mtimeMs}`);
     } catch {
       /* ignore */
     }
@@ -433,6 +569,15 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
   ];
   if (shim && existsSync(shim)) {
     entries.push({ name: "libsandbox-audit.so", mode: 0o100755, data: readFileSync(shim) });
+  }
+  if (launcher && existsSync(launcher)) {
+    entries.push({ name: "sandbox-launcher", mode: 0o100755, data: readFileSync(launcher) });
+  }
+  if (vmDns && existsSync(vmDns)) {
+    entries.push({ name: "sandbox-vm-dns", mode: 0o100755, data: readFileSync(vmDns) });
+  }
+  if (vmTlsRelay && existsSync(vmTlsRelay)) {
+    entries.push({ name: "sandbox-vm-tlsrelay", mode: 0o100755, data: readFileSync(vmTlsRelay) });
   }
   const loadList: string[] = [];
   let idx = 0;
@@ -536,51 +681,15 @@ export function validateMicroVmConfig(config: BoxConfig): void {
       "Encrypted container (encryption.enabled) is not supported together with isolation.backend=microvm; disable encryption or use the namespace backend",
     );
   }
-  if (config.spoofing?.enabled && config.spoofing.browser?.enabled) {
-    throw new RpcError(
-      "MICROVM_UNSUPPORTED",
-      "spoofing.browser (TLS/HTTP2/User-Agent interception) is not supported in the microVM backend yet; use the namespace backend or disable Browser/TLS spoofing",
-    );
-  }
-  if (config.spoofing?.enabled && config.spoofing.antiVm.enabled && (config.spoofing.antiVm.hideHypervisor || config.spoofing.antiVm.smbios)) {
-    throw new RpcError(
-      "MICROVM_UNSUPPORTED",
-      "spoofing.antiVm.hideHypervisor/smbios is not supported in microVM yet: hiding the hypervisor bit removes kvmclock (guest cannot boot) and QEMU microvm does not expose SMBIOS to a direct-boot guest; other spoofing groups are applied inside the guest, use diskSerial/MAC for anti-VM",
-    );
-  }
   const net = config.network;
   if (net.mode !== "isolated") {
     if (net.staticMac && !/^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(net.staticMac.trim())) {
       throw new RpcError("MICROVM_UNSUPPORTED", `Invalid static MAC address: ${net.staticMac} (expected xx:xx:xx:xx:xx:xx)`);
     }
-    if (net.rules.length > 0) {
-      throw new RpcError(
-        "MICROVM_UNSUPPORTED",
-        "Network rules/nftables are not enforced inside the microVM backend yet; use isolated network or remove rules",
-      );
-    }
-    if (net.proxyMode === "transparent" || net.proxyMode === "both") {
-      throw new RpcError(
-        "MICROVM_UNSUPPORTED",
-        "Transparent proxy modes are not supported inside the microVM backend yet (env proxy mode works via environment variables)",
-      );
-    }
-    if (net.dns.mode !== "any" || net.dns.allow.length > 0 || net.dns.deny.length > 0 || net.dns.servers.length > 0) {
-      throw new RpcError(
-        "MICROVM_UNSUPPORTED",
-        "Custom DNS policy is not supported inside the microVM backend yet; QEMU user-mode networking uses the host resolver via 10.0.2.3",
-      );
-    }
     if (net.staticIp && net.staticIp.trim() !== "10.0.2.15/24" && net.staticIp.trim() !== "10.0.2.15") {
       throw new RpcError(
         "MICROVM_UNSUPPORTED",
         "Static IP is not supported inside the microVM backend (QEMU user-mode networking uses 10.0.2.15/24)",
-      );
-    }
-    if (net.incoming === "allow") {
-      throw new RpcError(
-        "MICROVM_UNSUPPORTED",
-        "network.incoming=allow is not supported inside the microVM backend; use explicit ports",
       );
     }
     for (const port of net.ports) {
@@ -607,6 +716,60 @@ interface VmLaunchPlan {
   args: string[];
   spoofRoot: string | null;
   spoofMounts: Array<{ rel: string; target: string }>;
+  tlsGuestDir: string | null;
+  ioDir: string | null;
+}
+
+export interface VmGuestSetup {
+  passwd?: string;
+  group?: string;
+  home?: string;
+  homeUid?: number;
+  homeGid?: number;
+  processMemoryMb?: number;
+  dropCaps?: boolean;
+  disableUserns?: boolean;
+  ip?: string;
+  resolvConf?: string;
+}
+
+export interface VmLaunchOptions {
+  tlsGuestDir?: string | null;
+  ioDir?: string | null;
+  guestSetup?: VmGuestSetup;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** Browser TLS trust/extension bootstrap runs before every guest command. */
+function guestCommand(config: BoxConfig, command: string): string {
+  if (!browserTlsEnabled(config)) return command;
+  return `if [ -x /tmp/.sandbox-tls-setup ]; then /tmp/.sandbox-tls-setup; fi; exec /bin/sh -c ${shellQuote(command)}`;
+}
+
+function qemuCpuSpec(config: BoxConfig, spoofModel: ReturnType<typeof buildSpoofModel> | null): string {
+  const sp = config.spoofing;
+  const cpuSpoof = Boolean(spoofModel && sp?.enabled && sp.cpu.enabled);
+  const hideHypervisor = Boolean(spoofModel && sp?.enabled && sp.antiVm.enabled && sp.antiVm.hideHypervisor);
+  const parts = [cpuSpoof || hideHypervisor ? "max" : "host"];
+  if (cpuSpoof && spoofModel) {
+    const c = spoofModel.cpu;
+    // QEMU's -cpu parser treats commas as separators; keep the brand free of them.
+    const brand = c.brand.replace(/,/g, " ").trim();
+    parts.push(
+      `vendor=${c.vendor}`,
+      `model-id=${brand}`,
+      `family=${c.family}`,
+      `model=${c.model}`,
+      `stepping=${c.stepping}`,
+    );
+  }
+  if (hideHypervisor) {
+    parts.push("hypervisor=off", "kvm=off");
+  }
+  return parts.join(",");
 }
 
 function buildQemuArgs(
@@ -616,6 +779,7 @@ function buildQemuArgs(
   initrd: string,
   rootImage: string | null,
   spoofRoot: string | null,
+  opts: VmLaunchOptions = {},
 ): string[] {
   const vm = config.isolation.microvm;
   const mode = config.filesystem.mode;
@@ -623,12 +787,17 @@ function buildQemuArgs(
   const sp = config.spoofing;
   const spoofModel = sp?.enabled ? buildSpoofModel(config) : null;
   const antiVm = Boolean(spoofModel && sp?.antiVm.enabled);
+  const hideHypervisor = Boolean(antiVm && sp?.antiVm.hideHypervisor);
+  const tscKhz = hideHypervisor ? hostTscKhz() : 0;
+  const clocksource = hideHypervisor
+    ? ` clocksource=tsc${tscKhz > 0 ? ` tsc_early_khz=${tscKhz}` : ""}`
+    : "";
   const args: string[] = [
     "-M",
     "microvm",
     "-enable-kvm",
     "-cpu",
-    "host",
+    qemuCpuSpec(config, spoofModel),
     "-smp",
     String(vm.vcpus),
     "-m",
@@ -638,7 +807,7 @@ function buildQemuArgs(
     "-initrd",
     initrd,
     "-append",
-    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"} sandbox.spoof=${spoofRoot ? 1 : 0}`,
+    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"} sandbox.spoof=${spoofRoot ? 1 : 0} sandbox.tls=${opts.tlsGuestDir ? 1 : 0} sandbox.io=${opts.ioDir ? 1 : 0}${clocksource}`,
     "-display",
     "none",
     "-serial",
@@ -656,6 +825,22 @@ function buildQemuArgs(
           `local,id=spoofroot,path=${spoofRoot.replace(/,/g, ",,")},security_model=none,readonly=on`,
           "-device",
           "virtio-9p-device,fsdev=spoofroot,mount_tag=spoofroot",
+        ]
+      : []),
+    ...(opts.tlsGuestDir
+      ? [
+          "-fsdev",
+          `local,id=tlsroot,path=${opts.tlsGuestDir.replace(/,/g, ",,")},security_model=none,readonly=on`,
+          "-device",
+          "virtio-9p-device,fsdev=tlsroot,mount_tag=tlsroot",
+        ]
+      : []),
+    ...(opts.ioDir
+      ? [
+          "-fsdev",
+          `local,id=guestio,path=${opts.ioDir.replace(/,/g, ",,")},security_model=none`,
+          "-device",
+          "virtio-9p-device,fsdev=guestio,mount_tag=guestio",
         ]
       : []),
     "-chardev",
@@ -685,16 +870,25 @@ function buildQemuArgs(
       netdevParts.push(`hostfwd=${proto}:${hostAddr}:${port.host}-10.0.2.15:${port.guest}`);
     }
     args.push("-netdev", netdevParts.join(","));
+    let fpMac: string | undefined;
+    if (config.privacy?.fingerprint?.mac) {
+      try {
+        fpMac = deriveNetworkIdentity(config.name, config.network, "pasta").mac;
+      } catch {
+        fpMac = undefined;
+      }
+    }
     const mac =
       config.network.staticMac?.trim() ||
-      (spoofModel && sp?.network.enabled ? spoofModel.network.mac : undefined);
+      (spoofModel && sp?.network.enabled ? spoofModel.network.mac : undefined) ||
+      fpMac;
     const macOk = mac && /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(mac);
     args.push("-device", `virtio-net-device,netdev=net0${macOk ? `,mac=${mac.toLowerCase()}` : ""}`);
   }
   return args;
 }
 
-function prepareVmLaunch(config: BoxConfig, socketPath: string): VmLaunchPlan {
+function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOptions = {}): VmLaunchPlan {
   validateMicroVmConfig(config);
   const { kernel, modulesDir } = resolveVmKernel(config);
   const qemu = findQemu();
@@ -706,8 +900,10 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string): VmLaunchPlan {
   const spoofMounts = spoof
     ? spoof.mounts.map((m) => ({ rel: path.relative(spoof.root, m.source), target: m.realTarget }))
     : [];
-  const args = buildQemuArgs(config, socketPath, kernel, initrd, rootImage, spoofRoot);
-  return { qemu, kernel, initrd, rootImage, socketPath, args, spoofRoot, spoofMounts };
+  const tlsGuestDir = opts.tlsGuestDir ?? null;
+  const ioDir = opts.ioDir ?? null;
+  const args = buildQemuArgs(config, socketPath, kernel, initrd, rootImage, spoofRoot, { tlsGuestDir, ioDir });
+  return { qemu, kernel, initrd, rootImage, socketPath, args, spoofRoot, spoofMounts, tlsGuestDir, ioDir };
 }
 
 /* ------------------------------------------------------------------ */
@@ -935,10 +1131,16 @@ class VmConnection {
     resolvConf: string;
     spoofMounts?: Array<{ rel: string; target: string }>;
     sysctls?: Array<{ path: string; value: string }>;
+    guestSetup?: VmGuestSetup;
   }): Promise<void> {
     const id = this.nextId("setup");
     const spoofPairs = (opts.spoofMounts ?? []).flatMap((m) => [m.rel, m.target]);
     const sysctlPairs = (opts.sysctls ?? []).flatMap((s) => [s.path, s.value]);
+    const gs = opts.guestSetup ?? {};
+    const flags = [
+      gs.dropCaps ? "dropcaps" : "",
+      gs.disableUserns ? "disableuserns" : "",
+    ].filter(Boolean).join(",");
     const line = [
       "SETUP",
       id,
@@ -949,6 +1151,14 @@ class VmConnection {
       b64(opts.resolvConf),
       b64List(spoofPairs),
       b64List(sysctlPairs),
+      b64(gs.passwd ?? ""),
+      b64(gs.group ?? ""),
+      b64(gs.home ?? ""),
+      String(gs.homeUid ?? -1),
+      String(gs.homeGid ?? -1),
+      String(gs.processMemoryMb ?? 0),
+      b64(flags),
+      b64(gs.ip ?? ""),
     ].join("\t");
     const promise = this.waitFor({ kind: "setup", resolve: () => {}, reject: () => {} }, id, 10000);
     this.sendLine(line);
@@ -1287,15 +1497,34 @@ function vmResolvConf(config: BoxConfig): string {
 }
 
 function vmUidGid(config: BoxConfig): { uid: number; gid: number } {
+  const user = resolveBoxUser(config);
+  if (user.enabled) {
+    return {
+      uid: config.privileged?.uid ?? user.insideUid,
+      gid: config.privileged?.gid ?? user.insideGid,
+    };
+  }
+  if (config.privileged?.uid !== undefined || config.privileged?.gid !== undefined) {
+    return {
+      uid: config.privileged?.uid ?? 0,
+      gid: config.privileged?.gid ?? 0,
+    };
+  }
+  // Without the dedicated user profile, run as the host user (like namespace
+  // boxes): the guest rootfs is the host root, and dropped caps would prevent
+  // uid 0 from writing host-owned overlay paths.
   return {
-    uid: config.privileged?.uid ?? 0,
-    gid: config.privileged?.gid ?? 0,
+    uid: process.getuid?.() ?? 0,
+    gid: process.getgid?.() ?? 0,
   };
 }
 
 function vmCwd(config: BoxConfig): string {
+  const user = resolveBoxUser(config);
+  if (config.workingDir?.trim()) return config.workingDir.trim();
+  if (user.enabled) return user.home;
   const home = process.env.HOME || os.homedir() || "/home";
-  return config.workingDir?.trim() || home;
+  return home;
 }
 
 function readLogTail(logFile: string, lines = 25): string {
@@ -1312,10 +1541,12 @@ function readLogTail(logFile: string, lines = 25): string {
 /* start / stop / exec                                                 */
 /* ------------------------------------------------------------------ */
 
-export interface StartMicroVmOptions {
+export interface StartMicroVmOptions extends VmLaunchOptions {
   command: string;
   env: Record<string, string>;
   logMainOutput?: boolean;
+  proxyUrl?: string;
+  onExit?: () => void;
 }
 
 export async function startMicroVm(
@@ -1332,7 +1563,7 @@ export async function startMicroVm(
   } catch {
     /* ignore */
   }
-  const plan = prepareVmLaunch(config, socketPath);
+  const plan = prepareVmLaunch(config, socketPath, opts);
   rotateBoxLogs(name, config);
   const startedAt = new Date().toISOString();
   appendFileSync(p.log, `\n=== ${startedAt} microVM start: ${opts.command} ===\n`);
@@ -1401,6 +1632,11 @@ export async function startMicroVm(
       } catch {
         /* ignore */
       }
+      try {
+        opts.onExit?.();
+      } catch {
+        /* ignore */
+      }
       void runTriggers(name, "exit", config);
     }
   };
@@ -1421,6 +1657,7 @@ export async function startMicroVm(
     pid,
     backend: "microvm",
     vmSocket: socketPath,
+    netProxyUrl: opts.proxyUrl,
     startedAt,
     command: opts.command,
     cgroup,
@@ -1446,12 +1683,13 @@ export async function startMicroVm(
       hidePaths: vmHidePaths(name, config),
       maskPaths: vmMaskPaths(config),
       machineId: vmMachineId(config),
-      resolvConf: vmResolvConf(config),
+      resolvConf: opts.guestSetup?.resolvConf ?? vmResolvConf(config),
       spoofMounts: plan.spoofMounts,
       sysctls: spoofTcpSysctls(config),
+      guestSetup: opts.guestSetup,
     });
     await conn.startMain({
-      command: opts.command,
+      command: guestCommand(config, opts.command),
       cwd: vmCwd(config),
       env: opts.env,
       uid: uidgid.uid,
@@ -1603,7 +1841,7 @@ export async function execInMicroVm(
   const conn = await getVmConnection(name, config);
   const uidgid = vmUidGid(config);
   const effectiveEnv = env ?? {};
-  return conn.runForeground(command, vmCwd(config), effectiveEnv, uidgid.uid, uidgid.gid, timeoutMs);
+  return conn.runForeground(guestCommand(config, command), vmCwd(config), effectiveEnv, uidgid.uid, uidgid.gid, timeoutMs);
 }
 
 export async function spawnInMicroVm(
@@ -1618,7 +1856,7 @@ export async function spawnInMicroVm(
   appendFileSync(p.log, `\n=== ${startedAt} microVM exec: ${command} ===\n`);
   const conn = await getVmConnection(name, config);
   const uidgid = vmUidGid(config);
-  const res = await conn.runBackground(command, vmCwd(config), env, uidgid.uid, uidgid.gid);
+  const res = await conn.runBackground(guestCommand(config, command), vmCwd(config), env, uidgid.uid, uidgid.gid);
   return { pid: res.pid, startedAt };
 }
 
@@ -1628,6 +1866,7 @@ export async function runMicroVmOneShot(
   command: string,
   timeoutMs: number,
   env: Record<string, string>,
+  opts: VmLaunchOptions = {},
 ): Promise<ExecResult> {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
@@ -1641,7 +1880,7 @@ export async function runMicroVmOneShot(
   }
   let plan: VmLaunchPlan;
   try {
-    plan = prepareVmLaunch(config, socketPath);
+    plan = prepareVmLaunch(config, socketPath, opts);
   } catch (error) {
     return {
       exitCode: null,
@@ -1695,12 +1934,13 @@ export async function runMicroVmOneShot(
       hidePaths: vmHidePaths(name, config),
       maskPaths: vmMaskPaths(config),
       machineId: vmMachineId(config),
-      resolvConf: vmResolvConf(config),
+      resolvConf: opts.guestSetup?.resolvConf ?? vmResolvConf(config),
       spoofMounts: plan.spoofMounts,
       sysctls: spoofTcpSysctls(config),
+      guestSetup: opts.guestSetup,
     });
     const result = await conn.runForeground(
-      command,
+      guestCommand(config, command),
       vmCwd(config),
       env,
       uidgid.uid,
@@ -1779,7 +2019,7 @@ export async function openMicroVmPty(
   let rows = opts.rows;
   const started = await conn.openPty({
     id: opts.id,
-    command: opts.command,
+    command: guestCommand(config, opts.command),
     cwd: vmCwd(config),
     env: opts.env,
     uid: uidgid.uid,

@@ -3,11 +3,13 @@ import net from "node:net";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -636,6 +638,61 @@ export function prepareBrowserTls(name: string, config: BoxConfig): BrowserTlsPl
     env,
     hash,
   };
+}
+
+/** Policy paths that the guest overlay can create even when the host does not have them. */
+export function tlsGuestPolicyTargets(): string[] {
+  return [...POLICY_TARGETS];
+}
+
+/**
+ * Stage only public TLS artifacts for the microVM 9p share. The CA private key
+ * and the helper config never leave the host.
+ */
+export function stageGuestTlsFiles(plan: BrowserTlsPlan): string {
+  const guestDir = path.join(plan.caDir, "guest");
+  try {
+    rmSync(guestDir, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
+  ensureDir(guestDir, 0o755);
+  try {
+    chmodSync(guestDir, 0o755);
+  } catch {
+    /* ignore */
+  }
+  const copy = (src: string, rel: string, mode = 0o644) => {
+    if (!existsSync(src)) return;
+    const dst = path.join(guestDir, rel);
+    ensureDir(path.dirname(dst), 0o755);
+    copyFileSync(src, dst);
+    try {
+      chmodSync(dst, mode);
+    } catch {
+      /* ignore */
+    }
+  };
+  copy(plan.caCertPath, "ca.crt", 0o644);
+  copy(plan.caBundlePath, "ca-bundle.pem", 0o644);
+  copy(plan.setupScriptPath, "setup.sh", 0o755);
+  copy(plan.chromiumPolicyPath, "chromium-policy.json", 0o644);
+  copy(plan.firefoxPolicyPath, "firefox-policy.json", 0o644);
+  copy(plan.firefoxXpiPath, "firefox-ext.xpi", 0o644);
+  if (plan.profile.jsPatch && existsSync(plan.extDir)) {
+    const extDst = path.join(guestDir, "ext-chromium");
+    ensureDir(extDst, 0o755);
+    for (const entry of readdirSync(plan.extDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      copyFileSync(path.join(plan.extDir, entry.name), path.join(extDst, entry.name));
+      try {
+        chmodSync(path.join(extDst, entry.name), 0o644);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return guestDir;
 }
 
 export function updateChromiumProxyAuth(

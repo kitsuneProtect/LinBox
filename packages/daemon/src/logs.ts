@@ -62,7 +62,8 @@ export function rotateFileIfNeeded(file: string, opts: RotationOptions = rotatio
 export function rotateBoxLogs(name: string, config: BoxConfig, opts: RotationOptions = rotationOptions()): string[] {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   const rotated: string[] = [];
-  for (const file of [p.log, `${p.root}/audit.log`, `${p.root}/trace.log`]) {
+  const logDir = config.isolation?.backend === "microvm" ? `${p.root}/vmio` : p.root;
+  for (const file of [p.log, `${logDir}/audit.log`, `${logDir}/trace.log`]) {
     if (rotateFileIfNeeded(file, opts)) rotated.push(file);
   }
   return rotated;

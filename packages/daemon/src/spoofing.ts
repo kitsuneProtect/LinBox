@@ -1654,7 +1654,22 @@ export function spoofShimEnv(config: BoxConfig): Record<string, string> {
   const sp = config.spoofing;
   if (!sp?.enabled) return {};
   const model = buildSpoofModel(config);
+  const seed = effectiveSpoofSeed(config);
   const env: Record<string, string> = { SANDBOX_SPOOF: "1" };
+  if (sp.gpu.enabled) {
+    env.SANDBOX_SPOOF_GPU = "1";
+    env.SANDBOX_SPOOF_GPU_DRIVER =
+      model.gpu.vendorId === "10de" ? "nouveau" : model.gpu.vendorId === "1002" ? "amdgpu" : "i915";
+    env.SANDBOX_SPOOF_GPU_MODEL = model.gpu.model;
+    env.SANDBOX_SPOOF_GPU_DEVICE = "/tmp/.sandbox-gpu/renderD128";
+  }
+  if (sp.network.enabled && model.network.applicable) {
+    env.SANDBOX_SPOOF_NET = "1";
+    env.SANDBOX_SPOOF_IFACE = model.network.iface;
+    env.SANDBOX_SPOOF_IP = model.network.ip;
+    env.SANDBOX_SPOOF_PREFIX = "24";
+    env.SANDBOX_SPOOF_MAC = model.network.mac;
+  }
   if (sp.disks.enabled) env.SANDBOX_SPOOF_FS_TYPE = model.os.fsType || "ext4";
   if (model.os.osId === "windows") {
     env.XCURSOR_THEME = "Windows";
@@ -1668,6 +1683,12 @@ export function spoofShimEnv(config: BoxConfig): Record<string, string> {
     env.SANDBOX_SPOOF_CPUID_STEPPING = String(model.cpu.stepping);
     env.SANDBOX_SPOOF_NPROCS = String(model.cpu.threads);
     if (sp.antiVm.enabled && sp.antiVm.hideHypervisor) env.SANDBOX_SPOOF_CPUID_HYPERVISOR = "0";
+    if (sp.cpu.rdtsc) {
+      env.SANDBOX_SPOOF_TSC = "1";
+      env.SANDBOX_SPOOF_TSC_MHZ = String(model.cpu.mhz);
+      env.SANDBOX_SPOOF_TSC_OFFSET = `0x${digest(seed, "tsc/offset").subarray(0, 4).toString("hex")}`;
+      env.SANDBOX_SPOOF_TSC_AUX = String(digest(seed, "tsc/aux")[0] % Math.max(1, model.cpu.threads));
+    }
   }
   if (sp.memory.enabled) {
     env.SANDBOX_SPOOF_SYSINFO = "1";
@@ -1732,6 +1753,12 @@ export function spoofTcpSysctls(config: BoxConfig): Array<{ path: string; value:
   if (!sp?.enabled || !sp.tcp.enabled) return [];
   const model = buildSpoofModel(config);
   const t = model.tcp;
+  const extra =
+    t.profile === "windows"
+      ? { synRetries: 2, finTimeout: 30, keepaliveTime: 7200, keepaliveIntvl: 1, keepaliveProbes: 10 }
+      : t.profile === "macos"
+        ? { synRetries: 6, finTimeout: 15, keepaliveTime: 7200, keepaliveIntvl: 75, keepaliveProbes: 8 }
+        : { synRetries: 6, finTimeout: 60, keepaliveTime: 7200, keepaliveIntvl: 75, keepaliveProbes: 9 };
   return [
     { path: "net/ipv4/ip_default_ttl", value: String(t.ttl) },
     { path: "net/ipv4/tcp_timestamps", value: t.timestamps ? "1" : "0" },
@@ -1739,6 +1766,11 @@ export function spoofTcpSysctls(config: BoxConfig): Array<{ path: string; value:
     { path: "net/ipv4/tcp_window_scaling", value: t.windowScaling ? "1" : "0" },
     { path: "net/ipv4/tcp_ecn", value: String(t.ecn) },
     { path: "net/ipv4/tcp_mtu_probing", value: "0" },
+    { path: "net/ipv4/tcp_syn_retries", value: String(extra.synRetries) },
+    { path: "net/ipv4/tcp_fin_timeout", value: String(extra.finTimeout) },
+    { path: "net/ipv4/tcp_keepalive_time", value: String(extra.keepaliveTime) },
+    { path: "net/ipv4/tcp_keepalive_intvl", value: String(extra.keepaliveIntvl) },
+    { path: "net/ipv4/tcp_keepalive_probes", value: String(extra.keepaliveProbes) },
   ];
 }
 

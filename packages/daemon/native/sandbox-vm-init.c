@@ -315,6 +315,9 @@ static void cmdline_param(const char *key, char *out, size_t out_len) {
   }
 }
 
+static char g_net_iface[IFNAMSIZ] = "eth0";
+static int g_net_user = 0;
+
 static void configure_net(void) {
   int s = socket(AF_INET, SOCK_DGRAM, 0);
   if (s < 0) return;
@@ -345,6 +348,9 @@ static void configure_net(void) {
   }
   if (!found_if) {
     msg("vm-init: no network interface found for user-mode networking\n");
+  } else {
+    snprintf(g_net_iface, sizeof(g_net_iface), "%s", ifname);
+    g_net_user = 1;
   }
   memset(&ifr, 0, sizeof(ifr));
   strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
@@ -385,12 +391,195 @@ static void configure_net(void) {
   close(s);
 }
 
+#ifndef SIOCDIFADDR
+#define SIOCDIFADDR 0x8936
+#endif
+
+static void set_guest_ip(const char *cidr) {
+  if (!g_net_user || !cidr || !*cidr) return;
+  char ip[64];
+  int prefix = 24;
+  const char *slash = strchr(cidr, '/');
+  if (slash) {
+    size_t n = (size_t)(slash - cidr);
+    if (n >= sizeof(ip)) return;
+    memcpy(ip, cidr, n);
+    ip[n] = '\0';
+    prefix = atoi(slash + 1);
+    if (prefix < 1 || prefix > 32) prefix = 24;
+  } else {
+    snprintf(ip, sizeof(ip), "%s", cidr);
+  }
+  int s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s < 0) return;
+  struct ifreq ifr;
+  struct sockaddr_in *sin;
+  /* Remove the default QEMU user-net address first. */
+  memset(&ifr, 0, sizeof(ifr));
+  strncpy(ifr.ifr_name, g_net_iface, IFNAMSIZ - 1);
+  sin = (struct sockaddr_in *)&ifr.ifr_addr;
+  sin->sin_family = AF_INET;
+  inet_pton(AF_INET, "10.0.2.15", &sin->sin_addr);
+  ioctl(s, SIOCDIFADDR, &ifr);
+  memset(&ifr, 0, sizeof(ifr));
+  strncpy(ifr.ifr_name, g_net_iface, IFNAMSIZ - 1);
+  sin = (struct sockaddr_in *)&ifr.ifr_addr;
+  sin->sin_family = AF_INET;
+  if (inet_pton(AF_INET, ip, &sin->sin_addr) != 1) {
+    close(s);
+    return;
+  }
+  if (ioctl(s, SIOCSIFADDR, &ifr) != 0) {
+    msg("vm-init: set guest ip %s failed: %s\n", ip, strerror(errno));
+  }
+  memset(&ifr, 0, sizeof(ifr));
+  strncpy(ifr.ifr_name, g_net_iface, IFNAMSIZ - 1);
+  sin = (struct sockaddr_in *)&ifr.ifr_netmask;
+  sin->sin_family = AF_INET;
+  uint32_t mask = prefix == 0 ? 0u : htonl(~((1u << (32 - prefix)) - 1u));
+  sin->sin_addr.s_addr = mask;
+  ioctl(s, SIOCSIFNETMASK, &ifr);
+  close(s);
+}
+
 static void copy_file(const char *src, const char *dst, mode_t mode);
+static void mkdir_p(const char *path, mode_t mode);
+
+static void bind_mount_file(const char *src, const char *dst) {
+  struct stat st;
+  if (lstat(src, &st) != 0) return;
+  if (lstat(dst, &st) != 0) {
+    int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      msg("vm-init: tls/io target %s unavailable: %s\n", dst, strerror(errno));
+      return;
+    }
+    close(fd);
+  }
+  if (mount(src, dst, NULL, MS_BIND, NULL) != 0) {
+    msg("vm-init: bind %s -> %s failed: %s\n", src, dst, strerror(errno));
+  }
+}
+
+static void setup_tls_mounts(void) {
+  ensure_dir("/run/.sandbox-tls", 0755);
+  if (mount("tlsroot", "/run/.sandbox-tls", "9p", 0,
+            "trans=virtio,version=9p2000.L,ro,msize=104857600") != 0) {
+    msg("vm-init: mount 9p tlsroot failed: %s\n", strerror(errno));
+    return;
+  }
+  copy_file("/run/.sandbox-tls/ca.crt", "/tmp/.sandbox-ca.crt", 0644);
+  copy_file("/run/.sandbox-tls/ca-bundle.pem", "/tmp/.sandbox-ca-bundle.pem", 0644);
+  copy_file("/run/.sandbox-tls/setup.sh", "/tmp/.sandbox-tls-setup", 0755);
+  copy_file("/run/.sandbox-tls/firefox-ext.xpi", "/tmp/.sandbox-firefox-ext.xpi", 0644);
+  struct stat st;
+  if (lstat("/run/.sandbox-tls/ext-chromium", &st) == 0) {
+    ensure_dir("/tmp/.sandbox-browser-ext", 0755);
+    if (mount("/run/.sandbox-tls/ext-chromium", "/tmp/.sandbox-browser-ext", NULL, MS_BIND, NULL) != 0) {
+      msg("vm-init: bind chromium extension failed: %s\n", strerror(errno));
+    }
+  }
+  static const char *bundleTargets[] = {
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    NULL,
+  };
+  for (int i = 0; bundleTargets[i]; i++) {
+    if (lstat(bundleTargets[i], &st) == 0) {
+      bind_mount_file("/run/.sandbox-tls/ca-bundle.pem", bundleTargets[i]);
+    }
+  }
+  static const char *chromiumPolicies[] = {
+    "/etc/chromium/policies/managed/sandbox-ca.json",
+    "/etc/opt/chrome/policies/managed/sandbox-ca.json",
+    "/etc/opt/edge/policies/managed/sandbox-ca.json",
+    "/etc/opt/helium/policies/managed/sandbox-ca.json",
+    NULL,
+  };
+  for (int i = 0; chromiumPolicies[i]; i++) {
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", chromiumPolicies[i]);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+      *slash = '\0';
+      mkdir_p(parent, 0755);
+    }
+    bind_mount_file("/run/.sandbox-tls/chromium-policy.json", chromiumPolicies[i]);
+  }
+  mkdir_p("/etc/firefox/policies", 0755);
+  bind_mount_file("/run/.sandbox-tls/firefox-policy.json", "/etc/firefox/policies/policies.json");
+}
+
+static void spawn_guest_daemon(const char *path, const char *arg) {
+  if (access(path, X_OK) != 0) return;
+  pid_t pid = fork();
+  if (pid < 0) return;
+  if (pid == 0) {
+    setsid();
+    int dn = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (dn >= 0) {
+      dup2(dn, 0);
+      dup2(dn, 1);
+      dup2(dn, 2);
+      if (dn > 2) close(dn);
+    }
+    execl(path, path, arg, (char *)NULL);
+    _exit(127);
+  }
+}
+
+static void run_guest_nft(const char *rules) {
+  const char *nft = access("/usr/sbin/nft", X_OK) == 0 ? "/usr/sbin/nft" : "/usr/bin/nft";
+  if (access(nft, X_OK) != 0) {
+    msg("vm-init: nft binary not found for %s\n", rules);
+    return;
+  }
+  pid_t pid = fork();
+  if (pid < 0) return;
+  if (pid == 0) {
+    execl(nft, "nft", "-f", rules, (char *)NULL);
+    _exit(127);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    msg("vm-init: nft -f %s failed (status=%d)\n", rules, status);
+  }
+}
+
+static void setup_io_mounts(void) {
+  ensure_dir("/run/.sandbox-io", 0755);
+  if (mount("guestio", "/run/.sandbox-io", "9p", 0,
+            "trans=virtio,version=9p2000.L,msize=104857600") != 0) {
+    msg("vm-init: mount 9p guestio failed: %s\n", strerror(errno));
+    return;
+  }
+  bind_mount_file("/run/.sandbox-io/cmdline.rules", "/tmp/.sandbox-cmdline.rules");
+  bind_mount_file("/run/.sandbox-io/audit.log", "/tmp/.sandbox-audit.log");
+  bind_mount_file("/run/.sandbox-io/trace.log", "/tmp/.sandbox-trace.log");
+  if (access("/run/.sandbox-io/dns.conf", R_OK) == 0) {
+    spawn_guest_daemon("/run/.sandbox-vm-dns", "/run/.sandbox-io/dns.conf");
+  }
+  if (access("/run/.sandbox-io/tls-relay.conf", R_OK) == 0) {
+    spawn_guest_daemon("/run/.sandbox-vm-tlsrelay", "/run/.sandbox-io/tls-relay.conf");
+  }
+  if (access("/run/.sandbox-io/proxy-relay.conf", R_OK) == 0) {
+    spawn_guest_daemon("/run/.sandbox-vm-tlsrelay", "/run/.sandbox-io/proxy-relay.conf");
+  }
+  if (access("/run/.sandbox-io/nft.rules", R_OK) == 0) {
+    run_guest_nft("/run/.sandbox-io/nft.rules");
+  }
+}
 
 static int mount_rootfs(void) {
   char root_mode[32];
   char net_mode[32];
   char spoof_mode[16];
+  char tls_mode[16];
+  char io_mode[16];
 
   ensure_dir("/proc", 0755);
   ensure_dir("/sys", 0755);
@@ -414,6 +603,10 @@ static int mount_rootfs(void) {
   cmdline_param("sandbox.net", net_mode, sizeof(net_mode));
   cmdline_param("sandbox.spoof", spoof_mode, sizeof(spoof_mode));
   if (spoof_mode[0] == '\0') strcpy(spoof_mode, "0");
+  cmdline_param("sandbox.tls", tls_mode, sizeof(tls_mode));
+  if (tls_mode[0] == '\0') strcpy(tls_mode, "0");
+  cmdline_param("sandbox.io", io_mode, sizeof(io_mode));
+  if (io_mode[0] == '\0') strcpy(io_mode, "0");
 
   load_modules();
 
@@ -469,6 +662,9 @@ static int mount_rootfs(void) {
   mount("tmpfs", "/newroot/tmp", "tmpfs", 0, "mode=1777");
   mount("tmpfs", "/newroot/run", "tmpfs", 0, "mode=0755");
   copy_file("/libsandbox-audit.so", "/newroot/run/.sandbox-audit.so", 0755);
+  copy_file("/sandbox-launcher", "/newroot/run/.sandbox-launcher", 0755);
+  copy_file("/sandbox-vm-dns", "/newroot/run/.sandbox-vm-dns", 0755);
+  copy_file("/sandbox-vm-tlsrelay", "/newroot/run/.sandbox-vm-tlsrelay", 0755);
   ensure_dir("/newroot/dev/pts", 0755);
   ensure_dir("/newroot/dev/shm", 01777);
   mount("devpts", "/newroot/dev/pts", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620");
@@ -490,6 +686,8 @@ static int mount_rootfs(void) {
       msg("vm-init: mount 9p spoofroot failed: %s\n", strerror(errno));
     }
   }
+  if (strcmp(tls_mode, "1") == 0) setup_tls_mounts();
+  if (strcmp(io_mode, "1") == 0) setup_io_mounts();
   return 0;
 }
 
@@ -639,7 +837,7 @@ static void apply_spoof_mounts(const char *b64) {
     }
     if (lstat(target, &tst) != 0) {
       if (strncmp(target, "/sys/", 5) == 0 || strncmp(target, "/proc/", 6) == 0) {
-        msg("vm-init: spoof target %s missing (read-only fs)\n", target);
+        /* Kernel fs is read-only; the LD_PRELOAD shim redirects these paths to /run/.sandbox-spoof. */
         continue;
       }
       if (S_ISDIR(sst.st_mode)) {
@@ -691,9 +889,40 @@ static void apply_sysctls(const char *b64) {
   free_path_list(pairs, count);
 }
 
+static long g_mem_mb = 0;
+static int g_drop_caps = 0;
+
+static void write_run_and_bind(const char *run_path, const char *data, size_t len,
+                               const char *target, mode_t mode) {
+  int fd = open(run_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  if (fd < 0) {
+    msg("vm-init: write %s failed: %s\n", run_path, strerror(errno));
+    return;
+  }
+  if (write_all(fd, data, len) != 0) {
+    msg("vm-init: write %s failed\n", run_path);
+    close(fd);
+    return;
+  }
+  close(fd);
+  bind_mount_file(run_path, target);
+}
+
+static void write_sysctl_value(const char *path, const char *value) {
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char line[64];
+  int n = snprintf(line, sizeof(line), "%s\n", value);
+  if (n > 0) write_all(fd, line, (size_t)n);
+  close(fd);
+}
+
 static void apply_setup(const char *hostname_b64, const char *hide_b64, const char *mask_b64,
                         const char *machineid_b64, const char *resolv_b64,
-                        const char *spoof_mounts_b64, const char *sysctls_b64) {
+                        const char *spoof_mounts_b64, const char *sysctls_b64,
+                        const char *passwd_b64, const char *group_b64, const char *home_b64,
+                        const char *home_uid_s, const char *home_gid_s, const char *mem_mb_s,
+                        const char *flags_b64, const char *guest_ip_b64) {
   char *hostname = b64_decode_str(hostname_b64);
   if (hostname && *hostname) {
     if (sethostname(hostname, strlen(hostname)) != 0) {
@@ -753,6 +982,53 @@ static void apply_setup(const char *hostname_b64, const char *hide_b64, const ch
 
   apply_spoof_mounts(spoof_mounts_b64);
   apply_sysctls(sysctls_b64);
+
+  if (passwd_b64 && *passwd_b64) {
+    size_t n = 0;
+    unsigned char *raw = b64_decode(passwd_b64, &n);
+    if (raw && n > 0) {
+      write_run_and_bind("/run/sandbox-passwd", (const char *)raw, n, "/etc/passwd", 0644);
+    }
+    free(raw);
+  }
+  if (group_b64 && *group_b64) {
+    size_t n = 0;
+    unsigned char *raw = b64_decode(group_b64, &n);
+    if (raw && n > 0) {
+      write_run_and_bind("/run/sandbox-group", (const char *)raw, n, "/etc/group", 0644);
+    }
+    free(raw);
+  }
+  if (home_b64 && *home_b64) {
+    char *home = b64_decode_str(home_b64);
+    if (home && *home) {
+      mkdir_p(home, 0755);
+      int uid = home_uid_s ? atoi(home_uid_s) : -1;
+      int gid = home_gid_s ? atoi(home_gid_s) : -1;
+      if (uid >= 0 || gid >= 0) {
+        if (chown(home, (uid_t)uid, (gid_t)gid) != 0) {
+          /* best effort: readonly roots cannot chown */
+        }
+      }
+    }
+    free(home);
+  }
+  g_mem_mb = mem_mb_s ? atol(mem_mb_s) : 0;
+  g_drop_caps = 0;
+  char *flags = flags_b64 ? b64_decode_str(flags_b64) : NULL;
+  if (flags && *flags) {
+    if (strstr(flags, "dropcaps")) g_drop_caps = 1;
+    if (strstr(flags, "disableuserns")) {
+      write_sysctl_value("/proc/sys/user/max_user_namespaces", "0");
+      write_sysctl_value("/proc/sys/kernel/unprivileged_userns_clone", "0");
+    }
+  }
+  free(flags);
+  if (guest_ip_b64 && *guest_ip_b64) {
+    char *ip = b64_decode_str(guest_ip_b64);
+    if (ip && *ip) set_guest_ip(ip);
+    free(ip);
+  }
 }
 
 /* ---------- jobs ---------- */
@@ -865,6 +1141,37 @@ static void exec_child(const char *command, const char *cwd, const char *env_b64
     chdir("/");
   }
 
+  if (access("/run/.sandbox-launcher", X_OK) == 0) {
+    char mem_buf[32];
+    char *largv[16];
+    int li = 0;
+    largv[li++] = "/run/.sandbox-launcher";
+    if (g_mem_mb > 0) {
+      snprintf(mem_buf, sizeof(mem_buf), "%ld", g_mem_mb);
+      largv[li++] = "--mem-mb";
+      largv[li++] = mem_buf;
+    }
+    if (g_drop_caps) largv[li++] = "--drop-caps";
+    if (access("/run/.sandbox-io/landlock.conf", R_OK) == 0) {
+      largv[li++] = "--landlock";
+      largv[li++] = "/run/.sandbox-io/landlock.conf";
+    }
+    if (access("/run/.sandbox-io/seccomp.bpf", R_OK) == 0) {
+      largv[li++] = "--seccomp";
+      largv[li++] = "/run/.sandbox-io/seccomp.bpf";
+    }
+    largv[li++] = "--";
+    largv[li++] = "/bin/sh";
+    largv[li++] = "-c";
+    largv[li++] = (char *)(command ? command : "");
+    largv[li] = NULL;
+    if (envp) {
+      execve("/run/.sandbox-launcher", largv, envp);
+    } else {
+      execve("/run/.sandbox-launcher", largv, environ);
+    }
+    _exit(127);
+  }
   char *argv[] = {"/bin/sh", "-c", (char *)(command ? command : ""), NULL};
   if (envp) {
     execve("/bin/sh", argv, envp);
@@ -1114,10 +1421,10 @@ static size_t g_line_cap = 0;
 
 static void process_line(int *ctrl_fd_ptr, char *line) {
   int ctrl_fd = *ctrl_fd_ptr;
-  char *tokens[16];
+  char *tokens[24];
   int nt = 0;
   char *p = line;
-  while (nt < 16) {
+  while (nt < 24) {
     tokens[nt++] = p;
     char *tab = strchr(p, '\t');
     if (!tab) break;
@@ -1129,7 +1436,11 @@ static void process_line(int *ctrl_fd_ptr, char *line) {
   if (strcmp(op, "SETUP") == 0 && nt >= 7) {
     const char *id = tokens[1];
     apply_setup(tokens[2], tokens[3], tokens[4], tokens[5], tokens[6],
-                nt >= 8 ? tokens[7] : NULL, nt >= 9 ? tokens[8] : NULL);
+                nt >= 8 ? tokens[7] : NULL, nt >= 9 ? tokens[8] : NULL,
+                nt >= 10 ? tokens[9] : NULL, nt >= 11 ? tokens[10] : NULL,
+                nt >= 12 ? tokens[11] : NULL, nt >= 13 ? tokens[12] : NULL,
+                nt >= 14 ? tokens[13] : NULL, nt >= 15 ? tokens[14] : NULL,
+                nt >= 16 ? tokens[15] : NULL, nt >= 17 ? tokens[16] : NULL);
     send_line(ctrl_fd, "OK\t%s\n", id);
   } else if ((strcmp(op, "RUN") == 0 || strcmp(op, "EXEC") == 0) && nt >= 8) {
     const char *id = tokens[1];

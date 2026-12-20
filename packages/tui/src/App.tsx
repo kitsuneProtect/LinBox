@@ -130,6 +130,7 @@ const SPOOF_FIELD_SPECS = [
   { id: "sp_cpu_cores", label: "CPU cores", group: "cpu", field: "cores", kind: "number", placeholder: "auto" },
   { id: "sp_cpu_threads", label: "CPU threads", group: "cpu", field: "threads", kind: "number", placeholder: "auto" },
   { id: "sp_cpu_mhz", label: "CPU MHz", group: "cpu", field: "mhz", kind: "number", placeholder: "auto" },
+  { id: "sp_cpu_rdtsc", label: "RDTSC spoof", group: "cpu", field: "rdtsc", kind: "toggle", note: "PR_SET_TSC + SIGSEGV-эмуляция RDTSC/RDTSCP (динамические бинарники; частота/смещение из seed)" },
   // Memory
   { id: "sp_memory_enabled", label: "Memory enabled", group: "memory", field: "enabled", kind: "toggle", note: "meminfo, sysfs memory/node, SMBIOS Type 16/17" },
   { id: "sp_memory_totalMb", label: "Memory total MB", group: "memory", field: "totalMb", kind: "number", placeholder: "auto" },
@@ -170,7 +171,7 @@ const SPOOF_FIELD_SPECS = [
   { id: "sp_gpu_deviceId", label: "GPU device ID", group: "gpu", field: "deviceId", kind: "text", placeholder: "auto (4 hex)" },
   { id: "sp_gpu_vramMb", label: "GPU VRAM MB", group: "gpu", field: "vramMb", kind: "number", placeholder: "auto" },
   // Network
-  { id: "sp_network_enabled", label: "Net enabled", group: "network", field: "enabled", kind: "toggle", note: "fake /sys/class/net; managed netns iface/MTU (namespace) · MAC из seed (microVM)" },
+  { id: "sp_network_enabled", label: "Net enabled", group: "network", field: "enabled", kind: "toggle", note: "fake /sys/class/net + getifaddrs/ioctl; MAC из seed (microVM), managed netns iface/MTU (namespace)" },
   { id: "sp_network_iface", label: "Net iface", group: "network", field: "iface", kind: "text", placeholder: "auto (eth0/tap0)" },
   { id: "sp_network_type", label: "Net link type", group: "network", field: "type", kind: "choice", choices: ["ethernet", "wifi"] },
   { id: "sp_network_speedMb", label: "Net speed Mbps", group: "network", field: "speedMb", kind: "number", placeholder: "auto" },
@@ -230,8 +231,8 @@ const SPOOF_FIELD_SPECS = [
   { id: "sp_tcp_sack", label: "TCP SACK", group: "tcp", field: "sack", kind: "tristate" },
   // Anti-VM
   { id: "sp_antiVm_enabled", label: "AntiVM enabled", group: "antiVm", field: "enabled", kind: "toggle", note: "anti-VM признаки" },
-  { id: "sp_antiVm_hideHypervisor", label: "AntiVM hide hypervisor", group: "antiVm", field: "hideHypervisor", kind: "toggle", note: "namespace: скрыть hypervisor bit в CPUID (нужна группа CPU)" },
-  { id: "sp_antiVm_smbios", label: "AntiVM SMBIOS", group: "antiVm", field: "smbios", kind: "toggle", note: "microVM: пока отклоняется (QEMU microvm не отдаёт SMBIOS)" },
+  { id: "sp_antiVm_hideHypervisor", label: "AntiVM hide hypervisor", group: "antiVm", field: "hideHypervisor", kind: "toggle", note: "скрыть hypervisor bit/KVM leaf (microVM: QEMU CPU + tsc clocksource; namespace: CPUID shim)" },
+  { id: "sp_antiVm_smbios", label: "AntiVM SMBIOS", group: "antiVm", field: "smbios", kind: "toggle", note: "microVM: fake DMI/SMBIOS-таблицы в госте (нужна группа DMI)" },
   { id: "sp_antiVm_diskSerial", label: "AntiVM disk serial", group: "antiVm", field: "diskSerial", kind: "toggle", note: "microVM: serial virtio-blk" },
 ] as const satisfies readonly SpoofFieldSpec[];
 
@@ -687,8 +688,8 @@ const EDIT_TREE: FormNode[] = [
 
 const MICROVM_TREE_FIELDS: FormNode[] = [
   "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
-  "filesystem", "preset", "isolationBackend", "group:microvm", "group:network", "group:privacy",
-  "group:spoofing", "group:triggers", "group:programs", "group:privileged", "group:limits",
+  "filesystem", "preset", "isolationBackend", "group:microvm", "group:network", "group:hardening", "group:privacy",
+  "group:spoofing", "group:triggers", "group:programs", "group:privileged", "group:user", "group:limits", "group:audit",
 ];
 
 function isolationBackendLabel(value: string): string {
@@ -706,21 +707,21 @@ function childrenFor(gid: GroupId, backend: string): FormNode[] {
   if (backend === "microvm") {
     switch (gid) {
       case "network":
-        return ["network", "netMode", "proxy", "proxyMode", "ports", "staticMac"];
+        return GROUP_CHILDREN.network;
       case "privacy:fingerprint":
-        return ["antiFingerprint", "fpMachineId"];
+        return ["antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp"];
       case "spoofing":
         return GROUP_CHILDREN.spoofing;
       case "spoofing:antiVm":
-        return ["sp_antiVm_enabled", "sp_antiVm_diskSerial"];
+        return ["sp_antiVm_enabled", "sp_antiVm_hideHypervisor", "sp_antiVm_smbios", "sp_antiVm_diskSerial"];
       case "spoofing:network":
-        return ["sp_network_enabled"];
+        return ["sp_network_enabled", "sp_network_iface", "sp_network_type", "sp_network_speedMb", "sp_network_mtu"];
       case "programs":
-        return ["programForce", "programStart"];
+        return ["programForce", "programStart", "cmdlineRules"];
       case "privileged":
         return ["privUid", "privGid"];
       case "limits":
-        return ["memory", "pids", "cpu", "memoryHigh", "swapMax", "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems"];
+        return ["memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax", "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems"];
       default:
         return GROUP_CHILDREN[gid] ?? [];
     }
@@ -1496,8 +1497,8 @@ export function App() {
       const enabledId = `sp_${key}_enabled` as SpoofFieldId;
       if (!Boolean(spoofGet(enabledId, isEdit))) return "off";
       if (pick(fIsolationBackend, eIsolationBackend) === "microvm") {
-        if (key === "network") return "on · MAC из seed";
-        if (key === "antiVm") return "on · disk serial";
+        if (key === "network") return "on · fake net + MAC/IP";
+        if (key === "antiVm") return "on · disk serial + hypervisor/SMBIOS";
       }
       if (key === "os") {
         const preset = resolveSpoofingOsPreset(String(spoofGet("sp_os_preset" as SpoofFieldId, isEdit)));
@@ -1614,23 +1615,16 @@ export function App() {
       case "hardening":
         return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fDropCaps() ? "" : " · caps:keep"}${fConfidential() ? " · conf" : ""} · landlock:${fLandlock() ? `${fLandlockMode()}${fLandlockNet() ? "+net" : ""}` : "off"} · ${fStrict() ? "strict" : "compat"}`;
       case "privacy": {
-        if (fIsolationBackend() === "microvm") {
-          return [fMaskSecrets() ? "secrets" : null, fMaskPaths().trim() ? `paths:${splitCsvList(fMaskPaths()).length}` : null, fAntiFingerprint() ? `machine-id:${fFpMachineId() ? "on" : "off"}` : null].filter(Boolean).join(" · ") || "off";
-        }
         const fp = [fFpMachineId() ? "id" : null, fFpPasswd() ? "passwd" : null, fFpMac() ? "mac" : null, fFpIp() ? "ip" : null].filter(Boolean);
         return [fMaskSecrets() ? "secrets" : null, fMaskPaths().trim() ? `paths:${splitCsvList(fMaskPaths()).length}` : null, fAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
       }
-      case "spoofing":
-        if (fIsolationBackend() === "microvm") {
-          return fSpoofEnabled()
-            ? `on · antiVm ${spoofGet("sp_antiVm_enabled" as SpoofFieldId, false) ? "on" : "off"} · MAC ${spoofGet("sp_network_enabled" as SpoofFieldId, false) ? "on" : "off"}`
-            : "off";
-        }
+      case "spoofing": {
         const osPreset = resolveSpoofingOsPreset(String(spoofGet("sp_os_preset" as SpoofFieldId, false)));
         const hwPreset = resolveSpoofingHardwarePreset(fSpoofHardwarePreset());
         return fSpoofEnabled()
           ? `${fSpoofProfile()} · ${fSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, false))).length}${hwPreset ? ` · hw:${hwPreset.id}` : ""}${fSpoofRandom() ? " · random" : ""}${osPreset ? ` · os:${osPreset.id}` : ""}`
           : "off";
+      }
       case "triggers": {
         const parts = [
           splitCmdList(fTrigInit()).length ? `init:${splitCmdList(fTrigInit()).length}` : null,
@@ -1646,7 +1640,7 @@ export function App() {
         const parts = [
           splitCmdList(fProgramForce()).length ? `force:${splitCmdList(fProgramForce()).length}` : null,
           splitCmdList(fProgramStart()).length ? `start:${splitCmdList(fProgramStart()).length}` : null,
-          fIsolationBackend() !== "microvm" && fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
+          fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
         ].filter(Boolean);
         return parts.length ? parts.join(" · ") : "off";
       }
@@ -1674,7 +1668,7 @@ export function App() {
           memory: fMem(), pids: fPids(), cpu: fCpu(), processMemory: fProcessMem(), memoryHigh: fMemoryHigh(),
           swapMax: fSwapMax(), cpuWeight: fCpuWeight(), ioWeight: fIoWeight(), ioMax: fIoMax(),
           cpusetCpus: fCpusetCpus(), cpusetMems: fCpusetMems(),
-        }, { omitProcessMemory: fIsolationBackend() === "microvm" });
+        });
       default:
         return nestedGroupSummary(gid, false);
     }
@@ -1719,23 +1713,16 @@ export function App() {
       case "hardening":
         return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eDropCaps() ? "" : " · caps:keep"}${eConfidential() ? " · conf" : ""} · landlock:${eLandlock() ? `${eLandlockMode()}${eLandlockNet() ? "+net" : ""}` : "off"} · ${eStrict() ? "strict" : "compat"}`;
       case "privacy": {
-        if (eIsolationBackend() === "microvm") {
-          return [eMaskSecrets() ? "secrets" : null, eMaskPaths().trim() ? `paths:${splitCsvList(eMaskPaths()).length}` : null, eAntiFingerprint() ? `machine-id:${eFpMachineId() ? "on" : "off"}` : null].filter(Boolean).join(" · ") || "off";
-        }
         const fp = [eFpMachineId() ? "id" : null, eFpPasswd() ? "passwd" : null, eFpMac() ? "mac" : null, eFpIp() ? "ip" : null].filter(Boolean);
         return [eMaskSecrets() ? "secrets" : null, eMaskPaths().trim() ? `paths:${splitCsvList(eMaskPaths()).length}` : null, eAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
       }
-      case "spoofing":
-        if (eIsolationBackend() === "microvm") {
-          return eSpoofEnabled()
-            ? `on · antiVm ${spoofGet("sp_antiVm_enabled" as SpoofFieldId, true) ? "on" : "off"} · MAC ${spoofGet("sp_network_enabled" as SpoofFieldId, true) ? "on" : "off"}`
-            : "off";
-        }
+      case "spoofing": {
         const osPreset = resolveSpoofingOsPreset(String(spoofGet("sp_os_preset" as SpoofFieldId, true)));
         const hwPreset = resolveSpoofingHardwarePreset(eSpoofHardwarePreset());
         return eSpoofEnabled()
           ? `${eSpoofProfile()} · ${eSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, true))).length}${hwPreset ? ` · hw:${hwPreset.id}` : ""}${eSpoofRandom() ? " · random" : ""}${osPreset ? ` · os:${osPreset.id}` : ""}`
           : "off";
+      }
       case "triggers": {
         const parts = [
           splitCmdList(eTrigInit()).length ? `init:${splitCmdList(eTrigInit()).length}` : null,
@@ -1751,7 +1738,7 @@ export function App() {
         const parts = [
           splitCmdList(eProgramForce()).length ? `force:${splitCmdList(eProgramForce()).length}` : null,
           splitCmdList(eProgramStart()).length ? `start:${splitCmdList(eProgramStart()).length}` : null,
-          eIsolationBackend() !== "microvm" && eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
+          eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
         ].filter(Boolean);
         return parts.length ? parts.join(" · ") : "off";
       }
@@ -1779,7 +1766,7 @@ export function App() {
           memory: eMem(), pids: ePids(), cpu: eCpu(), processMemory: eProcessMem(), memoryHigh: eMemoryHigh(),
           swapMax: eSwapMax(), cpuWeight: eCpuWeight(), ioWeight: eIoWeight(), ioMax: eIoMax(),
           cpusetCpus: eCpusetCpus(), cpusetMems: eCpusetMems(),
-        }, { omitProcessMemory: eIsolationBackend() === "microvm" });
+        });
       default:
         return nestedGroupSummary(gid, true);
     }
@@ -2227,8 +2214,8 @@ Esc clears the selection.
         const p = resolveSpoofingBrowserProfile(String(val()));
         return p ? `${p.label} · ${p.family} · ${p.platforms.join("/")}` : "auto (совместимый с OS preset профиль)";
       }
-      if (id === "sp_antiVm_enabled") return microvm() ? "disk serial + сетевой MAC" : "скрыть hypervisor bit в CPUID";
-      if (id === "sp_network_enabled") return microvm() ? "MAC из seed для virtio-net (если Static MAC пуст)" : spec.note;
+      if (id === "sp_antiVm_enabled") return microvm() ? "disk serial + hypervisor/SMBIOS + MAC" : "скрыть hypervisor bit в CPUID";
+      if (id === "sp_network_enabled") return microvm() ? "fake net + MAC/IP в госте (MAC из seed для virtio-net)" : spec.note;
       return spec.note;
     };
     if (spec.kind === "toggle") {
@@ -2674,9 +2661,9 @@ Esc clears the selection.
             antiFingerprint: fAntiFingerprint(),
             fingerprint: {
               machineId: fFpMachineId(),
-              passwd: microvm ? false : fFpPasswd(),
-              mac: microvm ? false : fFpMac(),
-              ip: microvm ? false : fFpIp(),
+              passwd: fFpPasswd(),
+              mac: fFpMac(),
+              ip: fFpIp(),
             },
           },
           spoofing: spoofingInput,
@@ -3166,9 +3153,9 @@ Esc clears the selection.
           antiFingerprint: eAntiFingerprint(),
           fingerprint: {
             machineId: eFpMachineId(),
-            passwd: microvm ? false : eFpPasswd(),
-            mac: microvm ? false : eFpMac(),
-            ip: microvm ? false : eFpIp(),
+            passwd: eFpPasswd(),
+            mac: eFpMac(),
+            ip: eFpIp(),
           },
         },
         spoofing: spoofingInput,
@@ -5620,7 +5607,7 @@ Esc clears the selection.
           </box>
         );
       case "network":
-        return <ToggleRow indent={indent} label="Network" focused={field() === "network"} compat={newCompat("network")} innerWidth={formInnerWidth()} on={fNet()} note={fIsolationBackend() === "microvm" ? "QEMU user-net when on (isolated when off)" : "isolated netns when false"} />;
+        return <ToggleRow indent={indent} label="Network" focused={field() === "network"} compat={newCompat("network")} innerWidth={formInnerWidth()} on={fNet()} note={fIsolationBackend() === "microvm" ? "QEMU user-net when on (guest nft/DNS/TLS relay when managed)" : "isolated netns when false"} />;
       case "netMode":
         return (
           <ChoiceRow
@@ -5628,7 +5615,7 @@ Esc clears the selection.
             label="Net mode"
             value={fNetMode()}
             focused={field() === "netMode"} compat={newCompat("netMode")} innerWidth={formInnerWidth()}
-            note={fIsolationBackend() === "microvm" ? (fNetMode() === "host" ? "QEMU user-net (10.0.2.15)" : "no NIC") : fNetMode() === "managed" ? "netns + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
+            note={fIsolationBackend() === "microvm" ? (fNetMode() === "isolated" ? "no NIC" : fNetMode() === "managed" ? "QEMU user-net + guest nftables/DNS" : "QEMU user-net (10.0.2.15)") : fNetMode() === "managed" ? "netns + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
           />
         );
       case "netBackend":
@@ -5720,9 +5707,9 @@ Esc clears the selection.
       case "maskSecrets":
         return <ToggleRow indent={indent} label="Mask secrets" focused={field() === "maskSecrets"} compat={newCompat("maskSecrets")} innerWidth={formInnerWidth()} on={fMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
       case "antiFingerprint":
-        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={field() === "antiFingerprint"} compat={newCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={fAntiFingerprint()} note={fIsolationBackend() === "microvm" ? "machine-id гостя (детерминирован)" : "machine-id · passwd · MAC/IP"} />;
+        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={field() === "antiFingerprint"} compat={newCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={fAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
       case "spoofEnabled":
-        return <ToggleRow indent={indent} label="Spoofing" focused={field() === "spoofEnabled"} compat={newCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={fSpoofEnabled()} note={fIsolationBackend() === "microvm" ? "microVM: DMI/CPU/RAM/OS/antiVM в госте (без GUI)" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
+        return <ToggleRow indent={indent} label="Spoofing" focused={field() === "spoofEnabled"} compat={newCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={fSpoofEnabled()} note={fIsolationBackend() === "microvm" ? "microVM: DMI/CPU/CPUID/RDTSC/OS/browser/TLS/antiVM в госте" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/RDTSC/TCP)"} />;
       case "spoofProfile":
         return (
           <ChoiceRow
@@ -5999,7 +5986,7 @@ Esc clears the selection.
           </box>
         );
       case "network":
-        return <ToggleRow indent={indent} label="Network" focused={eField() === "network"} compat={editCompat("network")} innerWidth={formInnerWidth()} on={eNet()} note={eIsolationBackend() === "microvm" ? "QEMU user-net when on (isolated when off)" : "isolated netns when false"} />;
+        return <ToggleRow indent={indent} label="Network" focused={eField() === "network"} compat={editCompat("network")} innerWidth={formInnerWidth()} on={eNet()} note={eIsolationBackend() === "microvm" ? "QEMU user-net when on (guest nft/DNS/TLS relay when managed)" : "isolated netns when false"} />;
       case "netMode":
         return (
           <ChoiceRow
@@ -6007,7 +5994,7 @@ Esc clears the selection.
             label="Net mode"
             value={eNetMode()}
             focused={eField() === "netMode"} compat={editCompat("netMode")} innerWidth={formInnerWidth()}
-            note={eIsolationBackend() === "microvm" ? (eNetMode() === "host" ? "QEMU user-net (10.0.2.15)" : "no NIC") : eNetMode() === "managed" ? "netns + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
+            note={eIsolationBackend() === "microvm" ? (eNetMode() === "isolated" ? "no NIC" : eNetMode() === "managed" ? "QEMU user-net + guest nftables/DNS" : "QEMU user-net (10.0.2.15)") : eNetMode() === "managed" ? "netns + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
           />
         );
       case "netBackend":
@@ -6099,9 +6086,9 @@ Esc clears the selection.
       case "maskSecrets":
         return <ToggleRow indent={indent} label="Mask secrets" focused={eField() === "maskSecrets"} compat={editCompat("maskSecrets")} innerWidth={formInnerWidth()} on={eMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
       case "antiFingerprint":
-        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={eField() === "antiFingerprint"} compat={editCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={eAntiFingerprint()} note={eIsolationBackend() === "microvm" ? "machine-id гостя (детерминирован)" : "machine-id · passwd · MAC/IP"} />;
+        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={eField() === "antiFingerprint"} compat={editCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={eAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
       case "spoofEnabled":
-        return <ToggleRow indent={indent} label="Spoofing" focused={eField() === "spoofEnabled"} compat={editCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={eSpoofEnabled()} note={eIsolationBackend() === "microvm" ? "microVM: DMI/CPU/RAM/OS/antiVM в госте (без GUI)" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
+        return <ToggleRow indent={indent} label="Spoofing" focused={eField() === "spoofEnabled"} compat={editCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={eSpoofEnabled()} note={eIsolationBackend() === "microvm" ? "microVM: DMI/CPU/CPUID/RDTSC/OS/browser/TLS/antiVM в госте" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/RDTSC/TCP)"} />;
       case "spoofProfile":
         return (
           <ChoiceRow

@@ -66,7 +66,7 @@ export interface CompatSnapshot {
 }
 
 export const SPOOF_GROUP_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  cpu: ["sp_cpu_brand", "sp_cpu_vendor", "sp_cpu_cores", "sp_cpu_threads", "sp_cpu_mhz"],
+  cpu: ["sp_cpu_brand", "sp_cpu_vendor", "sp_cpu_cores", "sp_cpu_threads", "sp_cpu_mhz", "sp_cpu_rdtsc"],
   memory: [
     "sp_memory_totalMb", "sp_memory_type", "sp_memory_speedMhz", "sp_memory_modules",
     "sp_memory_manufacturer", "sp_memory_partNumber", "sp_memory_serial", "sp_memory_formFactor",
@@ -161,10 +161,7 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
 
   // Isolation backend / container / GUI
   if (microvm) {
-    force("sp_antiVm_hideHypervisor", false, "microVM: hideHypervisor не поддерживается (ломает kvmclock)");
-    force("sp_antiVm_smbios", false, "microVM: SMBIOS-таблица не отдаётся, DMI спуфится файлами");
     force("sp_monitors_enabled", false, "microVM headless: мониторы/Wayland не пробрасываются");
-    force("sp_browser_enabled", false, "microVM: TLS/UA-перехват не поддерживается");
     if (s.existingEncryptionEnabled) {
       force("isolationBackend", "namespace", "microVM несовместим с уже включённым шифрованным контейнером; создайте новый бокс");
     } else {
@@ -179,39 +176,33 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
     for (const id of ["protect", "clipboard", "pulseOnly", "dbusFilter", "dbusAllow", "dbusDeny"]) {
       lock(id, "microVM headless: GUI недоступен");
     }
-    restrict("netMode", ["isolated", "host"], "microVM: только isolated или host (QEMU user-net)");
-    if (managed) {
-      force("netMode", "isolated", "microVM: managed netns/nftables недоступны");
-    }
-    for (const id of ["netBackend", "dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers", "rules", "staticIp", "incoming"]) {
-      lock(id, "microVM: доступен только QEMU user-net (без nftables/DNS/static IP)");
-    }
-    force("rules", "", "microVM: nftables недоступен");
-    force("staticIp", "", "microVM: static IP недоступен");
-    force("dnsEnabled", false, "microVM: DNS-политика недоступна");
-    force("dnsMode", "any", "microVM: DNS-политика недоступна");
-    force("dnsAllow", "", "microVM: DNS-политика недоступна");
-    force("dnsDeny", "", "microVM: DNS-политика недоступна");
-    force("dnsServers", "", "microVM: DNS-политика недоступна");
-    force("incoming", "deny", "microVM: incoming=allow недоступен");
+    restrict("netMode", ["isolated", "host", "managed"], "microVM: QEMU user-net + гостевой nftables/DNS");
+    lock("netBackend", "microVM: QEMU user-net (backend не используется)");
     force("netBackend", "auto", "microVM: backend не используется");
-    if (isolatedNet || managed) {
-      lock("proxy", "требуется Network = host (QEMU user-net)");
+    force("staticIp", "", "microVM: static IP недоступен (QEMU user-net использует 10.0.2.15/24)");
+    lock("staticIp", "microVM: static IP недоступен (QEMU user-net использует 10.0.2.15/24)");
+    if (isolatedNet) {
+      lock("proxy", "сеть isolated: proxy не используется");
       force("proxyMode", "off", "сеть isolated: proxy не используется");
       lock("proxyMode", "сеть isolated: proxy не используется");
-      lock("ports", "требуется Network = host (QEMU user-net)");
-      lock("staticMac", "требуется Network = host (QEMU user-net)");
-      if (spoofOn) warn("sp_network_enabled", "требуется Network = host");
+      lock("ports", "сеть isolated: порты не используются");
+      lock("staticMac", "сеть isolated: NIC отсутствует");
+      lock("rules", "сеть isolated: правила не применяются");
+      lock("dnsEnabled", "сеть isolated: DNS не используется");
+      lock("dnsMode", "сеть isolated: DNS не используется");
+      lock("dnsAllow", "сеть isolated: DNS не используется");
+      lock("dnsDeny", "сеть isolated: DNS не используется");
+      lock("dnsServers", "сеть isolated: DNS не используется");
+      lock("incoming", "сеть isolated: входящие соединения недоступны");
+      force("incoming", "deny", "сеть isolated: входящие соединения недоступны");
+      if (spoofOn) warn("sp_network_enabled", "в isolated показывается только lo");
     } else {
       if (!proxy) {
         force("proxyMode", "off", "сначала укажите Proxy URL");
         lock("proxyMode", "сначала укажите Proxy URL");
       } else {
-        restrict("proxyMode", ["off", "env"], "microVM: только env/off proxy");
-        if (s.proxyMode === "transparent" || s.proxyMode === "both") {
-          force("proxyMode", "env", "microVM: только env/off proxy");
-        }
-        warn("proxy", "env-прокси: URL должен быть доступен из гостя (хост — 10.0.2.2)");
+        restrict("proxyMode", ["off", "env", "transparent", "both"], "microVM: env/transparent/both через гостевой relay");
+        warn("proxy", "прокси: URL должен быть доступен из гостя (хост — 10.0.2.2; localhost переписывается на 10.0.2.2)");
       }
       const badPort = firstPortBelow1024(s.ports);
       if (badPort !== undefined) {
@@ -222,6 +213,9 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
       }
       if (spoofOn && s.staticMac.trim()) {
         warn("sp_network_enabled", "Static MAC перекрывает spoofing.network MAC");
+      }
+      if (managed) {
+        warn("rules", "microVM managed: nftables и DNS-фильтр применяются внутри гостя");
       }
     }
     if (s.filesystemMode !== "overlay") {
@@ -234,16 +228,7 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
     ) {
       warn("memory", `memory.max < RAM гостя (${vmMemoryMb} MB) + overhead QEMU — VM может быть убита OOM`);
     }
-    lock("processMemoryMb", "namespace-only: RLIMIT launcher не применяется в microVM");
-    warn("seccomp", "namespace-only: seccomp не применяется в microVM");
-    warn("seccompMode", "namespace-only: seccomp не применяется в microVM");
-    warn("landlock", "namespace-only: Landlock не применяется в microVM");
-    warn("landlockMode", "namespace-only: Landlock не применяется в microVM");
-    warn("confidential", "namespace-only: не применяется в microVM");
-    warn("cmdlineRules", "namespace-only: CustomProcessCommandLine не применяется в microVM");
-    warn("audit", "namespace-only: audit shim не применяется в microVM");
-    warn("trace", "namespace-only: trace shim не применяется в microVM");
-    warn("spoofProfile", "microVM: мониторы/Wayland недоступны, остальные spoof-группы применяются в госте");
+    warn("spoofProfile", "microVM: мониторы/Wayland недоступны; CPUID/hideHypervisor/TSC — QEMU CPU + shim, browser — host-хелпер");
   } else {
     if (s.existingEncryptionEnabled) {
       lock("rootProtection", "нельзя изменить после инициализации контейнера");
@@ -323,8 +308,6 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
   // Privacy / fingerprinting dependencies
   if (!s.antiFingerprint) {
     for (const id of ["fpMachineId", "fpPasswd", "fpMac", "fpIp"]) lock(id, "требуется Anti-fingerprint");
-  } else if (microvm && !s.fpMachineId) {
-    warn("antiFingerprint", "в microVM доступен только machine-id — включите FP machine-id");
   }
 
   // Spoofing compatibility
@@ -337,14 +320,9 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
     for (const g of SPOOF_GROUP_KEYS) {
       const gid = `sp_${g}_enabled`;
       const groupOn = spoofGroupOn(g);
-      if (g === "tcp" && !managed) {
+      if (g === "tcp" && !managed && !microvm) {
         force(gid, false, "TCP-профиль требует Network = managed");
         for (const f of SPOOF_GROUP_FIELDS[g]) lock(f, "TCP-профиль требует Network = managed");
-        continue;
-      }
-      if (g === "browser" && microvm) {
-        force(gid, false, "microVM: TLS/UA-перехват не поддерживается");
-        for (const f of SPOOF_GROUP_FIELDS[g]) lock(f, "microVM: TLS/UA-перехват не поддерживается");
         continue;
       }
       if (!groupOn) {
@@ -358,7 +336,12 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
         warn("sp_antiVm_smbios", "SMBIOS anti-VM применяется только в microVM");
         if (!spoofGroupOn("cpu")) warn("sp_antiVm_hideHypervisor", "не применяется: группа CPU выключена");
       }
-      if (g === "browser" && !microvm) {
+      if (g === "antiVm" && microvm) {
+        if (spoofField("sp_antiVm_smbios") && !spoofGroupOn("dmi")) {
+          warn("sp_antiVm_smbios", "включите группу DMI, чтобы подменить SMBIOS/DMI-таблицы");
+        }
+      }
+      if (g === "browser") {
         const osPreset = String(spoofField("sp_os_preset") || "auto");
         const platform = resolveSpoofingBrowserPlatform({
           preset: osPreset === "auto" ? undefined : (osPreset as SpoofingOsPresetId),
@@ -370,8 +353,10 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
           const prof = resolveSpoofingBrowserProfile(chosen);
           err("sp_browser_profile", `профиль ${prof?.label ?? chosen} несовместим с OS-платформой ${platform}; выберите ${allowedProfiles.slice(1).join("/")}`);
         }
-        if (hostNet) {
-          warn(gid, "host-сеть: перехват только proxy-aware приложений (env proxy); managed — прозрачный 80/443");
+        if (hostNet || (microvm && !isolatedNet)) {
+          warn(gid, microvm
+            ? "microVM: перехват через host-хелпер + guest relay (env proxy, Chromium flags, прозрачный redirect 443)"
+            : "host-сеть: перехват только proxy-aware приложений (env proxy); managed — прозрачный 80/443");
         } else if (isolatedNet) {
           warn(gid, "сеть isolated: TLS/UA-перехват не применяется (нет egress)");
         }

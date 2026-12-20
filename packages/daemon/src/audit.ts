@@ -35,11 +35,13 @@ interface ProcRecord {
 }
 
 function auditLogPath(config: BoxConfig): string {
-  return path.join(boxPaths(config.name, config.storagePath, config.ramDisk).root, "audit.log");
+  const root = boxPaths(config.name, config.storagePath, config.ramDisk).root;
+  return config.isolation?.backend === "microvm" ? path.join(root, "vmio", "audit.log") : path.join(root, "audit.log");
 }
 
 function traceLogPath(config: BoxConfig): string {
-  return path.join(boxPaths(config.name, config.storagePath, config.ramDisk).root, "trace.log");
+  const root = boxPaths(config.name, config.storagePath, config.ramDisk).root;
+  return config.isolation?.backend === "microvm" ? path.join(root, "vmio", "trace.log") : path.join(root, "trace.log");
 }
 
 function readJsonLines(file: string, tail = 8000): RawEvent[] {

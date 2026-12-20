@@ -101,7 +101,7 @@ Usage:
                  [--spoof-browser-bypass HOSTS] [--spoof-browser-fail-mode fail-closed|fail-open]
                  [--spoof-browser-block-quic|--no-spoof-browser-block-quic] [--spoof-browser-js|--no-spoof-browser-js]
                  [--spoof-battery|--no-spoof-battery] [--spoof-tcp-profile linux|windows|macos]
-                 [--spoof-cpu-brand STR] [--spoof-cpu-cores N] [--spoof-cpu-threads N] [--spoof-cpu-mhz N]
+                 [--spoof-cpu-brand STR] [--spoof-cpu-cores N] [--spoof-cpu-threads N] [--spoof-cpu-mhz N] [--spoof-rdtsc|--no-spoof-rdtsc]
                  [--spoof-memory-mb N] [--spoof-memory-type DDR4|DDR5] [--spoof-memory-speed N] [--spoof-memory-modules N]
                  [--spoof-memory-vendor STR] [--spoof-memory-part STR] [--spoof-memory-serial STR] [--spoof-memory-form DIMM|SODIMM]
                  [--spoof-dmi-sys-vendor STR] [--spoof-dmi-product STR] [--spoof-dmi-serial STR] [--spoof-dmi-uuid UUID]
@@ -154,7 +154,7 @@ Usage:
                  [--spoof-browser-bypass HOSTS] [--spoof-browser-fail-mode fail-closed|fail-open]
                  [--spoof-browser-block-quic|--no-spoof-browser-block-quic] [--spoof-browser-js|--no-spoof-browser-js]
                  [--spoof-battery|--no-spoof-battery] [--spoof-tcp-profile ...] [--spoof-cpu-brand STR] [--spoof-cpu-cores N]
-                 [--spoof-cpu-threads N] [--spoof-cpu-mhz N] [--spoof-memory-mb N] [--spoof-memory-type ...] [--spoof-memory-speed N]
+                 [--spoof-cpu-threads N] [--spoof-cpu-mhz N] [--spoof-rdtsc|--no-spoof-rdtsc] [--spoof-memory-mb N] [--spoof-memory-type ...] [--spoof-memory-speed N]
                  [--spoof-memory-modules N] [--spoof-memory-vendor STR] [--spoof-memory-part STR] [--spoof-memory-serial STR] [--spoof-memory-form DIMM|SODIMM]
                  [--spoof-dmi-sys-vendor STR] [--spoof-dmi-product STR] [--spoof-dmi-serial STR] [--spoof-dmi-uuid UUID]
                  [--spoof-dmi-board-vendor STR] [--spoof-dmi-board-name STR] [--spoof-dmi-board-serial STR] [--spoof-dmi-chassis-type N]
@@ -837,7 +837,14 @@ function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, strin
     next = mergeSpoofingConfig(next, parsed as SpoofingInput);
   }
   const patch: Record<string, unknown> = {};
-  if (flags["--spoof"] === true) patch.enabled = true;
+  if (flags["--spoof"] === true) {
+    patch.enabled = true;
+    if (flags["--no-spoof-rdtsc"] !== true) {
+      const cpuPatch = (patch.cpu as Record<string, unknown> | undefined) ?? {};
+      if (cpuPatch.rdtsc === undefined) cpuPatch.rdtsc = true;
+      patch.cpu = cpuPatch;
+    }
+  }
   if (flags["--no-spoof"] === true) patch.enabled = false;
   if (flags["--spoof-random"] === true) patch.random = true;
   if (flags["--no-spoof-random"] === true) patch.random = false;
@@ -970,6 +977,11 @@ function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, strin
   numOpt("--spoof-cpu-cores", "cpu", "cores");
   numOpt("--spoof-cpu-threads", "cpu", "threads");
   numOpt("--spoof-cpu-mhz", "cpu", "mhz");
+  if (flags["--spoof-rdtsc"] === true || flags["--no-spoof-rdtsc"] === true) {
+    const g = (patch.cpu as Record<string, unknown> | undefined) ?? {};
+    g.rdtsc = flags["--spoof-rdtsc"] === true;
+    patch.cpu = g;
+  }
   numOpt("--spoof-memory-mb", "memory", "totalMb");
   strOpt("--spoof-memory-type", "memory", "type");
   numOpt("--spoof-memory-speed", "memory", "speedMhz");

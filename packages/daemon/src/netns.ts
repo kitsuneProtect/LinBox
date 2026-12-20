@@ -123,7 +123,7 @@ export function parseProxyUrl(input: string): ParsedProxy {
   };
 }
 
-export function validateNetworkConfig(network: NetworkConfig): void {
+export function validateNetworkConfig(network: NetworkConfig, opts: { allowHostTransparent?: boolean } = {}): void {
   if (network.backend !== undefined) {
     const valid: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth"];
     if (!valid.includes(network.backend)) throw new Error(`Invalid network backend: ${network.backend}`);
@@ -131,7 +131,11 @@ export function validateNetworkConfig(network: NetworkConfig): void {
   if ((network.proxyMode === "transparent" || network.proxyMode === "both") && !network.proxy) {
     throw new Error(`network.proxyMode="${network.proxyMode}" requires network.proxy`);
   }
-  if ((network.proxyMode === "transparent" || network.proxyMode === "both") && network.mode !== "managed") {
+  if (
+    (network.proxyMode === "transparent" || network.proxyMode === "both") &&
+    network.mode !== "managed" &&
+    !(opts.allowHostTransparent && network.mode === "host")
+  ) {
     throw new Error(`network.proxyMode="${network.proxyMode}" requires network.mode="managed"`);
   }
   if (network.proxy) parseProxyUrl(network.proxy);
@@ -376,6 +380,12 @@ export interface NftBuildOptions {
   ipv6?: boolean;
   /** Clamp TCP MSS in SYN packets (spoofing.tcp.mss) */
   tcpMss?: number;
+  /** Redirect port 53 to SANDBOX_DNS_PORT (default true; false for guest-side DNS proxy) */
+  dnsRedirect?: boolean;
+  /** Destination ports redirected to tlsPort (default "{ 80, 443 }") */
+  tlsPorts?: string;
+  /** Default-deny egress/ingress policy (default true; false keeps accept + only marks/blockQuic) */
+  defaultDeny?: boolean;
 }
 
 function buildNatTable(
@@ -391,8 +401,10 @@ function buildNatTable(
   lines.push("  chain output {");
   lines.push("    type nat hook output priority dstnat; policy accept;");
   lines.push("    meta mark 0x3 return");
-  lines.push(`    udp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
-  lines.push(`    tcp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
+  if (opts.dnsRedirect !== false) {
+    lines.push(`    udp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
+    lines.push(`    tcp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
+  }
   const loopback = family === 4 ? "127.0.0.0/8" : "::1/128";
   const addrKw = family === 4 ? "ip" : "ip6";
   const tlsPort = opts.tlsPort;
@@ -402,7 +414,7 @@ function buildNatTable(
       lines.push(`    ${addrKw} daddr ${proxy.connectHost} tcp dport ${proxy.port} return`);
     }
     if (tlsPort) {
-      lines.push(`    tcp dport { 80, 443 } meta mark set 0x1 redirect to :${tlsPort}`);
+      lines.push(`    tcp dport ${opts.tlsPorts ?? "{ 80, 443 }"} meta mark set 0x1 redirect to :${tlsPort}`);
     }
     if (transparentPort && proxy) {
       for (const rule of network.rules) {
@@ -469,7 +481,8 @@ export function buildNftRuleset(
   }
   lines.push("  }");
   lines.push("  chain output {");
-  lines.push("    type filter hook output priority filter; policy drop;");
+  const defaultDeny = opts.defaultDeny !== false;
+  lines.push(`    type filter hook output priority filter; policy ${defaultDeny ? "drop" : "accept"};`);
   lines.push('    oif "lo" accept');
   lines.push("    ct state established,related accept");
   if (ipv6) {
@@ -487,13 +500,15 @@ export function buildNftRuleset(
   if (opts.blockQuic) {
     lines.push(`    meta l4proto udp th dport 443 counter drop${nftComment("block QUIC for TLS interception")}`);
   }
-  for (const rule of network.rules) {
-    const match = nftFilterMatch(rule);
-    const verdict = rule.action === "allow" ? "accept" : "drop";
-    const prefix = match.length > 0 ? `${match.join(" ")} ` : "";
-    lines.push(`    ${prefix}counter ${verdict}${nftComment(rule.comment ?? `${rule.action} rule`)}`);
+  if (defaultDeny) {
+    for (const rule of network.rules) {
+      const match = nftFilterMatch(rule);
+      const verdict = rule.action === "allow" ? "accept" : "drop";
+      const prefix = match.length > 0 ? `${match.join(" ")} ` : "";
+      lines.push(`    ${prefix}counter ${verdict}${nftComment(rule.comment ?? `${rule.action} rule`)}`);
+    }
+    lines.push(`    counter drop${nftComment("egress default deny")}`);
   }
-  lines.push(`    counter drop${nftComment("egress default deny")}`);
   lines.push("  }");
   lines.push("  chain forward {");
   lines.push("    type filter hook forward priority filter; policy drop;");

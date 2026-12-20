@@ -168,7 +168,7 @@ export function createBox(input: CreateBoxInput): BoxConfig {
     config.spoofing = { ...config.spoofing, seed: randomBytes(16).toString("hex") };
   }
   try {
-    validateNetworkConfig(config.network);
+    validateNetworkConfig(config.network, { allowHostTransparent: config.isolation?.backend === "microvm" });
     validateSecurityConfig(config.security);
     validatePrivacyConfig(config.privacy);
     validateSpoofingConfig(config.spoofing);
@@ -340,7 +340,7 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     updatedAt: new Date().toISOString(),
   };
   try {
-    validateNetworkConfig(next.network);
+    validateNetworkConfig(next.network, { allowHostTransparent: next.isolation?.backend === "microvm" });
     validateSecurityConfig(next.security);
     validatePrivacyConfig(next.privacy);
     validateSpoofingConfig(next.spoofing);

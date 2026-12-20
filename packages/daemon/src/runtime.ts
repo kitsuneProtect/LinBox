@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   closeSync,
+  copyFileSync,
   readFileSync,
   writeFileSync,
   appendFileSync,
@@ -86,6 +87,7 @@ import {
   browserTlsEnv,
   findFreeLoopbackPort,
   prepareBrowserTls,
+  stageGuestTlsFiles,
   tlsProxyCredentials,
   updateChromiumProxyAuth,
   tlsProxyUrl,
@@ -100,6 +102,7 @@ import {
   spawnInMicroVm,
   startMicroVm,
   stopMicroVm,
+  type VmGuestSetup,
 } from "./microvm";
 
 const children = new Map<string, ChildProcess>();
@@ -604,11 +607,11 @@ async function startHostTlsHelper(
   name: string,
   config: BoxConfig,
   logFile: string,
-): Promise<{ plan: BrowserTlsPlan; url: string } | null> {
+): Promise<{ plan: BrowserTlsPlan; url: string; guestUrl: string } | null> {
   const plan = prepareBrowserTls(name, config);
   if (!plan) return null;
   if (config.network.mode === "isolated") {
-    return { plan, url: "" };
+    return { plan, url: "", guestUrl: "" };
   }
   stopHostTlsHelper(name, config);
   const port = await findFreeLoopbackPort();
@@ -660,7 +663,11 @@ async function startHostTlsHelper(
     throw new RpcError("TLS_HELPER_FAILED", `sandbox-tlsproxy did not become ready${tail ? `:\n${tail}` : ""}`);
   }
   child.unref();
-  return { plan, url: tlsProxyUrl("127.0.0.1", port, creds) };
+  return {
+    plan,
+    url: tlsProxyUrl("127.0.0.1", port, creds),
+    guestUrl: tlsProxyUrl("10.0.2.2", port, creds),
+  };
 }
 
 function cleanupManagedFiles(name: string, config?: BoxConfig): void {
@@ -682,16 +689,18 @@ function cleanupManagedFiles(name: string, config?: BoxConfig): void {
 
 function auditLogPath(name: string, config: BoxConfig): string {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
-  ensureDir(p.root);
-  const file = path.join(p.root, "audit.log");
+  const dir = config.isolation?.backend === "microvm" ? path.join(p.root, "vmio") : p.root;
+  ensureDir(dir);
+  const file = path.join(dir, "audit.log");
   if (!existsSync(file)) writeFileSync(file, "", { mode: 0o600 });
   return file;
 }
 
 function traceLogPath(name: string, config: BoxConfig): string {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
-  ensureDir(p.root);
-  const file = path.join(p.root, "trace.log");
+  const dir = config.isolation?.backend === "microvm" ? path.join(p.root, "vmio") : p.root;
+  ensureDir(dir);
+  const file = path.join(dir, "trace.log");
   if (!existsSync(file)) writeFileSync(file, "", { mode: 0o600 });
   return file;
 }
@@ -718,10 +727,11 @@ function hexField(value?: string): string {
   return Buffer.from(value ?? "", "utf8").toString("hex");
 }
 
-function ensureCmdlineRulesFile(name: string, config: BoxConfig, tlsProxyUrlValue?: string): string {
+function ensureCmdlineRulesFile(name: string, config: BoxConfig, tlsProxyUrlValue?: string, outFile?: string): string {
   const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   ensureDir(p.root);
-  const file = path.join(p.root, "cmdline.rules");
+  const file = outFile ?? path.join(p.root, "cmdline.rules");
+  ensureDir(path.dirname(file));
   const rules: Array<{
     exe: string;
     action: string;
@@ -851,6 +861,20 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
     if (!config.gui.dbus || (dbusFiltered && !a11yAllowed)) env.GTK_A11Y = "none";
   }
   Object.assign(env, spoofShimEnv(config));
+  if (config.privacy?.fingerprint?.ip || config.privacy?.fingerprint?.mac) {
+    try {
+      const id = deriveNetworkIdentity(config.name, config.network, "pasta");
+      env.SANDBOX_SPOOF_NET = "1";
+      if (!env.SANDBOX_SPOOF_IFACE) env.SANDBOX_SPOOF_IFACE = "eth0";
+      if (config.privacy.fingerprint.ip) {
+        env.SANDBOX_SPOOF_IP = id.ip;
+        env.SANDBOX_SPOOF_PREFIX = "24";
+      }
+      if (config.privacy.fingerprint.mac) env.SANDBOX_SPOOF_MAC = id.mac;
+    } catch {
+      /* ignore */
+    }
+  }
   Object.assign(env, browserTlsEnv(config));
   Object.assign(env, config.env);
   const proxyMode = config.network.proxyMode;
@@ -865,8 +889,8 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
   return env;
 }
 
-export function microVmEnv(config: BoxConfig): Record<string, string> {
-  const env = boxEnv(config, getGuiHostInfo());
+export function microVmEnv(config: BoxConfig, tlsProxyUrlValue?: string): Record<string, string> {
+  const env = boxEnv(config, getGuiHostInfo(), tlsProxyUrlValue);
   // The microVM backend is headless: do not point guest apps at host sockets that are not passed through.
   for (const key of [
     "XDG_RUNTIME_DIR",
@@ -879,18 +903,290 @@ export function microVmEnv(config: BoxConfig): Record<string, string> {
   ]) {
     delete env[key];
   }
-  // The microVM backend keeps the host home/user environment for now (guest rootfs has no /home/<sandbox>).
-  env.HOME = homePath();
-  env.USER = userName();
-  env.LOGNAME = userName();
-  Object.assign(env, config.env);
-  if (config.spoofing?.enabled) {
+  const boxUser = resolveBoxUser(config);
+  env.HOME = boxUser.enabled ? boxUser.home : homePath();
+  env.USER = boxUser.enabled ? boxUser.name : userName();
+  env.LOGNAME = boxUser.enabled ? boxUser.name : userName();
+  for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+    const raw = env[key];
+    if (!raw) continue;
+    try {
+      const u = new URL(raw);
+      if (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]" || u.hostname === "::1") {
+        u.hostname = "10.0.2.2";
+        env[key] = u.toString();
+      }
+    } catch {
+      /* keep raw */
+    }
+  }
+  if (needsShim(config)) {
     const preload = "/run/.sandbox-audit.so";
     const existing = env.LD_PRELOAD?.trim();
-    env.LD_PRELOAD = existing ? `${preload}:${existing}` : preload;
+    if (!existing || !existing.includes(preload)) {
+      env.LD_PRELOAD = existing ? `${preload}:${existing}` : preload;
+    }
+    if (config.audit) env.SANDBOX_AUDIT_LOG = "/tmp/.sandbox-audit.log";
+    if (config.trace) {
+      env.SANDBOX_TRACE = "1";
+      env.SANDBOX_TRACE_LOG = "/tmp/.sandbox-trace.log";
+    }
+    if (config.security?.confidential) env.SANDBOX_CONFIDENTIAL = "1";
+    if (hasCmdlineRules(config)) env.SANDBOX_CMDLINE_RULES = "/tmp/.sandbox-cmdline.rules";
   }
+  if (config.spoofing?.enabled) env.SANDBOX_SPOOF_ROOT = "/run/.sandbox-spoof";
   env.SANDBOX_VM = "1";
   return env;
+}
+
+/** Prepare host-side helper, trust files, cmdline rules and logs before launching a microVM. */
+async function prepareMicroVmRun(name: string, config: BoxConfig): Promise<{
+  env: Record<string, string>;
+  tlsGuestDir?: string;
+  ioDir?: string;
+  proxyUrl?: string;
+  tlsStarted: boolean;
+  guestSetup: VmGuestSetup;
+}> {
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  ensureDir(p.root);
+  const vmio = path.join(p.root, "vmio");
+  let tlsGuestDir: string | undefined;
+  let proxyUrl: string | undefined;
+  let tlsStarted = false;
+  if (browserTlsEnabled(config)) {
+    let plan: BrowserTlsPlan | null = null;
+    try {
+      plan = prepareBrowserTls(name, config);
+    } catch (error) {
+      throw new RpcError("TLS_HELPER_FAILED", error instanceof Error ? error.message : String(error));
+    }
+    if (plan) {
+      if (config.network.mode !== "isolated") {
+        const tls = await startHostTlsHelper(name, config, p.log);
+        proxyUrl = tls?.guestUrl || undefined;
+        tlsStarted = Boolean(tls);
+      }
+      tlsGuestDir = stageGuestTlsFiles(plan);
+    }
+  }
+  const needRules = hasCmdlineRules(config);
+  const needSecurityFiles = Boolean(config.security.landlock.enabled || config.security.seccomp);
+  const netEnabled = config.network.mode !== "isolated";
+  const tlsActive = Boolean(netEnabled && proxyUrl);
+  let guestProxy: { kind: "http" | "socks5"; host: string; port: number; username?: string; password?: string } | undefined;
+  if (
+    netEnabled &&
+    config.network.proxy &&
+    (config.network.proxyMode === "transparent" || config.network.proxyMode === "both")
+  ) {
+    try {
+      const parsed = parseProxyUrl(config.network.proxy);
+      let host = parsed.host;
+      if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") host = "10.0.2.2";
+      guestProxy = {
+        kind: parsed.kind,
+        host,
+        port: parsed.port,
+        username: parsed.username,
+        password: parsed.password,
+      };
+    } catch {
+      guestProxy = undefined;
+    }
+  }
+  const proxyRelayActive = Boolean(guestProxy);
+  const dnsProxyNeeded = Boolean(
+    netEnabled &&
+      (config.network.mode === "managed" ||
+        config.network.rules.length > 0 ||
+        !config.network.dns.enabled ||
+        config.network.dns.mode !== "any" ||
+        config.network.dns.allow.length > 0 ||
+        config.network.dns.deny.length > 0 ||
+        config.network.dns.servers.length > 0),
+  );
+  const nftNeeded = Boolean(
+    netEnabled &&
+      (config.network.mode === "managed" || config.network.rules.length > 0 || tlsActive || proxyRelayActive),
+  );
+  let guestResolvConf: string | undefined;
+  const needIo =
+    needRules ||
+    config.audit ||
+    config.trace ||
+    needSecurityFiles ||
+    dnsProxyNeeded ||
+    nftNeeded ||
+    tlsActive ||
+    proxyRelayActive;
+  let ioDir: string | undefined;
+  if (needIo) {
+    ensureDir(vmio);
+    try {
+      chmodSync(vmio, 0o777);
+    } catch {
+      /* ignore */
+    }
+    if (needRules) {
+      const rulesFile = ensureCmdlineRulesFile(name, config, proxyUrl, path.join(vmio, "cmdline.rules"));
+      try {
+        chmodSync(rulesFile, 0o644);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (dnsProxyNeeded) {
+      const rawUpstream = config.network.dns.servers[0]?.trim() || "10.0.2.3";
+      const upstream = rawUpstream.includes(":") ? rawUpstream : `${rawUpstream}:53`;
+      const dnsLines = [
+        `upstream ${upstream}`,
+        `enabled ${config.network.dns.enabled ? 1 : 0}`,
+        `mode ${config.network.dns.mode}`,
+        ...config.network.dns.allow.map((p) => `allow ${p}`),
+        ...config.network.dns.deny.map((p) => `deny ${p}`),
+      ];
+      writeFileSync(path.join(vmio, "dns.conf"), dnsLines.join("\n") + "\n", { mode: 0o644 });
+      try {
+        chmodSync(path.join(vmio, "dns.conf"), 0o644);
+      } catch {
+        /* ignore */
+      }
+      guestResolvConf = "nameserver 127.0.0.1\noptions edns0 trust-ad\n";
+    }
+    if (tlsActive && proxyUrl) {
+      try {
+        const u = new URL(proxyUrl);
+        const auth = Buffer.from(
+          `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`,
+          "utf8",
+        ).toString("base64");
+        const relayLines = [
+          "listen 127.0.0.1:19081",
+          `upstream 10.0.2.2:${u.port}`,
+          `auth ${auth}`,
+        ];
+        writeFileSync(path.join(vmio, "tls-relay.conf"), relayLines.join("\n") + "\n", { mode: 0o644 });
+        try {
+          chmodSync(path.join(vmio, "tls-relay.conf"), 0o644);
+        } catch {
+          /* ignore */
+        }
+      } catch {
+        /* invalid proxy URL is reported by helper */
+      }
+    }
+    if (proxyRelayActive && guestProxy) {
+      try {
+        const creds = `${guestProxy.username ?? ""}:${guestProxy.password ?? ""}`;
+        const lines = [
+          "listen 127.0.0.1:19082",
+          `upstream ${guestProxy.host}:${guestProxy.port}`,
+          `kind ${guestProxy.kind}`,
+        ];
+        if (guestProxy.username || guestProxy.password) {
+          lines.push(`auth ${Buffer.from(creds, "utf8").toString("base64")}`);
+          lines.push(`user ${guestProxy.username ?? ""}`);
+          lines.push(`pass ${guestProxy.password ?? ""}`);
+        }
+        writeFileSync(path.join(vmio, "proxy-relay.conf"), lines.join("\n") + "\n", { mode: 0o644 });
+        try {
+          chmodSync(path.join(vmio, "proxy-relay.conf"), 0o644);
+        } catch {
+          /* ignore */
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (nftNeeded) {
+      try {
+        const identity = deriveNetworkIdentity(name, config.network, "pasta");
+        const proxyInfo = guestProxy
+          ? { connectHost: guestProxy.host, port: guestProxy.port, kind: guestProxy.kind }
+          : null;
+        const nft = buildNftRuleset(config.network, identity, proxyInfo, {
+          tlsPort: tlsActive ? 19081 : undefined,
+          tlsPorts: "443",
+          transparentPort: proxyRelayActive ? 19082 : undefined,
+          blockQuic: Boolean(tlsActive && config.spoofing?.browser?.blockQuic !== false),
+          tcpMss: spoofTcpMss(config) ?? undefined,
+          dnsRedirect: false,
+          defaultDeny: config.network.mode === "managed" || config.network.rules.length > 0,
+          ipv6: false,
+        });
+        writeFileSync(path.join(vmio, "nft.rules"), nft, { mode: 0o644 });
+        try {
+          chmodSync(path.join(vmio, "nft.rules"), 0o644);
+        } catch {
+          /* ignore */
+        }
+      } catch {
+        /* invalid network config is reported on start */
+      }
+    }
+    if (config.security.landlock.enabled) {
+      const conf = ensureLandlockConfig(name, config);
+      const dst = path.join(vmio, "landlock.conf");
+      copyFileSync(conf, dst);
+      try {
+        chmodSync(dst, 0o644);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (config.security.seccomp) {
+      const bpf = ensureSeccompFile(name, config);
+      const dst = path.join(vmio, "seccomp.bpf");
+      copyFileSync(bpf, dst);
+      try {
+        chmodSync(dst, 0o644);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (config.audit) {
+      const file = auditLogPath(name, config);
+      try {
+        chmodSync(file, 0o666);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (config.trace) {
+      const file = traceLogPath(name, config);
+      try {
+        chmodSync(file, 0o666);
+      } catch {
+        /* ignore */
+      }
+    }
+    ioDir = vmio;
+  }
+  const boxUser = resolveBoxUser(config);
+  const fp = config.privacy.fingerprint;
+  let passwd: string | undefined;
+  let group: string | undefined;
+  if (fp.passwd || boxUser.enabled) {
+    const files = ensurePasswdFiles(name, config);
+    passwd = readFileSync(files.passwd, "utf8");
+    group = readFileSync(files.group, "utf8");
+  }
+  const guestSetup: VmGuestSetup = {
+    passwd,
+    group,
+    home: boxUser.enabled ? boxUser.home : undefined,
+    homeUid: boxUser.enabled ? boxUser.insideUid : undefined,
+    homeGid: boxUser.enabled ? boxUser.insideGid : undefined,
+    processMemoryMb: config.limits.processMemoryMb && config.limits.processMemoryMb > 0
+      ? Math.floor(config.limits.processMemoryMb)
+      : undefined,
+    dropCaps: Boolean(config.security.dropCaps),
+    disableUserns: Boolean(config.security.disableUserns),
+    resolvConf: guestResolvConf,
+  };
+  const env = microVmEnv(config, proxyUrl);
+  return { env, tlsGuestDir, ioDir, proxyUrl, tlsStarted, guestSetup };
 }
 
 function safeUserInfo(): { username: string; uid: number; gid: number; homedir: string } {
@@ -1292,13 +1588,23 @@ function buildBwrapArgs(
         args.push("--bind", gui.dbus.path, gui.dbus.path);
       }
     }
-    if (config.gui.gpu && !spoofingSuppressesGpuPassthrough(config) && existsSync("/dev/dri")) {
-      args.push("--dir", "/dev/dri");
+    if (config.gui.gpu && existsSync("/dev/dri")) {
       try {
-        for (const f of readdirSync("/dev/dri")) {
-          if (/^renderD[0-9]+$/.test(f)) {
-            const dev = path.join("/dev/dri", f);
-            args.push("--dev-bind", dev, dev);
+        if (!spoofingSuppressesGpuPassthrough(config)) {
+          args.push("--dir", "/dev/dri");
+          for (const f of readdirSync("/dev/dri")) {
+            if (/^renderD[0-9]+$/.test(f)) {
+              const dev = path.join("/dev/dri", f);
+              args.push("--dev-bind", dev, dev);
+            }
+          }
+        } else if (config.spoofing?.gpu.enabled && config.spoofing.gpu.mode !== "none") {
+          // Keep the real render node hidden from /dev/dri but reachable for
+          // DRM ioctl spoofing via the shim's path redirect.
+          const render = readdirSync("/dev/dri").find((f) => /^renderD[0-9]+$/.test(f));
+          if (render) {
+            args.push("--dir", "/tmp/.sandbox-gpu");
+            args.push("--dev-bind", path.join("/dev/dri", render), "/tmp/.sandbox-gpu/renderD128");
           }
         }
       } catch {
@@ -2207,10 +2513,22 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
     }
   }
   if (isMicroVmConfig(config)) {
-    const started = await startMicroVm(name, config, {
-      command: commandOverride ?? config.command,
-      env: microVmEnv(config),
-    });
+    const prep = await prepareMicroVmRun(name, config);
+    let started;
+    try {
+      started = await startMicroVm(name, config, {
+        command: commandOverride ?? config.command,
+        env: prep.env,
+        tlsGuestDir: prep.tlsGuestDir,
+        ioDir: prep.ioDir,
+        guestSetup: prep.guestSetup,
+        proxyUrl: prep.proxyUrl,
+        onExit: () => stopHostTlsHelper(name, config),
+      });
+    } catch (error) {
+      if (prep.tlsStarted) stopHostTlsHelper(name, config);
+      throw error;
+    }
     await runTriggers(name, "start", config);
     for (const cmd of config.programs?.start ?? []) {
       const rt = readRuntime(name);
@@ -2364,6 +2682,7 @@ export async function stopBox(name: string, timeoutMs = 3000) {
   const config = readConfig(name) ?? undefined;
   if (runtime.backend === "microvm" || (!runtime.backend && isMicroVmConfig(config))) {
     await stopMicroVm(name, config, timeoutMs);
+    stopHostTlsHelper(name, config);
     const next = readRuntime(name);
     writeRuntime(name, {
       ...next,
@@ -2734,7 +3053,19 @@ export async function execBox(
 ): Promise<ExecResult> {
   requireContainerUnlocked(config.name, config, "running commands");
   if (isMicroVmConfig(config)) {
-    return runMicroVmOneShot(config.name, config, command, timeoutMs, { ...microVmEnv(config), ...env });
+    const prep = await prepareMicroVmRun(config.name, config);
+    try {
+      return await runMicroVmOneShot(
+        config.name,
+        config,
+        command,
+        timeoutMs,
+        { ...prep.env, ...env },
+        { tlsGuestDir: prep.tlsGuestDir, ioDir: prep.ioDir, guestSetup: prep.guestSetup },
+      );
+    } finally {
+      if (prep.tlsStarted) stopHostTlsHelper(config.name, config);
+    }
   }
   const hadDesktop = Boolean(getActiveDesktop(config.name));
   if (!hadDesktop) await prepareDesktopHost(config.name, config);
@@ -2940,7 +3271,7 @@ export async function execInRunningBox(
   cgroupDir?: string,
 ): Promise<ExecResult> {
   if (activeIsMicroVm(config)) {
-    return execInMicroVm(config.name, config, command, timeoutMs, microVmEnv(config));
+    return execInMicroVm(config.name, config, command, timeoutMs, microVmEnv(config, readRuntime(config.name).netProxyUrl));
   }
   const target = await waitForNamespaceEntryPid(rootPid);
   if (!target) {
@@ -2989,7 +3320,7 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
     return { mode: "started", pid: started.pid, startedAt: started.startedAt };
   }
   if (activeIsMicroVm(config)) {
-    const res = await spawnInMicroVm(name, config, command, microVmEnv(config));
+    const res = await spawnInMicroVm(name, config, command, microVmEnv(config, runtime.netProxyUrl));
     return { mode: "spawned", pid: res.pid, startedAt: res.startedAt };
   }
   const target = await waitForNamespaceEntryPid(runtime.pid);

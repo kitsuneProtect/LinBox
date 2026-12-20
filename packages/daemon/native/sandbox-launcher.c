@@ -2,7 +2,7 @@
  * sandbox-launcher — applies per-process memory limit (RLIMIT_AS) and optional
  * Landlock filesystem/network rules before exec'ing the sandboxed command.
  *
- * Usage: sandbox-launcher [--mem-mb N] [--drop-caps] [--landlock CONF] -- command [args...]
+ * Usage: sandbox-launcher [--mem-mb N] [--drop-caps] [--landlock CONF] [--seccomp BPF] -- command [args...]
  *
  * Landlock config is a line-oriented file:
  *   mode allowlist|denylist
@@ -22,6 +22,8 @@
 #include <limits.h>
 #include <linux/capability.h>
 #include <linux/landlock.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -259,11 +261,28 @@ static int apply_denylist_fs(int ruleset_fd, uint64_t full_access) {
   for (int i = 0; i < deny_count; i++) add_deny_path_ancestors(deny_paths[i]);
   for (int i = 0; i < ancestor_count; i++) {
     Ancestor *a = &ancestors[i];
-    /* Allow listing the ancestor directory itself, but not full access to its subtree. */
-    add_path_rule(ruleset_fd, a->path, LANDLOCK_ACCESS_FS_READ_DIR & full_access);
     DIR *dir = opendir(a->path);
     if (!dir) continue;
+    int excluded_present = 0;
     struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+      if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+      if (is_excluded(a, ent->d_name)) {
+        excluded_present = 1;
+        break;
+      }
+    }
+    if (!excluded_present) {
+      /* The denied leaf/child does not exist yet: grant normal access to the
+       * ancestor so applications can create new files (e.g. ~/.cache). */
+      rewinddir(dir);
+      add_path_rule(ruleset_fd, a->path, full_access);
+      closedir(dir);
+      continue;
+    }
+    rewinddir(dir);
+    /* Allow listing the ancestor directory itself, but not full access to its subtree. */
+    add_path_rule(ruleset_fd, a->path, LANDLOCK_ACCESS_FS_READ_DIR & full_access);
     while ((ent = readdir(dir)) != NULL) {
       if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
       if (is_excluded(a, ent->d_name)) continue;
@@ -406,9 +425,57 @@ static void drop_caps(void) {
   drop_bounding_and_ambient();
 }
 
+static int apply_seccomp_file(const char *file) {
+  int fd = open(file, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    fprintf(stderr, "sandbox-launcher: cannot open seccomp filter %s: %s\n", file, strerror(errno));
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size % (off_t)sizeof(struct sock_filter) != 0) {
+    fprintf(stderr, "sandbox-launcher: invalid seccomp filter %s\n", file);
+    close(fd);
+    return -1;
+  }
+  size_t size = (size_t)st.st_size;
+  struct sock_filter *filter = malloc(size);
+  if (!filter) {
+    close(fd);
+    return -1;
+  }
+  size_t off = 0;
+  while (off < size) {
+    ssize_t n = read(fd, (char *)filter + off, size - off);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      free(filter);
+      close(fd);
+      return -1;
+    }
+    off += (size_t)n;
+  }
+  close(fd);
+  struct sock_fprog prog;
+  prog.len = (unsigned short)(size / sizeof(struct sock_filter));
+  prog.filter = filter;
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+    fprintf(stderr, "sandbox-launcher: prctl(NO_NEW_PRIVS): %s\n", strerror(errno));
+    free(filter);
+    return -1;
+  }
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+    fprintf(stderr, "sandbox-launcher: prctl(PR_SET_SECCOMP): %s\n", strerror(errno));
+    free(filter);
+    return -1;
+  }
+  free(filter);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   long mem_mb = 0;
   const char *landlock_conf = NULL;
+  const char *seccomp_file = NULL;
   int drop_caps_flag = 0;
   long target_uid = -1;
   long target_gid = -1;
@@ -422,6 +489,8 @@ int main(int argc, char **argv) {
       mem_mb = atol(argv[++i]);
     } else if (!strcmp(argv[i], "--landlock") && i + 1 < argc) {
       landlock_conf = argv[++i];
+    } else if (!strcmp(argv[i], "--seccomp") && i + 1 < argc) {
+      seccomp_file = argv[++i];
     } else if (!strcmp(argv[i], "--drop-caps")) {
       drop_caps_flag = 1;
     } else if (!strcmp(argv[i], "--uid") && i + 1 < argc) {
@@ -483,6 +552,10 @@ int main(int argc, char **argv) {
   if (landlock_conf) {
     load_config(landlock_conf);
     if (apply_landlock() != 0) return 126;
+  }
+
+  if (seccomp_file) {
+    if (apply_seccomp_file(seccomp_file) != 0) return 126;
   }
 
   execvp(argv[cmd_idx], &argv[cmd_idx]);

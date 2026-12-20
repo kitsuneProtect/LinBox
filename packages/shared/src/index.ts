@@ -1249,6 +1249,8 @@ export interface SpoofingCpuConfig {
   brand?: string;
   vendor?: string;
   mhz?: number;
+  /** Trap RDTSC/RDTSCP via PR_SET_TSC and emulate a fake TSC (dynamic binaries) */
+  rdtsc: boolean;
 }
 
 export interface SpoofingMemoryConfig {
@@ -2284,6 +2286,7 @@ export function normalizeSpoofingConfig(input?: SpoofingInput | null): SpoofingC
       brand: cleanOptString(cpu.brand),
       vendor: cleanOptString(cpu.vendor),
       mhz: optInt(cpu.mhz, 100, 10000),
+      rdtsc: cpu.rdtsc === true,
     },
     memory: {
       enabled: grpOn(memory.enabled),
