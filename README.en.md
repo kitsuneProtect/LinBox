@@ -2,7 +2,7 @@
 
 # Sandbox
 
-<video src="1.mp4" controls width="100%"></video>
+[![Demo](1.webp)](1.mp4)
 
 Linux-native sandbox manager: **TUI**, **CLI**, JSON-RPC daemon and two backends — **Namespace** (bubblewrap) and **MicroVM** (QEMU/KVM). One config, shared presets, audit and spoofing for both modes.
 

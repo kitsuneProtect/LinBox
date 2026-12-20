@@ -2,7 +2,7 @@
 
 # Sandbox
 
-<video src="1.mp4" controls width="100%"></video>
+[![Демо](1.webp)](1.mp4)
 
 Linux-native менеджер изолированных песочниц: **TUI**, **CLI**, JSON-RPC-демон и два бэкенда — **Namespace** (bubblewrap) и **MicroVM** (QEMU/KVM). Один конфиг, общие пресеты, аудит и спуфинг для обоих режимов.
 
