@@ -14,6 +14,12 @@ import {
 import os from "node:os";
 import path from "node:path";
 import type { BoxConfig, SpoofingConfig, SpoofingTcpProfile } from "@sandbox/shared";
+import {
+  resolveSpoofingBrowserProfile,
+  resolveSpoofingHardwarePreset,
+  resolveSpoofingOsPreset,
+  spoofingBrowserProfileForOs,
+} from "@sandbox/shared";
 import { boxPaths } from "./paths";
 import { deriveNetworkIdentity } from "./netns";
 
@@ -147,6 +153,15 @@ export interface SpoofModel {
     osVersion: string;
     osId: string;
     osCodename: string;
+    osVersionId?: string;
+    osIdLike?: string;
+    homeUrl: string;
+    supportUrl?: string;
+    bugReportUrl?: string;
+    privacyUrl?: string;
+    build: string;
+    procPrefix: string;
+    fsType: string;
     timezone: string;
     locale: string;
     desktop: string;
@@ -248,6 +263,25 @@ const CPU_CATALOG: ReadonlyArray<{
   { vendor: "AuthenticAMD", brand: "AMD Ryzen 5 7600 6-Core Processor", family: 25, model: 97, stepping: 2, mhz: 3800, l2Kb: 1024, l3Kb: 32768 },
 ];
 
+const CPU_CATALOG_EXTRA: typeof CPU_CATALOG = [
+  { vendor: "GenuineIntel", brand: "Intel(R) Core(TM) i3-10100 CPU @ 3.60GHz", family: 6, model: 165, stepping: 3, mhz: 3600, l2Kb: 256, l3Kb: 6144 },
+  { vendor: "GenuineIntel", brand: "Intel(R) Core(TM) i5-1240P", family: 6, model: 154, stepping: 3, mhz: 1700, l2Kb: 1280, l3Kb: 12288 },
+  { vendor: "GenuineIntel", brand: "Intel(R) Core(TM) i7-1260P", family: 6, model: 154, stepping: 3, mhz: 2100, l2Kb: 1280, l3Kb: 18432 },
+  { vendor: "GenuineIntel", brand: "Intel(R) Core(TM) i7-1355U", family: 6, model: 186, stepping: 3, mhz: 1700, l2Kb: 2048, l3Kb: 12288 },
+  { vendor: "GenuineIntel", brand: "Intel(R) Core(TM) i7-1165G7 @ 2.80GHz", family: 6, model: 140, stepping: 1, mhz: 2800, l2Kb: 1280, l3Kb: 12288 },
+  { vendor: "GenuineIntel", brand: "Intel(R) Core(TM) i7-13700K", family: 6, model: 183, stepping: 1, mhz: 3400, l2Kb: 2048, l3Kb: 30720 },
+  { vendor: "GenuineIntel", brand: "Intel(R) Core(TM) i9-13900K", family: 6, model: 183, stepping: 1, mhz: 3000, l2Kb: 2048, l3Kb: 36864 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 3 3200G with Radeon Vega Graphics", family: 23, model: 24, stepping: 1, mhz: 3600, l2Kb: 512, l3Kb: 4096 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 5 5625U with Radeon Graphics", family: 25, model: 80, stepping: 0, mhz: 2300, l2Kb: 512, l3Kb: 16384 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 7 5800U 8-Core Processor", family: 25, model: 80, stepping: 0, mhz: 1900, l2Kb: 512, l3Kb: 16384 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 7 5800X3D 8-Core Processor", family: 25, model: 33, stepping: 2, mhz: 3400, l2Kb: 512, l3Kb: 98304 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 7 7800X3D 8-Core Processor", family: 25, model: 97, stepping: 2, mhz: 4200, l2Kb: 1024, l3Kb: 98304 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 7 7840U w/ Radeon 780M Graphics", family: 25, model: 116, stepping: 1, mhz: 3300, l2Kb: 1024, l3Kb: 16384 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 9 5950X 16-Core Processor", family: 25, model: 33, stepping: 0, mhz: 3400, l2Kb: 512, l3Kb: 65536 },
+  { vendor: "AuthenticAMD", brand: "AMD Ryzen 9 7950X 16-Core Processor", family: 25, model: 97, stepping: 2, mhz: 4500, l2Kb: 1024, l3Kb: 65536 },
+];
+const CPU_CATALOG_ALL: typeof CPU_CATALOG = [...CPU_CATALOG, ...CPU_CATALOG_EXTRA];
+
 const DMI_CATALOG = [
   { sysVendor: "Dell Inc.", product: "OptiPlex 7090", boardVendor: "Dell Inc.", boardName: "0K3J1V", biosVendor: "Dell Inc.", chassisVendor: "Dell Inc." },
   { sysVendor: "LENOVO", product: "ThinkCentre M70q Gen 3", boardVendor: "LENOVO", boardName: "32T1", biosVendor: "LENOVO", chassisVendor: "LENOVO" },
@@ -298,10 +332,72 @@ const MICE = [
 ];
 
 const OS_CATALOG = [
-  { osName: "Ubuntu", osVersion: "24.04.1 LTS", osId: "ubuntu", osCodename: "noble", release: "6.8.0-51-generic", version: "#52-Ubuntu SMP PREEMPT_DYNAMIC Mon Oct 14 13:42:15 UTC 2024" },
-  { osName: "Ubuntu", osVersion: "22.04.5 LTS", osId: "ubuntu", osCodename: "jammy", release: "5.15.0-125-generic", version: "#135-Ubuntu SMP Fri Sep 27 13:42:21 UTC 2024" },
-  { osName: "Debian GNU/Linux", osVersion: "12 (bookworm)", osId: "debian", osCodename: "bookworm", release: "6.1.0-28-amd64", version: "#1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)" },
-  { osName: "Fedora Linux", osVersion: "41 (Workstation Edition)", osId: "fedora", osCodename: "Forty One", release: "6.11.10-300.fc41.x86_64", version: "#1 SMP PREEMPT_DYNAMIC Fri Nov 22 18:04:11 UTC 2024" },
+  {
+    sysname: "Linux",
+    osName: "Ubuntu",
+    osVersion: "24.04.1 LTS",
+    osId: "ubuntu",
+    osCodename: "noble",
+    osVersionId: "24.04",
+    osIdLike: "debian",
+    homeUrl: "https://www.ubuntu.com/",
+    supportUrl: "https://help.ubuntu.com/",
+    bugReportUrl: "https://bugs.launchpad.net/ubuntu/",
+    privacyUrl: "https://www.ubuntu.com/legal/terms-and-policies/privacy-policy",
+    release: "6.8.0-51-generic",
+    version: "#52-Ubuntu SMP PREEMPT_DYNAMIC Mon Oct 14 13:42:15 UTC 2024",
+    build: "(buildd@lcy02-amd64-080) (gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0, GNU ld (GNU Binutils for Ubuntu) 2.42)",
+    desktop: "GNOME",
+  },
+  {
+    sysname: "Linux",
+    osName: "Ubuntu",
+    osVersion: "22.04.5 LTS",
+    osId: "ubuntu",
+    osCodename: "jammy",
+    osVersionId: "22.04",
+    osIdLike: "debian",
+    homeUrl: "https://www.ubuntu.com/",
+    supportUrl: "https://help.ubuntu.com/",
+    bugReportUrl: "https://bugs.launchpad.net/ubuntu/",
+    privacyUrl: "https://www.ubuntu.com/legal/terms-and-policies/privacy-policy",
+    release: "5.15.0-125-generic",
+    version: "#135-Ubuntu SMP Fri Sep 27 13:42:21 UTC 2024",
+    build: "(buildd@lcy02-amd64-080) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38)",
+    desktop: "GNOME",
+  },
+  {
+    sysname: "Linux",
+    osName: "Debian GNU/Linux",
+    osVersion: "12 (bookworm)",
+    osId: "debian",
+    osCodename: "bookworm",
+    osVersionId: "12",
+    homeUrl: "https://www.debian.org/",
+    supportUrl: "https://www.debian.org/support",
+    bugReportUrl: "https://bugs.debian.org/",
+    release: "6.1.0-28-amd64",
+    version: "#1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)",
+    build: "(buildd@lcy02-amd64-080) (gcc (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40)",
+    desktop: "GNOME",
+  },
+  {
+    sysname: "Linux",
+    osName: "Fedora Linux",
+    osVersion: "41 (Workstation Edition)",
+    osId: "fedora",
+    osCodename: "Forty One",
+    osVersionId: "41",
+    osIdLike: "rhel fedora",
+    homeUrl: "https://fedoraproject.org/",
+    supportUrl: "https://fedoraproject.org/wiki/Support",
+    bugReportUrl: "https://bugzilla.redhat.com/",
+    privacyUrl: "https://fedoraproject.org/wiki/Legal:PrivacyPolicy",
+    release: "6.11.10-300.fc41.x86_64",
+    version: "#1 SMP PREEMPT_DYNAMIC Fri Nov 22 18:04:11 UTC 2024",
+    build: "(mockbuild@bkernel01.iad2.fedoraproject.org) (gcc (GCC) 14.2.1 20240912 (Red Hat 14.2.1-3), GNU ld version 2.43.1-2.fc41)",
+    desktop: "GNOME",
+  },
 ];
 
 const TCP_PROFILES: Record<SpoofingTcpProfile, { ttl: number; mss: number; timestamps: boolean; sack: boolean; windowScaling: boolean; ecn: number }> = {
@@ -313,19 +409,26 @@ const TCP_PROFILES: Record<SpoofingTcpProfile, { ttl: number; mss: number; times
 export function buildSpoofModel(config: BoxConfig): SpoofModel {
   const sp = config.spoofing;
   const seed = effectiveSpoofSeed(config);
-  const laptop = sp.profile === "generic-laptop";
+  const hwPreset = resolveSpoofingHardwarePreset(sp.hardwarePreset);
+  const laptop = hwPreset ? hwPreset.profile === "generic-laptop" : sp.profile === "generic-laptop";
 
   const cpuPick = pick(seed, "cpu/catalog", CPU_CATALOG);
+  const hwCpu = hwPreset?.cpu.length ? pick(seed, "hw/cpu", hwPreset.cpu) : undefined;
   const maxCores = Math.max(1, Math.min(64, Math.floor(coresHost() / 1)));
-  const defaultCores = Math.min(maxCores, laptop ? pick(seed, "cpu/cores", [4, 6, 8]) : pick(seed, "cpu/cores", [4, 6, 8, 12]));
+  const defaultCores = Math.min(maxCores, hwCpu?.cores ?? (laptop ? pick(seed, "cpu/cores", [4, 6, 8]) : pick(seed, "cpu/cores", [4, 6, 8, 12])));
   const cores = Math.max(1, sp.cpu.cores ?? defaultCores);
-  const defaultThreads = pick(seed, "cpu/ht", [true, true, false]) ? cores * 2 : cores;
+  const defaultThreads = hwCpu?.threads ?? (pick(seed, "cpu/ht", [true, true, false]) ? cores * 2 : cores);
   const threads = Math.max(cores, sp.cpu.threads ?? defaultThreads);
-  const vendor = sp.cpu.vendor === "AuthenticAMD" || sp.cpu.vendor === "GenuineIntel" ? sp.cpu.vendor : cpuPick.vendor;
-  const catalog = CPU_CATALOG.filter((c) => c.vendor === vendor);
-  const cpuInfo = catalog[range(seed, "cpu/model", 0, catalog.length - 1)];
-  const brand = sp.cpu.brand ?? cpuInfo.brand;
-  const mhz = sp.cpu.mhz ?? cpuInfo.mhz;
+  const vendor =
+    sp.cpu.vendor === "AuthenticAMD" || sp.cpu.vendor === "GenuineIntel"
+      ? sp.cpu.vendor
+      : hwCpu?.vendor ?? cpuPick.vendor;
+  const catalog = CPU_CATALOG_ALL.filter((c) => c.vendor === vendor);
+  const cpuInfo =
+    (hwCpu ? catalog.find((c) => c.brand === hwCpu.brand) : undefined) ??
+    catalog[range(seed, "cpu/model", 0, catalog.length - 1)];
+  const brand = sp.cpu.brand ?? hwCpu?.brand ?? cpuInfo.brand;
+  const mhz = sp.cpu.mhz ?? hwCpu?.mhz ?? cpuInfo.mhz;
   const cpu: SpoofCpuModel = {
     vendor,
     brand,
@@ -346,17 +449,20 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
     ],
   };
 
-  const memoryMb = sp.memory.totalMb ?? pick(seed, "memory/total", laptop ? [8192, 16384, 32768] : [8192, 16384, 32768, 65536]);
+  const hwMem = hwPreset?.memory.length ? pick(seed, "hw/memory", hwPreset.memory) : undefined;
+  const memoryMb = sp.memory.totalMb ?? hwMem?.totalMb ?? pick(seed, "memory/total", laptop ? [8192, 16384, 32768] : [8192, 16384, 32768, 65536]);
   const swapMb = laptop ? 2048 : 0;
-  const memoryType = (sp.memory.type ?? pick(seed, "memory/type", ["DDR4", "DDR5"])).toUpperCase();
-  const memorySpeed = sp.memory.speedMhz ?? (memoryType === "DDR5" ? pick(seed, "memory/speed", [4800, 5200, 5600]) : memoryType === "DDR3" ? pick(seed, "memory/speed", [1333, 1600]) : pick(seed, "memory/speed", [2666, 3200]));
-  const memoryModules = sp.memory.modules ?? (laptop ? 2 : pick(seed, "memory/modules", [2, 2, 4]));
+  const memoryType = (sp.memory.type ?? hwMem?.type ?? pick(seed, "memory/type", ["DDR4", "DDR5"])).toUpperCase();
+  const memorySpeed = sp.memory.speedMhz ?? hwMem?.speedMhz ?? (memoryType === "DDR5" ? pick(seed, "memory/speed", [4800, 5200, 5600]) : memoryType === "DDR3" ? pick(seed, "memory/speed", [1333, 1600]) : pick(seed, "memory/speed", [2666, 3200]));
+  const memoryModules = sp.memory.modules ?? hwMem?.modules ?? (laptop ? 2 : pick(seed, "memory/modules", [2, 2, 4]));
   const memoryManufacturer = sp.memory.manufacturer ?? pick(seed, "memory/vendor", ["Samsung", "SK Hynix", "Micron Technology", "Kingston"]);
   const memoryPart = sp.memory.partNumber ?? `${memoryManufacturer.split(/\s+/)[0].slice(0, 2).toUpperCase()}${range(seed, "memory/part1", 1000, 9999)}${serialFrom(seed, "memory/part", 4)}`;
   const memorySerial = sp.memory.serial ?? serialFrom(seed, "memory/serial", 8);
-  const memoryForm = sp.memory.formFactor ?? (laptop ? "SODIMM" : "DIMM");
+  const memoryForm = sp.memory.formFactor ?? hwMem?.formFactor ?? (laptop ? "SODIMM" : "DIMM");
 
-  const dmiCat = laptop ? pick(seed, "dmi/catalog", LAPTOP_CATALOG) : pick(seed, "dmi/catalog", DMI_CATALOG);
+  const hwDmi = hwPreset?.dmi.length ? pick(seed, "hw/dmi", hwPreset.dmi) : undefined;
+  const dmiCat = hwDmi ?? (laptop ? pick(seed, "dmi/catalog", LAPTOP_CATALOG) : pick(seed, "dmi/catalog", DMI_CATALOG));
+  const dmiChassisVendor = "chassisVendor" in dmiCat && dmiCat.chassisVendor ? dmiCat.chassisVendor : dmiCat.sysVendor;
   const serial = sp.dmi.serial ?? serialFrom(seed, "dmi/serial", 7);
   const dmi = {
     sysVendor: sp.dmi.sysVendor ?? dmiCat.sysVendor,
@@ -365,12 +471,12 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
     serial,
     uuid: sp.dmi.uuid ?? uuidFrom(seed, "dmi/uuid"),
     sku: serialFrom(seed, "dmi/sku", 6),
-    family: laptop ? "Latitude" : "OptiPlex",
+    family: hwDmi?.family ?? (laptop ? "Latitude" : "OptiPlex"),
     boardVendor: sp.dmi.boardVendor ?? dmiCat.boardVendor,
     boardName: sp.dmi.boardName ?? dmiCat.boardName,
     boardVersion: "A00",
     boardSerial: sp.dmi.boardSerial ?? `/7${serialFrom(seed, "dmi/board", 8)}/CN${serialFrom(seed, "dmi/board2", 6)}`,
-    chassisVendor: dmiCat.chassisVendor,
+    chassisVendor: dmiChassisVendor,
     chassisType: sp.dmi.chassisType ?? (laptop ? 10 : 3),
     chassisSerial: serial,
     biosVendor: sp.dmi.biosVendor ?? dmiCat.biosVendor,
@@ -379,7 +485,8 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
     assetTag: serialFrom(seed, "dmi/asset", 8),
   };
 
-  const diskPick = pick(seed, "disk/catalog", DISK_MODELS);
+  const hwDisk = hwPreset?.disks.length ? pick(seed, "hw/disk", hwPreset.disks) : undefined;
+  const diskPick = hwDisk ?? pick(seed, "disk/catalog", DISK_MODELS);
   const sizeGb = sp.disks.sizeGb ?? diskPick.sizeGb;
   const sectors = Math.floor((sizeGb * 1024 * 1024 * 1024) / 512);
   const diskSerial = sp.disks.serial ?? (diskPick.nvme ? `S${serialFrom(seed, "disk/serial", 15)}` : `W${serialFrom(seed, "disk/serial", 15)}`);
@@ -400,7 +507,8 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
     partUuid: uuidFrom(seed, "disk/partuuid"),
   };
 
-  const gpuPick = pick(seed, "gpu/catalog", GPU_CATALOG);
+  const hwGpu = hwPreset?.gpu.length ? pick(seed, "hw/gpu", hwPreset.gpu) : undefined;
+  const gpuPick = hwGpu ?? pick(seed, "gpu/catalog", GPU_CATALOG);
   const gpu = {
     mode: sp.gpu.mode,
     model: sp.gpu.model ?? gpuPick.model,
@@ -414,7 +522,9 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
   const iface =
     sp.network.iface ??
     (config.network.mode === "managed" && config.network.backend === "slirp4netns" ? "tap0" : "eth0");
-  const networkApplicable = config.network.mode === "managed";
+  const networkApplicable =
+    config.network.mode === "managed" ||
+    (config.isolation?.backend === "microvm" && config.network.mode !== "isolated");
   const network = {
     applicable: networkApplicable,
     iface,
@@ -427,7 +537,8 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
     gateway: identity.gateway,
   };
 
-  const monitorPick = pick(seed, "monitor/catalog", MONITOR_CATALOG);
+  const hwMonitor = hwPreset?.monitors.length ? pick(seed, "hw/monitor", hwPreset.monitors) : undefined;
+  const monitorPick = hwMonitor ?? pick(seed, "monitor/catalog", MONITOR_CATALOG);
   const monitor = {
     make: sp.monitors.make ?? monitorPick.make,
     model: sp.monitors.model ?? monitorPick.model,
@@ -441,38 +552,68 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
   };
 
   const input = {
-    keyboard: sp.input.keyboard ?? pick(seed, "input/keyboard", KEYBOARDS),
-    mouse: sp.input.mouse ?? pick(seed, "input/mouse", MICE),
+    keyboard: sp.input.keyboard ?? hwPreset?.keyboard ?? pick(seed, "input/keyboard", KEYBOARDS),
+    mouse: sp.input.mouse ?? hwPreset?.mouse ?? pick(seed, "input/mouse", MICE),
   };
 
+  const audioCard =
+    sp.audio.card ??
+    hwPreset?.audioCard ??
+    pick(seed, "audio/card", ["HDA Intel PCH", "HDA Intel Alder Lake PCH-P High Definition Audio Controller", "HDA ATI HDMI"]);
   const audio = {
-    card: sp.audio.card ?? pick(seed, "audio/card", ["HDA Intel PCH", "HDA Intel Alder Lake PCH-P High Definition Audio Controller", "HDA ATI HDMI"]),
-    cardId: sp.audio.card ? sp.audio.card.slice(0, 12) : "PCH",
+    card: audioCard,
+    cardId: sp.audio.card || hwPreset?.audioCard ? audioCard.slice(0, 12) : "PCH",
     sink: "Built-in Audio Analog Stereo",
     source: "Built-in Audio Analog Stereo",
     driver: "snd_hda_intel",
   };
 
+  const osPreset = resolveSpoofingOsPreset(sp.os.preset);
   const osPick = pick(seed, "os/catalog", OS_CATALOG);
-  const osName = sp.os.osName ?? osPick.osName;
-  const osVersion = sp.os.osVersion ?? osPick.osVersion;
-  const osId = sp.os.osId ?? osPick.osId;
+  const osBase = osPreset ?? osPick;
+  const osName = sp.os.osName ?? osBase.osName;
+  const osVersion = sp.os.osVersion ?? osBase.osVersion;
+  const osId = sp.os.osId ?? osBase.osId;
+  const osMeta =
+    osPreset ??
+    OS_CATALOG.find((e) => e.osId === osId && e.osVersion === osVersion) ??
+    resolveSpoofingOsPreset(osId) ??
+    osPick;
+  const osCodename = osMeta.osCodename ?? "";
+  const osVersionId =
+    osMeta.osVersion === osVersion
+      ? osMeta.osVersionId ?? /\d+(?:\.\d+)?/.exec(osVersion)?.[0]
+      : /\d+(?:\.\d+)?/.exec(osVersion)?.[0] ?? osMeta.osVersionId;
+  const osIdLike =
+    osMeta.osIdLike ??
+    (osId === "ubuntu" ? "debian" : osId === "fedora" ? "rhel fedora" : "");
   const os = {
-    sysname: sp.os.sysname ?? "Linux",
-    release: sp.os.release ?? osPick.release,
-    version: sp.os.version ?? osPick.version,
+    sysname: sp.os.sysname ?? osBase.sysname ?? "Linux",
+    release: sp.os.release ?? osBase.release,
+    version: sp.os.version ?? osBase.version,
     osName,
     osVersion,
     osId,
-    osCodename: osPick.osCodename,
+    osCodename,
+    osVersionId,
+    osIdLike,
+    homeUrl:
+      osMeta.homeUrl ??
+      `https://www.${osId === "ubuntu" ? "ubuntu.com" : osId === "debian" ? "debian.org" : osId === "fedora" ? "fedoraproject.org" : "example.org"}/`,
+    supportUrl: osMeta.supportUrl,
+    bugReportUrl: osMeta.bugReportUrl,
+    privacyUrl: osMeta.privacyUrl,
+    build: osMeta.build ?? "(buildd@localhost) (gcc (GCC) 13.2.0, GNU ld (GNU Binutils) 2.42)",
+    procPrefix: (osMeta as { procPrefix?: string }).procPrefix ?? "Linux version",
+    fsType: osId === "windows" ? "ntfs" : "ext4",
     timezone: sp.os.timezone ?? "UTC",
-    locale: sp.os.locale ?? "C.UTF-8",
-    desktop: sp.os.desktop ?? (laptop ? "GNOME" : "GNOME"),
+    locale: sp.os.locale ?? osPreset?.locale ?? "C.UTF-8",
+    desktop: sp.os.desktop ?? osMeta.desktop ?? "GNOME",
     bootId: uuidFrom(seed, "os/boot-id"),
     uptimeSec: 3600 + (digest(seed, "os/uptime").readUInt32BE(0) % 172800),
   };
 
-  const batteryPresent = sp.sensors.battery ?? laptop;
+  const batteryPresent = sp.sensors.battery ?? (hwPreset ? hwPreset.battery : laptop);
   const sensors = {
     batteryPresent,
     batteryModel: sp.sensors.model ?? "DELL 5R9F41B",
@@ -829,15 +970,23 @@ function meminfoText(model: SpoofModel): string {
   ].join("\n");
 }
 
+function swapsText(model: SpoofModel): string {
+  const header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+  if (model.os.osId === "windows" || model.memory.swapMb <= 0) return header;
+  const sizeKb = model.memory.swapMb * 1024;
+  return `${header}/swapfile\t\t\t\tfile\t\t${sizeKb}\t\t0\t\t-2\n`;
+}
+
 function mountsText(model: SpoofModel): string {
   const disk = model.disk;
+  const fsType = model.os.fsType || "ext4";
   return [
     `sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0`,
     `proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0`,
     `udev /dev devtmpfs rw,nosuid,relatime,size=8192k,nr_inodes=1000000,mode=0755 0 0`,
     `devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0`,
     `tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,size=819200k,nr_inodes=204800,mode=755 0 0`,
-    `/dev/${disk.part} / ext4 rw,relatime,errors=remount-ro 0 0`,
+    `/dev/${disk.part} / ${fsType} rw,relatime,errors=remount-ro 0 0`,
     `tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0`,
     `tmpfs /run/lock tmpfs rw,nosuid,nodev,noexec,relatime,size=5120k 0 0`,
     `tmpfs /tmp tmpfs rw,nosuid,nodev,relatime,size=2097152k 0 0`,
@@ -848,39 +997,39 @@ function mountsText(model: SpoofModel): string {
 
 function mountinfoText(model: SpoofModel): string {
   const disk = model.disk;
+  const fsType = model.os.fsType || "ext4";
   const lines = [
     "21 1 0:20 / /sys rw,nosuid,nodev,noexec,relatime shared:2 - sysfs sysfs rw",
     "22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:3 - proc proc rw",
     "23 1 0:22 / /dev rw,nosuid,relatime shared:4 - devtmpfs udev rw,size=8192k,nr_inodes=1000000,mode=0755",
     "24 23 0:23 / /dev/pts rw,nosuid,noexec,relatime shared:5 - devpts devpts rw,gid=5,mode=620,ptmxmode=000",
     "25 1 0:24 / /run rw,nosuid,nodev,noexec,relatime shared:6 - tmpfs tmpfs rw,size=819200k,nr_inodes=204800,mode=755",
-    `26 1 259:1 / / rw,relatime shared:1 - ext4 /dev/${disk.part} rw,errors=remount-ro`,
+    `26 1 259:1 / / rw,relatime shared:1 - ${fsType} /dev/${disk.part} rw,errors=remount-ro`,
     "27 25 0:25 / /run/lock rw,nosuid,nodev,noexec,relatime shared:7 - tmpfs tmpfs rw,size=5120k",
     "28 1 0:26 / /dev/shm rw,nosuid,nodev shared:8 - tmpfs tmpfs rw",
     "29 1 0:27 / /tmp rw,nosuid,nodev,relatime shared:9 - tmpfs tmpfs rw,size=2097152k",
-    "30 25 0:28 / /run/user/1000 rw,nosuid,nodev,relatime shared:10 - tmpfs tmpfs rw,size=1638400k,nr_inodes=409600,mode=700",
+    "30 25 0:28 / /run/user/1000 rw,nosuid,nodev,noexec,relatime shared:10 - tmpfs tmpfs rw,size=1638400k,nr_inodes=409600,mode=700",
   ];
   return lines.join("\n") + "\n";
 }
 
 function osReleaseText(model: SpoofModel): string {
   const o = model.os;
-  const idLike = o.osId === "ubuntu" ? "debian" : o.osId === "fedora" ? "rhel fedora" : o.osId === "debian" ? "" : "";
   const lines = [
     `NAME="${o.osName}"`,
     `VERSION="${o.osVersion}"`,
     `ID=${o.osId}`,
-    ...(idLike ? [`ID_LIKE="${idLike}"`] : []),
-    `PRETTY_NAME="${o.osName} ${o.osVersion}"`,
-    `VERSION_ID="${/\d+\.\d+/.exec(o.osVersion)?.[0] ?? "1.0"}"`,
-    `VERSION_CODENAME=${o.osCodename}`,
-    `HOME_URL="https://www.${o.osId === "ubuntu" ? "ubuntu.com" : o.osId === "debian" ? "debian.org" : o.osId === "fedora" ? "fedoraproject.org" : "example.org"}/"`,
-    "SUPPORT_URL=\"https://help.ubuntu.com/\"",
-    "BUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"",
-    "PRIVACY_POLICY_URL=\"https://www.ubuntu.com/legal/terms-and-policies/privacy-policy\"",
-    `UBUNTU_CODENAME=${o.osCodename}`,
-    "",
   ];
+  if (o.osIdLike) lines.push(`ID_LIKE="${o.osIdLike}"`);
+  lines.push(`PRETTY_NAME="${o.osName} ${o.osVersion}"`);
+  if (o.osVersionId) lines.push(`VERSION_ID="${o.osVersionId}"`);
+  if (o.osCodename) lines.push(`VERSION_CODENAME=${o.osCodename}`);
+  lines.push(`HOME_URL="${o.homeUrl}"`);
+  if (o.supportUrl) lines.push(`SUPPORT_URL="${o.supportUrl}"`);
+  if (o.bugReportUrl) lines.push(`BUG_REPORT_URL="${o.bugReportUrl}"`);
+  if (o.privacyUrl) lines.push(`PRIVACY_POLICY_URL="${o.privacyUrl}"`);
+  if (o.osId === "ubuntu" && o.osCodename) lines.push(`UBUNTU_CODENAME=${o.osCodename}`);
+  lines.push("");
   return lines.join("\n");
 }
 
@@ -895,7 +1044,7 @@ function modulesText(model: SpoofModel): string {
     "xhci_pci 24576 0 - Live 0x0000000000000000",
     "atkbd 40960 0 - Live 0x0000000000000000",
     "psmouse 204800 0 - Live 0x0000000000000000",
-    "ext4 1146880 1 - Live 0x0000000000000000",
+    `${model.os.fsType === "ntfs" ? "ntfs3" : "ext4"} 1146880 1 - Live 0x0000000000000000`,
     "",
   ];
   return lines.join("\n");
@@ -1060,6 +1209,9 @@ function generateTree(root: string, model: SpoofModel, config: BoxConfig): Recor
       put(`sys/devices/system/memory/memory${i}/removable`, "0\n");
     }
   }
+  if (sp.memory.enabled || (sp.os.enabled && model.os.osId === "windows")) {
+    put("proc/swaps", swapsText(model));
+  }
 
   // DMI
   if (sp.dmi.enabled) {
@@ -1101,6 +1253,7 @@ function generateTree(root: string, model: SpoofModel, config: BoxConfig): Recor
     const blocks = d.sizeGb * 1024 * 1024;
     const diskFiles = (base: string) => {
       put(`${base}/size`, `${d.sectors}\n`);
+      put(`${base}/serial`, `${d.serial}\n`);
       put(`${base}/removable`, "0\n");
       put(`${base}/ro`, "0\n");
       put(`${base}/dev`, `${d.nvme ? "259:0" : "8:0"}\n`);
@@ -1158,8 +1311,8 @@ function generateTree(root: string, model: SpoofModel, config: BoxConfig): Recor
         /* ignore */
       }
     }
-    put("udev/data/b259:0", `E:ID_MODEL=${d.model.replace(/\s+/g, "_")}\nE:ID_SERIAL=${d.serial}\nE:ID_WWN=0x${d.wwn}\nE:ID_FS_UUID=${d.uuid}\nE:ID_FS_LABEL=${d.label}\nE:ID_FS_TYPE=ext4\n`);
-    put("udev/data/b8:0", `E:ID_MODEL=${d.model.replace(/\s+/g, "_")}\nE:ID_SERIAL=${d.serial}\nE:ID_WWN=0x${d.wwn}\nE:ID_FS_UUID=${d.uuid}\nE:ID_FS_LABEL=${d.label}\nE:ID_FS_TYPE=ext4\n`);
+    put("udev/data/b259:0", `E:ID_MODEL=${d.model.replace(/\s+/g, "_")}\nE:ID_SERIAL=${d.serial}\nE:ID_WWN=0x${d.wwn}\nE:ID_FS_UUID=${d.uuid}\nE:ID_FS_LABEL=${d.label}\nE:ID_FS_TYPE=${model.os.fsType}\n`);
+    put("udev/data/b8:0", `E:ID_MODEL=${d.model.replace(/\s+/g, "_")}\nE:ID_SERIAL=${d.serial}\nE:ID_WWN=0x${d.wwn}\nE:ID_FS_UUID=${d.uuid}\nE:ID_FS_LABEL=${d.label}\nE:ID_FS_TYPE=${model.os.fsType}\n`);
   }
 
   // GPU / PCI
@@ -1315,7 +1468,7 @@ function generateTree(root: string, model: SpoofModel, config: BoxConfig): Recor
   // OS / kernel / environment
   if (sp.os.enabled) {
     const o = model.os;
-    put("proc/version", `Linux version ${o.release} (buildd@lcy02-amd64-080) (gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0, GNU ld (GNU Binutils for Ubuntu) 2.42) ${o.version}\n`);
+    put("proc/version", `${o.procPrefix} ${o.release}${o.build ? ` ${o.build}` : ""} ${o.version}\n`);
     put("proc/sys/kernel/osrelease", `${o.release}\n`);
     put("proc/uptime", `${o.uptimeSec}.00 ${o.uptimeSec}.00\n`);
     put("proc/sys/kernel/random/boot_id", `${o.bootId}\n`);
@@ -1362,7 +1515,7 @@ export function ensureSpoofingTree(name: string, config: BoxConfig): SpoofPaths 
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   const root = path.join(p.root, "spoof");
   const model = buildSpoofModel(config);
-  const hash = createHash("sha256").update(JSON.stringify({ v: 6, model, config: { hostname: config.hostname, network: config.network.mode, gui: { enabled: config.gui.enabled }, spoofing: sp } })).digest("hex");
+  const hash = createHash("sha256").update(JSON.stringify({ v: 7, model, config: { hostname: config.hostname, network: config.network.mode, isolation: config.isolation?.backend, gui: { enabled: config.gui.enabled }, spoofing: sp } })).digest("hex");
   const hashFile = path.join(root, ".hash");
   let reuse = false;
   try {
@@ -1404,6 +1557,9 @@ export function ensureSpoofingTree(name: string, config: BoxConfig): SpoofPaths 
   if (sp.memory.enabled) {
     m("proc/meminfo", "/proc/meminfo");
     m("sys/devices/system/node", "/sys/devices/system/node");
+  }
+  if (sp.memory.enabled || (sp.os.enabled && model.os.osId === "windows")) {
+    m("proc/swaps", "/proc/swaps");
   }
   if (sp.disks.enabled) {
     m("sys/block", "/sys/block");
@@ -1470,12 +1626,27 @@ export function ensureSpoofingTree(name: string, config: BoxConfig): SpoofPaths 
   return { root, model, mounts, files };
 }
 
-/** Extra tmpfs masks that pair with spoofing (ACPI etc.). */
+/** Extra tmpfs masks that pair with spoofing (ACPI, Windows package DBs). */
 export function spoofingMaskPaths(config: BoxConfig): string[] {
   const sp = config.spoofing;
   if (!sp?.enabled) return [];
   const out: string[] = [];
   if (sp.dmi.enabled && existsSync("/sys/firmware/acpi")) out.push("/sys/firmware/acpi");
+  const windows =
+    sp.os.preset === "windows" || sp.os.osId === "windows" || sp.os.sysname === "Windows_NT";
+  if (windows) {
+    for (const dir of [
+      "/var/lib/pacman",
+      "/var/lib/dpkg",
+      "/var/lib/rpm",
+      "/var/lib/apk",
+      "/usr/lib/sysimage/rpm",
+      "/var/lib/flatpak",
+      "/var/lib/snapd",
+    ]) {
+      if (existsSync(dir)) out.push(dir);
+    }
+  }
   return out;
 }
 
@@ -1484,6 +1655,10 @@ export function spoofShimEnv(config: BoxConfig): Record<string, string> {
   if (!sp?.enabled) return {};
   const model = buildSpoofModel(config);
   const env: Record<string, string> = { SANDBOX_SPOOF: "1" };
+  if (sp.disks.enabled) env.SANDBOX_SPOOF_FS_TYPE = model.os.fsType || "ext4";
+  if (model.os.osId === "windows") {
+    env.XCURSOR_THEME = "Windows";
+  }
   if (sp.cpu.enabled) {
     env.SANDBOX_SPOOF_CPUID = "1";
     env.SANDBOX_SPOOF_CPUID_VENDOR = model.cpu.vendor;
@@ -1597,6 +1772,27 @@ export function validateSpoofingConfig(sp: SpoofingConfig): void {
   if (sp.gpu.vendorId && !/^(0x)?[0-9a-fA-F]{4}$/.test(sp.gpu.vendorId)) throw new Error("spoofing.gpu.vendorId must be 4 hex digits");
   if (sp.gpu.deviceId && !/^(0x)?[0-9a-fA-F]{4}$/.test(sp.gpu.deviceId)) throw new Error("spoofing.gpu.deviceId must be 4 hex digits");
   if (sp.network.iface && !/^[a-zA-Z0-9_.-]{1,15}$/.test(sp.network.iface)) throw new Error("spoofing.network.iface must be a valid interface name (max 15 chars)");
+  if (sp.os.preset && !resolveSpoofingOsPreset(sp.os.preset)) {
+    throw new Error(`spoofing.os.preset is invalid (${sp.os.preset})`);
+  }
+  if (sp.hardwarePreset && !resolveSpoofingHardwarePreset(sp.hardwarePreset)) {
+    throw new Error(`spoofing.hardwarePreset is invalid (${sp.hardwarePreset})`);
+  }
+  if (sp.browser.profile && !resolveSpoofingBrowserProfile(sp.browser.profile)) {
+    throw new Error(`spoofing.browser.profile is invalid (${sp.browser.profile})`);
+  }
+  if (sp.browser.enabled) {
+    try {
+      spoofingBrowserProfileForOs(sp.os, sp.browser.profile);
+    } catch (error) {
+      throw new Error(error instanceof Error ? error.message : String(error));
+    }
+    for (const host of sp.browser.bypass) {
+      if (!/^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$|^\[?[0-9a-f:.]+\]?(:[0-9]{1,5})?$/.test(host)) {
+        throw new Error(`spoofing.browser.bypass contains an invalid host pattern: ${host}`);
+      }
+    }
+  }
   if (sp.os.timezone && !/^[A-Za-z0-9_+\-/]+$/.test(sp.os.timezone)) throw new Error("spoofing.os.timezone contains invalid characters");
   if (sp.tcp.mss !== undefined && (sp.tcp.mss < 536 || sp.tcp.mss > 65535)) throw new Error("spoofing.tcp.mss must be between 536 and 65535");
   if (sp.tcp.ttl !== undefined && (sp.tcp.ttl < 1 || sp.tcp.ttl > 255)) throw new Error("spoofing.tcp.ttl must be between 1 and 255");
@@ -1604,6 +1800,10 @@ export function validateSpoofingConfig(sp: SpoofingConfig): void {
     ["spoofing.os.release", sp.os.release],
     ["spoofing.os.version", sp.os.version],
     ["spoofing.os.sysname", sp.os.sysname],
+    ["spoofing.os.osName", sp.os.osName],
+    ["spoofing.os.osVersion", sp.os.osVersion],
+    ["spoofing.os.osId", sp.os.osId],
+    ["spoofing.os.desktop", sp.os.desktop],
   ] as Array<[string, string | undefined]>) {
     if (val && /[\0\n]/.test(val)) throw new Error(`${label} must not contain newlines`);
   }

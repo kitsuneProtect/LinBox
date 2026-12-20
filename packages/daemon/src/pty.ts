@@ -89,7 +89,7 @@ export async function createPtySession(
     sessions.set(id, session);
     return { id, pid: handle.pid, cols, rows };
   }
-  const built = buildRunningBoxCommand(config, runtime.pid, command);
+  const built = await buildRunningBoxCommand(config, runtime.pid, command);
   if (!built) throw new RpcError("NOT_RUNNING", `Box "${name}" has no live sandbox process`);
   const id = `pty-${randomBytes(6).toString("hex")}`;
   const decoder = new TextDecoder("utf-8");

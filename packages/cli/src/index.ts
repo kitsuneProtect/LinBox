@@ -12,10 +12,19 @@ import {
   normalizeProgramsConfig,
   normalizeSecurityConfig,
   normalizeTriggersConfig,
+  normalizeUserConfig,
   PRESETS,
   PRESET_ALIASES,
   PRESET_TRAIT_COLUMNS,
   resolvePresetName,
+  SPOOFING_OS_PRESETS,
+  SPOOFING_OS_IDENTITY_FIELDS,
+  SPOOFING_HARDWARE_PRESETS,
+  resolveSpoofingOsPreset,
+  resolveSpoofingHardwarePreset,
+  resolveSpoofingBrowserProfile,
+  SPOOFING_BROWSER_PROFILES,
+  spoofingOsPresetFields,
 } from "@sandbox/shared";
 import type {
   BoxConfig,
@@ -48,6 +57,7 @@ import type {
   ProxyMode,
   SecureEraseResult,
   SecurityConfig,
+  UserConfig,
   SnapshotFileEntry,
   SnapshotInfo,
   SpoofingConfig,
@@ -87,6 +97,9 @@ Usage:
                  [--spoof-monitors|--no-spoof-monitors] [--spoof-input|--no-spoof-input] [--spoof-audio|--no-spoof-audio]
                  [--spoof-usb|--no-spoof-usb] [--spoof-pci|--no-spoof-pci] [--spoof-os|--no-spoof-os]
                  [--spoof-sensors|--no-spoof-sensors] [--spoof-tcp|--no-spoof-tcp] [--spoof-antivm|--no-spoof-antivm]
+                 [--spoof-browser|--no-spoof-browser] [--spoof-browser-profile auto|chrome-131|edge-131|firefox-133|chrome-android-131]
+                 [--spoof-browser-bypass HOSTS] [--spoof-browser-fail-mode fail-closed|fail-open]
+                 [--spoof-browser-block-quic|--no-spoof-browser-block-quic] [--spoof-browser-js|--no-spoof-browser-js]
                  [--spoof-battery|--no-spoof-battery] [--spoof-tcp-profile linux|windows|macos]
                  [--spoof-cpu-brand STR] [--spoof-cpu-cores N] [--spoof-cpu-threads N] [--spoof-cpu-mhz N]
                  [--spoof-memory-mb N] [--spoof-memory-type DDR4|DDR5] [--spoof-memory-speed N] [--spoof-memory-modules N]
@@ -95,7 +108,10 @@ Usage:
                  [--spoof-dmi-board-vendor STR] [--spoof-dmi-board-name STR] [--spoof-dmi-board-serial STR] [--spoof-dmi-chassis-type N]
                  [--spoof-dmi-bios-vendor STR] [--spoof-dmi-bios-version STR] [--spoof-dmi-bios-date STR]
                  [--spoof-disk-model STR] [--spoof-disk-serial STR]
-                 [--spoof-gpu-model STR] [--spoof-monitor-model STR] [--spoof-os-release STR] [--spoof-tcp-ttl N] [--spoof-tcp-mss N]
+                 [--spoof-gpu-model STR] [--spoof-monitor-model STR] [--spoof-os-release STR]
+                 [--spoof-os-preset auto|ubuntu|debian|fedora|arch|android|windows|linuxmint|kali|opensuse|alpine]
+                 [--spoof-hardware-preset auto|office|gaming|workstation|laptop|ultrabook|minimal] [--spoof-random|--no-spoof-random]
+                 [--spoof-tcp-ttl N] [--spoof-tcp-mss N]
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
@@ -103,7 +119,7 @@ Usage:
                  [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]... [--trigger-exit CMD]...
                  [--trigger-recovery CMD]... [--trigger-timeout MS]
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--privileged|--no-privileged]
-                 [--priv-uid N] [--priv-gid N]
+                 [--priv-uid N] [--priv-gid N] [--user|--no-user] [--user-name NAME] [--user-home PATH]
                  [--isolation namespace|microvm] [--microvm|--no-microvm]
                  [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH]
                  [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
@@ -134,6 +150,9 @@ Usage:
                  [--spoof-monitors|--no-spoof-monitors] [--spoof-input|--no-spoof-input] [--spoof-audio|--no-spoof-audio]
                  [--spoof-usb|--no-spoof-usb] [--spoof-pci|--no-spoof-pci] [--spoof-os|--no-spoof-os]
                  [--spoof-sensors|--no-spoof-sensors] [--spoof-tcp|--no-spoof-tcp] [--spoof-antivm|--no-spoof-antivm]
+                 [--spoof-browser|--no-spoof-browser] [--spoof-browser-profile auto|chrome-131|edge-131|firefox-133|chrome-android-131]
+                 [--spoof-browser-bypass HOSTS] [--spoof-browser-fail-mode fail-closed|fail-open]
+                 [--spoof-browser-block-quic|--no-spoof-browser-block-quic] [--spoof-browser-js|--no-spoof-browser-js]
                  [--spoof-battery|--no-spoof-battery] [--spoof-tcp-profile ...] [--spoof-cpu-brand STR] [--spoof-cpu-cores N]
                  [--spoof-cpu-threads N] [--spoof-cpu-mhz N] [--spoof-memory-mb N] [--spoof-memory-type ...] [--spoof-memory-speed N]
                  [--spoof-memory-modules N] [--spoof-memory-vendor STR] [--spoof-memory-part STR] [--spoof-memory-serial STR] [--spoof-memory-form DIMM|SODIMM]
@@ -141,7 +160,10 @@ Usage:
                  [--spoof-dmi-board-vendor STR] [--spoof-dmi-board-name STR] [--spoof-dmi-board-serial STR] [--spoof-dmi-chassis-type N]
                  [--spoof-dmi-bios-vendor STR] [--spoof-dmi-bios-version STR] [--spoof-dmi-bios-date STR]
                  [--spoof-disk-model STR] [--spoof-disk-serial STR] [--spoof-gpu-model STR] [--spoof-monitor-model STR]
-                 [--spoof-os-release STR] [--spoof-tcp-ttl N] [--spoof-tcp-mss N]
+                 [--spoof-os-release STR]
+                 [--spoof-os-preset auto|ubuntu|debian|fedora|arch|android|windows|linuxmint|kali|opensuse|alpine]
+                 [--spoof-hardware-preset auto|office|gaming|workstation|laptop|ultrabook|minimal] [--spoof-random|--no-spoof-random]
+                 [--spoof-tcp-ttl N] [--spoof-tcp-mss N]
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow ...] [--dbus-deny ...]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
@@ -149,6 +171,7 @@ Usage:
                  [--trigger-exit CMD]... [--trigger-recovery CMD]... [--trigger-timeout MS] [--no-triggers]
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--no-programs]
                  [--privileged|--no-privileged] [--priv-uid N] [--priv-gid N]
+                 [--user|--no-user] [--user-name NAME] [--user-home PATH] [--no-user-home]
                  [--isolation namespace|microvm] [--microvm|--no-microvm]
                  [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH|--no-vm-kernel]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
@@ -623,6 +646,44 @@ function applyProgramFlags(
   return touched ? normalizeProgramsConfig(next) : current;
 }
 
+function applyUserFlags(current: UserConfig, flags: Record<string, string | boolean>): UserConfig {
+  const next = normalizeUserConfig(current);
+  let touched = false;
+  if (flags["--user"] === true) {
+    next.enabled = true;
+    touched = true;
+  }
+  if (flags["--no-user"] === true) {
+    next.enabled = false;
+    touched = true;
+  }
+  if (flags["--user-name"] !== undefined) {
+    if (typeof flags["--user-name"] !== "string") throw new Error("--user-name requires a value");
+    const name = flags["--user-name"].trim();
+    if (!/^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$/.test(name) || name === "root" || name === "nobody") {
+      throw new Error("--user-name: invalid POSIX username (letters/digits/_/-, not root/nobody)");
+    }
+    next.name = name;
+    next.enabled = true;
+    touched = true;
+  }
+  if (flags["--no-user-home"] === true) {
+    next.home = undefined;
+    touched = true;
+  }
+  if (flags["--user-home"] !== undefined) {
+    if (typeof flags["--user-home"] !== "string") throw new Error("--user-home requires a path");
+    const home = flags["--user-home"].trim();
+    if (!home.startsWith("/home/") || home === "/home/" || home.split("/").includes("..")) {
+      throw new Error("--user-home: path must be under /home/<dir> without ..");
+    }
+    next.home = home;
+    next.enabled = true;
+    touched = true;
+  }
+  return touched ? normalizeUserConfig(next) : current;
+}
+
 function applyPrivilegedFlags(current: PrivilegedConfig, flags: Record<string, string | boolean>): PrivilegedConfig {
   const next = normalizePrivilegedConfig(current);
   let touched = false;
@@ -778,8 +839,25 @@ function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, strin
   const patch: Record<string, unknown> = {};
   if (flags["--spoof"] === true) patch.enabled = true;
   if (flags["--no-spoof"] === true) patch.enabled = false;
+  if (flags["--spoof-random"] === true) patch.random = true;
+  if (flags["--no-spoof-random"] === true) patch.random = false;
   if (flags["--spoof-reseed"] === true) patch.seed = "";
   if (typeof flags["--spoof-seed"] === "string") patch.seed = flags["--spoof-seed"].trim();
+  if (typeof flags["--spoof-hardware-preset"] === "string") {
+    const raw = flags["--spoof-hardware-preset"].trim().toLowerCase();
+    if (!raw || raw === "auto" || raw === "none") {
+      patch.hardwarePreset = "";
+    } else {
+      const preset = resolveSpoofingHardwarePreset(raw);
+      if (!preset) {
+        throw new Error(
+          `Invalid --spoof-hardware-preset: ${flags["--spoof-hardware-preset"]} (use auto|${SPOOFING_HARDWARE_PRESETS.map((p) => p.id).join("|")})`,
+        );
+      }
+      patch.hardwarePreset = preset.id;
+      patch.profile = preset.profile;
+    }
+  }
   if (typeof flags["--spoof-profile"] === "string") {
     const v = flags["--spoof-profile"];
     if (v !== "generic-desktop" && v !== "generic-laptop") throw new Error(`Invalid --spoof-profile: ${v} (use generic-desktop|generic-laptop)`);
@@ -793,7 +871,7 @@ function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, strin
   const groupFlags: Array<[string, string]> = [
     ["cpu", "cpu"], ["memory", "memory"], ["dmi", "dmi"], ["disks", "disks"], ["gpu", "gpu"],
     ["network", "network"], ["monitors", "monitors"], ["input", "input"], ["audio", "audio"],
-    ["usb", "usb"], ["pci", "pci"], ["os", "os"], ["sensors", "sensors"], ["tcp", "tcp"], ["antivm", "antiVm"],
+    ["usb", "usb"], ["pci", "pci"], ["os", "os"], ["browser", "browser"], ["sensors", "sensors"], ["tcp", "tcp"], ["antivm", "antiVm"],
   ];
   for (const [flagName, key] of groupFlags) {
     if (flags[`--spoof-${flagName}`] === true || flags[`--no-spoof-${flagName}`] === true) {
@@ -806,6 +884,71 @@ function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, strin
     const g = (patch.sensors as Record<string, unknown> | undefined) ?? {};
     g.battery = flags["--spoof-battery"] === true;
     patch.sensors = g;
+  }
+  if (typeof flags["--spoof-os-preset"] === "string") {
+    const raw = flags["--spoof-os-preset"].trim().toLowerCase();
+    const g = (patch.os as Record<string, unknown> | undefined) ?? {};
+    if (!raw || raw === "auto" || raw === "none") {
+      g.preset = "";
+      for (const field of SPOOFING_OS_IDENTITY_FIELDS) g[field] = "";
+    } else {
+      const preset = resolveSpoofingOsPreset(raw);
+      if (!preset) {
+        throw new Error(
+          `Invalid --spoof-os-preset: ${flags["--spoof-os-preset"]} (use auto|${SPOOFING_OS_PRESETS.map((p) => p.id).join("|")})`,
+        );
+      }
+      Object.assign(g, spoofingOsPresetFields(preset.id) ?? {}, { enabled: true });
+    }
+    patch.os = g;
+  }
+  if (typeof flags["--spoof-browser-profile"] === "string") {
+    const raw = flags["--spoof-browser-profile"].trim().toLowerCase();
+    const g = (patch.browser as Record<string, unknown> | undefined) ?? {};
+    if (!raw || raw === "auto" || raw === "none") {
+      g.profile = "";
+    } else {
+      const profile = resolveSpoofingBrowserProfile(raw);
+      if (!profile) {
+        throw new Error(
+          `Invalid --spoof-browser-profile: ${flags["--spoof-browser-profile"]} (use auto|${SPOOFING_BROWSER_PROFILES.map((p) => p.id).join("|")})`,
+        );
+      }
+      g.profile = profile.id;
+    }
+    g.enabled = true;
+    patch.browser = g;
+  }
+  if (typeof flags["--spoof-browser-bypass"] === "string") {
+    const g = (patch.browser as Record<string, unknown> | undefined) ?? {};
+    g.bypass = flags["--spoof-browser-bypass"]
+      .split(/[\s,]+/)
+      .map((v) => v.trim())
+      .filter(Boolean);
+    g.enabled = true;
+    patch.browser = g;
+  }
+  if (typeof flags["--spoof-browser-fail-mode"] === "string") {
+    const v = flags["--spoof-browser-fail-mode"].trim().toLowerCase();
+    if (v !== "fail-closed" && v !== "fail-open") {
+      throw new Error(`Invalid --spoof-browser-fail-mode: ${flags["--spoof-browser-fail-mode"]} (use fail-closed|fail-open)`);
+    }
+    const g = (patch.browser as Record<string, unknown> | undefined) ?? {};
+    g.failMode = v;
+    g.enabled = true;
+    patch.browser = g;
+  }
+  if (flags["--spoof-browser-block-quic"] === true || flags["--no-spoof-browser-block-quic"] === true) {
+    const g = (patch.browser as Record<string, unknown> | undefined) ?? {};
+    g.blockQuic = flags["--spoof-browser-block-quic"] === true;
+    g.enabled = true;
+    patch.browser = g;
+  }
+  if (flags["--spoof-browser-js"] === true || flags["--no-spoof-browser-js"] === true) {
+    const g = (patch.browser as Record<string, unknown> | undefined) ?? {};
+    g.jsPatch = flags["--spoof-browser-js"] === true;
+    g.enabled = true;
+    patch.browser = g;
   }
   const strOpt = (flag: string, group: string, field: string) => {
     const v = flags[flag];
@@ -867,6 +1010,8 @@ function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, strin
       if (flags[`--spoof-${flagName}`] === true) enabling = true;
     }
     if (flags["--spoof-battery"] === true) enabling = true;
+    if (flags["--spoof-random"] === true) enabling = true;
+    if (flags["--spoof-browser-block-quic"] === true || flags["--spoof-browser-js"] === true) enabling = true;
     for (const [flag] of [
       ["--spoof-cpu-brand"], ["--spoof-cpu-cores"], ["--spoof-cpu-threads"], ["--spoof-cpu-mhz"],
       ["--spoof-memory-mb"], ["--spoof-memory-type"], ["--spoof-memory-speed"], ["--spoof-memory-modules"],
@@ -875,7 +1020,9 @@ function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, strin
       ["--spoof-dmi-board-vendor"], ["--spoof-dmi-board-name"], ["--spoof-dmi-board-serial"], ["--spoof-dmi-chassis-type"],
       ["--spoof-dmi-bios-vendor"], ["--spoof-dmi-bios-version"], ["--spoof-dmi-bios-date"],
       ["--spoof-disk-model"], ["--spoof-disk-serial"],
-      ["--spoof-gpu-model"], ["--spoof-monitor-model"], ["--spoof-os-release"], ["--spoof-tcp-profile"],
+      ["--spoof-gpu-model"], ["--spoof-monitor-model"], ["--spoof-os-release"], ["--spoof-os-preset"],
+      ["--spoof-hardware-preset"], ["--spoof-tcp-profile"],
+      ["--spoof-browser-profile"], ["--spoof-browser-bypass"], ["--spoof-browser-fail-mode"],
       ["--spoof-tcp-ttl"], ["--spoof-tcp-mss"],
     ]) {
       if (typeof flags[flag] === "string") enabling = true;
@@ -990,6 +1137,7 @@ async function main() {
       const triggers = applyTriggerFlags(normalizeTriggersConfig({}), flags, repeated);
       const programs = applyProgramFlags(normalizeProgramsConfig({}), flags, repeated);
       const privileged = applyPrivilegedFlags(normalizePrivilegedConfig({}), flags);
+      const user = applyUserFlags({ enabled: true, name: "sandbox" }, flags);
       const isolation = applyIsolationFlags(normalizeIsolationConfig({}), flags);
       const limits: Record<string, unknown> = {};
       applyLimitFlags(limits, flags);
@@ -1030,6 +1178,7 @@ async function main() {
         triggers,
         programs,
         privileged,
+        user,
         isolation,
         preset: presetName,
         containerPassword: passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD"),
@@ -1125,6 +1274,8 @@ async function main() {
       if (JSON.stringify(programs) !== JSON.stringify(box.config.programs)) patch.programs = programs;
       const privileged = applyPrivilegedFlags(box.config.privileged, flags);
       if (JSON.stringify(privileged) !== JSON.stringify(box.config.privileged)) patch.privileged = privileged;
+      const user = applyUserFlags(box.config.user, flags);
+      if (JSON.stringify(user) !== JSON.stringify(box.config.user)) patch.user = user;
       const isolation = applyIsolationFlags(box.config.isolation, flags);
       if (JSON.stringify(isolation) !== JSON.stringify(box.config.isolation)) patch.isolation = isolation;
       if (Object.keys(patch).length === 0) {

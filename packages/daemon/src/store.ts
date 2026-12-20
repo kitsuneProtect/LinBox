@@ -18,6 +18,7 @@ import {
   normalizeSecurityConfig,
   normalizeSpoofingConfig,
   normalizeTriggersConfig,
+  normalizeUserConfig,
   usesProtectedContainer,
   type BoxConfig,
   type BoxInfo,
@@ -26,11 +27,24 @@ import {
 } from "@sandbox/shared";
 import { boxConfigPath, boxPaths, boxesConfigDir, boxesDataDir, resolveStoragePath } from "./paths";
 import { isProtectedMountActive } from "./protected-mount";
+import { repairUpperPermissions } from "./user";
 import { validateNetworkConfig } from "./netns";
 import { validateSpoofingConfig } from "./spoofing";
 
 function ensureDir(dir: string) {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+}
+
+/** TUI/CLI send a complete normalized SpoofingConfig; RPC callers may send partial patches. */
+function isFullSpoofingConfig(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  const keys = [
+    "enabled", "seed", "consistency", "profile", "browser",
+    "cpu", "memory", "dmi", "disks", "gpu", "network", "monitors", "input",
+    "audio", "usb", "pci", "os", "sensors", "tcp", "antiVm",
+  ];
+  return keys.every((k) => k in v);
 }
 
 function validateSecurityConfig(sec: BoxConfig["security"]): void {
@@ -286,6 +300,7 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
   const nextPrivileged = patch.privileged
     ? normalizePrivilegedConfig({ ...current.privileged, ...patch.privileged })
     : current.privileged;
+  const nextUser = patch.user ? normalizeUserConfig({ ...current.user, ...patch.user }) : current.user;
   const nextIsolation = patch.isolation
     ? normalizeIsolationConfig({
         ...current.isolation,
@@ -293,7 +308,11 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
         microvm: { ...current.isolation.microvm, ...(patch.isolation.microvm ?? {}) },
       })
     : current.isolation;
-  let nextSpoofing = patch.spoofing ? mergeSpoofingConfig(current.spoofing, patch.spoofing) : current.spoofing;
+  let nextSpoofing = patch.spoofing
+    ? isFullSpoofingConfig(patch.spoofing)
+      ? normalizeSpoofingConfig(patch.spoofing as Parameters<typeof normalizeSpoofingConfig>[0])
+      : mergeSpoofingConfig(current.spoofing, patch.spoofing)
+    : current.spoofing;
   if (patch.spoofing && nextSpoofing.enabled && !nextSpoofing.seed) {
     nextSpoofing = { ...nextSpoofing, seed: randomBytes(16).toString("hex") };
   }
@@ -314,6 +333,7 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     triggers: nextTriggers,
     programs: nextPrograms,
     privileged: nextPrivileged,
+    user: nextUser,
     limits: patch.limits ? normalizeLimitsConfig(patch.limits) : current.limits,
     env: { ...current.env, ...(patch.env ?? {}) },
     createdAt: current.createdAt,
@@ -355,6 +375,7 @@ export function deleteBox(name: string, purge = true): void {
   }
   if (purge) {
     // Remove data first: if deletion fails, the config stays so the user can retry.
+    repairUpperPermissions(config);
     forceRemoveTree(boxPaths(name, config.storagePath, config.ramDisk).root);
     rmSync(boxConfigPath(name), { force: true });
   } else {

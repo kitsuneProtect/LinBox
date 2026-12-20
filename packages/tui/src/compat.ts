@@ -1,3 +1,10 @@
+import {
+  SPOOFING_BROWSER_PROFILES,
+  resolveSpoofingBrowserPlatform,
+  resolveSpoofingBrowserProfile,
+  type SpoofingOsPresetId,
+} from "@sandbox/shared";
+
 export type CompatTone = "info" | "warning" | "error" | "locked" | "forced";
 
 export interface CompatInfo {
@@ -85,12 +92,13 @@ export const SPOOF_GROUP_FIELDS: Readonly<Record<string, readonly string[]>> = {
   usb: [],
   pci: [],
   os: [
-    "sp_os_sysname", "sp_os_release", "sp_os_version", "sp_os_osName", "sp_os_osVersion",
+    "sp_os_preset", "sp_os_sysname", "sp_os_release", "sp_os_version", "sp_os_osName", "sp_os_osVersion",
     "sp_os_osId", "sp_os_timezone", "sp_os_locale", "sp_os_desktop",
   ],
   sensors: ["sp_sensors_battery", "sp_sensors_model", "sp_sensors_serial", "sp_sensors_capacity"],
   tcp: ["sp_tcp_profile", "sp_tcp_ttl", "sp_tcp_mss", "sp_tcp_timestamps", "sp_tcp_sack"],
   antiVm: ["sp_antiVm_hideHypervisor", "sp_antiVm_smbios", "sp_antiVm_diskSerial"],
+  browser: ["sp_browser_profile", "sp_browser_bypass", "sp_browser_failMode", "sp_browser_blockQuic", "sp_browser_jsPatch"],
 };
 
 const SPOOF_GROUP_KEYS = Object.keys(SPOOF_GROUP_FIELDS);
@@ -154,12 +162,9 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
   // Isolation backend / container / GUI
   if (microvm) {
     force("sp_antiVm_hideHypervisor", false, "microVM: hideHypervisor не поддерживается (ломает kvmclock)");
-    force("sp_antiVm_smbios", false, "microVM: SMBIOS не отдаётся direct-boot гостю");
-    for (const g of SPOOF_GROUP_KEYS) {
-      if (g !== "antiVm" && g !== "network") {
-        force(`sp_${g}_enabled`, false, "namespace-only: группа spoofing не применяется в microVM");
-      }
-    }
+    force("sp_antiVm_smbios", false, "microVM: SMBIOS-таблица не отдаётся, DMI спуфится файлами");
+    force("sp_monitors_enabled", false, "microVM headless: мониторы/Wayland не пробрасываются");
+    force("sp_browser_enabled", false, "microVM: TLS/UA-перехват не поддерживается");
     if (s.existingEncryptionEnabled) {
       force("isolationBackend", "namespace", "microVM несовместим с уже включённым шифрованным контейнером; создайте новый бокс");
     } else {
@@ -238,7 +243,7 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
     warn("cmdlineRules", "namespace-only: CustomProcessCommandLine не применяется в microVM");
     warn("audit", "namespace-only: audit shim не применяется в microVM");
     warn("trace", "namespace-only: trace shim не применяется в microVM");
-    warn("spoofProfile", "в microVM работают antiVm diskSerial и spoofing.network MAC");
+    warn("spoofProfile", "microVM: мониторы/Wayland недоступны, остальные spoof-группы применяются в госте");
   } else {
     if (s.existingEncryptionEnabled) {
       lock("rootProtection", "нельзя изменить после инициализации контейнера");
@@ -337,16 +342,39 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
         for (const f of SPOOF_GROUP_FIELDS[g]) lock(f, "TCP-профиль требует Network = managed");
         continue;
       }
+      if (g === "browser" && microvm) {
+        force(gid, false, "microVM: TLS/UA-перехват не поддерживается");
+        for (const f of SPOOF_GROUP_FIELDS[g]) lock(f, "microVM: TLS/UA-перехват не поддерживается");
+        continue;
+      }
       if (!groupOn) {
         for (const f of SPOOF_GROUP_FIELDS[g]) lock(f, `группа ${g} выключена`);
         continue;
       }
-      if (microvm && g !== "antiVm" && g !== "network") {
-        warn(gid, "namespace-only: в microVM не применяется (кроме antiVm и network MAC)");
+      if (microvm && g === "monitors") {
+        warn(gid, "microVM headless: мониторы не применяются");
       }
       if (g === "antiVm" && !microvm) {
         warn("sp_antiVm_smbios", "SMBIOS anti-VM применяется только в microVM");
         if (!spoofGroupOn("cpu")) warn("sp_antiVm_hideHypervisor", "не применяется: группа CPU выключена");
+      }
+      if (g === "browser" && !microvm) {
+        const osPreset = String(spoofField("sp_os_preset") || "auto");
+        const platform = resolveSpoofingBrowserPlatform({
+          preset: osPreset === "auto" ? undefined : (osPreset as SpoofingOsPresetId),
+        });
+        const allowedProfiles = ["auto", ...SPOOFING_BROWSER_PROFILES.filter((p) => p.platforms.includes(platform)).map((p) => p.id)];
+        restrict("sp_browser_profile", allowedProfiles, `совместимость с OS (${platform})`);
+        const chosen = String(spoofField("sp_browser_profile") || "auto");
+        if (chosen !== "auto" && !allowedProfiles.includes(chosen)) {
+          const prof = resolveSpoofingBrowserProfile(chosen);
+          err("sp_browser_profile", `профиль ${prof?.label ?? chosen} несовместим с OS-платформой ${platform}; выберите ${allowedProfiles.slice(1).join("/")}`);
+        }
+        if (hostNet) {
+          warn(gid, "host-сеть: перехват только proxy-aware приложений (env proxy); managed — прозрачный 80/443");
+        } else if (isolatedNet) {
+          warn(gid, "сеть isolated: TLS/UA-перехват не применяется (нет egress)");
+        }
       }
       if (g === "network" && !microvm && !managed) {
         warn(gid, "spoofing.network применяется только при Network = managed");

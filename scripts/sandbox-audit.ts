@@ -21,6 +21,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import http2 from "node:http2";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -321,6 +322,8 @@ function remediationFor(name: string): Remediation {
     );
   if (n.includes("Spoofing: монитор"))
     return r("spoofing.monitors (nested Wayland wl_output)", `${upd} --spoof --spoof-monitors --spoof-monitor-model AUDIT-27`, `${upd} --no-spoof-monitors`, "e → Spoofing → Monitor");
+  if (n.includes("Spoofing: TLS/UA") || n.includes("Spoofing: TLS fingerprint"))
+    return r("spoofing.browser (TLS/HTTP2/UA/JS)", `${upd} --spoof --spoof-browser-profile chrome-131`, `${upd} --no-spoof-browser`, "e → Spoofing → Browser/TLS");
   if (n.includes("Anti-VM"))
     return r("spoofing.antiVm.diskSerial (SMBIOS/hideHypervisor отложены)", `${upd} --spoof --spoof-antivm --isolation microvm`, `${upd} --no-spoof-antivm`, "e → Spoofing (CLI/JSON)");
   if (n.includes("TCP/IP профиль"))
@@ -2572,6 +2575,30 @@ async function runRemediationMenu(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // Local TLS test bench for the browser/TLS spoofing checks: a self-signed
+  // localhost cert trusted by the audit daemon's helper via SANDBOX_TLS_EXTRA_CA.
+  let tlsAuditCert = "";
+  let tlsAuditKey = "";
+  if (Bun.which("openssl")) {
+    tlsAuditCert = path.join(workdir, "tls-audit-cert.pem");
+    tlsAuditKey = path.join(workdir, "tls-audit-key.pem");
+    const gen = spawnSync(
+      "openssl",
+      [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", tlsAuditKey, "-out", tlsAuditCert, "-days", "2",
+        "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+      ],
+      { stdio: "ignore", timeout: 20000 },
+    );
+    if (gen.status === 0 && existsSync(tlsAuditCert) && existsSync(tlsAuditKey)) {
+      process.env.SANDBOX_TLS_EXTRA_CA = tlsAuditCert;
+    } else {
+      tlsAuditCert = "";
+      tlsAuditKey = "";
+    }
+  }
   await ensureDaemon();
   // Prepare a directory visible inside namespace boxes (under $HOME, not /tmp,
   // because bwrap mounts a private tmpfs on /tmp).
@@ -4295,6 +4322,210 @@ PY`;
     bad("Spoofing: TCP/IP профиль (netns)", "box audit_spoof_tcp", `ошибка: ${clean(e)}`);
   }
 
+  // --- Spoofing: TLS/HTTP2/User-Agent/JS (per-box CA + Go helper) ---
+  {
+    const helperBin = path.join(REPO_ROOT, "packages/daemon/bin/sandbox-tlsproxy");
+    if (!tlsAuditCert || !tlsAuditKey || !existsSync(tlsAuditCert) || !existsSync(tlsAuditKey)) {
+      skip("Spoofing: TLS/UA (per-box CA, trust store, User-Agent/Client Hints)", "openssl", "нет openssl/локального TLS-сертификата для стенда");
+      skip("Spoofing: TLS fingerprint (uTLS JA3/JA4, HTTP/2, JS)", "openssl", "нет openssl/локального TLS-сертификата для стенда");
+    } else if (!existsSync(helperBin)) {
+      skip("Spoofing: TLS/UA (per-box CA, trust store, User-Agent/Client Hints)", "sandbox-tlsproxy", "Go-хелпер не собран (нужен Go 1.24+ / SANDBOX_GO)");
+      skip("Spoofing: TLS fingerprint (uTLS JA3/JA4, HTTP/2, JS)", "sandbox-tlsproxy", "Go-хелпер не собран (нужен Go 1.24+ / SANDBOX_GO)");
+    } else {
+      let tlsServer: any;
+      try {
+        const seen: Array<Record<string, any>> = [];
+        const pageHtml = `<!doctype html><html><body><script>
+try {
+ const gl = document.createElement('canvas').getContext('webgl');
+ const out = {
+  ua: navigator.userAgent, platform: navigator.platform, vendor: navigator.vendor,
+  hc: navigator.hardwareConcurrency, dm: navigator.deviceMemory, mtp: navigator.maxTouchPoints,
+  lang: navigator.language, langs: Array.from(navigator.languages || []),
+  screen: [screen.width, screen.height, screen.colorDepth],
+  gl: gl ? [gl.getParameter(gl.VENDOR), gl.getParameter(gl.RENDERER)] : null,
+  uad: navigator.userAgentData ? { brands: navigator.userAgentData.brands, mobile: navigator.userAgentData.mobile, platform: navigator.userAgentData.platform } : null,
+  tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || '')
+ };
+ document.body.textContent = 'RESULT:' + JSON.stringify(out);
+} catch (e) { document.body.textContent = 'ERR:' + String(e); }
+</script></body></html>`;
+        tlsServer = http2.createSecureServer({
+          key: readFileSync(tlsAuditKey),
+          cert: readFileSync(tlsAuditCert),
+          allowHTTP1: true,
+        });
+        tlsServer.on("stream", (stream: any, headers: Record<string, any>) => {
+          seen.push({ ...headers });
+          if (headers[":path"] === "/page") {
+            const body = Buffer.from(pageHtml);
+            stream.respond({ ":status": 200, "content-type": "text/html; charset=utf-8", "content-length": body.length });
+            stream.end(body);
+          } else {
+            const body = Buffer.from(JSON.stringify(headers));
+            stream.respond({ ":status": 200, "content-type": "application/json", "content-length": body.length });
+            stream.end(body);
+          }
+        });
+        await new Promise<void>((resolve, reject) => {
+          tlsServer.once("error", reject);
+          tlsServer.listen(0, "127.0.0.1", () => resolve());
+        });
+        const tlsPort = tlsServer.address().port;
+        await mkBox(
+          "audit_tls",
+          baseBox("audit_tls", {
+            networkMode: "host",
+            networkEnabled: true,
+            env: { HOME: path.join(HOME_AUDIT, "ov") },
+            spoofing: {
+              enabled: true,
+              os: { enabled: true, preset: "windows" },
+              browser: { enabled: true, profile: "chrome-131", failMode: "fail-closed", blockQuic: true, jsPatch: true, bypass: [] },
+            },
+          }),
+        );
+        const profilePath = path.join(boxRoot("audit_tls"), "tls", "runtime-profile.json");
+
+        // (1) Real box: curl through the per-box helper, CA trust, UA/Client Hints rewrite.
+        const curlRes = await execBox(
+          "audit_tls",
+          `curl -sS --max-time 10 https://localhost:${tlsPort}/echo`,
+          20000,
+        );
+        await sleep(120);
+        const runtimeProfile = existsSync(profilePath) ? JSON.parse(readFileSync(profilePath, "utf8")) : null;
+        const echoReq = [...seen].reverse().find((h) => h[":path"] === "/echo") ?? {};
+        const trustRes = await execBox(
+          "audit_tls",
+          "echo CA_CERT=$(test -r /tmp/.sandbox-ca.crt && echo 1 || echo 0); echo CA_KEY=$(test -e /tmp/.sandbox-ca.key && echo 1 || echo 0); echo BUNDLE=$(grep -c 'BEGIN CERTIFICATE' /tmp/.sandbox-ca-bundle.pem 2>/dev/null || echo 0); if command -v certutil >/dev/null 2>&1; then certutil -L -d sql:$HOME/.pki/nssdb 2>/dev/null | grep -q 'Sandbox Box CA' && echo NSS=1 || echo NSS=0; else echo NSS=skip; fi",
+          15000,
+        );
+        const uaOk =
+          Boolean(runtimeProfile) &&
+          echoReq["user-agent"] === runtimeProfile.headers.userAgent &&
+          echoReq["sec-ch-ua"] === runtimeProfile.headers.secChUa &&
+          echoReq["sec-ch-ua-mobile"] === runtimeProfile.headers.secChUaMobile &&
+          echoReq["sec-ch-ua-platform"] === runtimeProfile.headers.secChUaPlatform &&
+          echoReq["accept-language"] === runtimeProfile.headers.acceptLanguage;
+        const trustOk =
+          spoofMarker(trustRes.out, "CA_CERT") === "1" &&
+          spoofMarker(trustRes.out, "CA_KEY") === "0" &&
+          Number(spoofMarker(trustRes.out, "BUNDLE")) >= 2 &&
+          (spoofMarker(trustRes.out, "NSS") === "1" || spoofMarker(trustRes.out, "NSS") === "skip");
+        check(
+          "Spoofing: TLS/UA (per-box CA, trust store, User-Agent/Client Hints)",
+          curlRes.code === 0 && uaOk && trustOk,
+          "spoofing.browser → per-box CA (ключ не в песочнице) + CA bundle/NSS + helper MITM + перезапись User-Agent/Sec-CH-UA*",
+          `curl через helper: HTTP 200, UA/Client Hints соответствуют профилю; CA в trust store, ключ скрыт (NSS=${spoofMarker(trustRes.out, "NSS")})`,
+          `curl_rc=${curlRes.code} uaOk=${uaOk} trustOk=${trustOk} CA_CERT=${spoofMarker(trustRes.out, "CA_CERT")} CA_KEY=${spoofMarker(trustRes.out, "CA_KEY")} NSS=${spoofMarker(trustRes.out, "NSS")} seen_ua=${String(echoReq["user-agent"] ?? "").slice(0, 80)}`,
+        );
+
+        // (2) Engine self-test: upstream ClientHello (uTLS JA3/JA4), HTTP/2 frames, headers; plus real browser JS.
+        const sel = spawnSync(helperBin, ["--selftest", profilePath], { encoding: "utf8", timeout: 30000 });
+        let fp: any = null;
+        try {
+          if (sel.status === 0 && sel.stdout) fp = JSON.parse(sel.stdout);
+        } catch {
+          fp = null;
+        }
+        const expected = runtimeProfile;
+        const h2 = fp?.http2 ?? {};
+        const normSettings = (arr: any[]) =>
+          (Array.isArray(arr) ? arr : []).map((x) => `${Number(x.id)}:${Number(x.value)}`).join(",");
+        const normPrio = (arr: any[]) =>
+          (Array.isArray(arr) ? arr : [])
+            .map((x) => `${Number(x.stream)}:${Number(x.dep ?? x.dependency)}:${Number(x.weight)}:${x.exclusive ? 1 : 0}`)
+            .join(",");
+        const pseudoOrder = (Array.isArray(h2.headers) ? h2.headers : [])
+          .filter((h: any) => String(h.name).startsWith(":"))
+          .map((h: any) => h.name);
+        const fpOk = Boolean(fp?.ok && expected) &&
+          fp.clientHello?.ja4 === expected.tls.targetJa4 &&
+          (!expected.tls.extensionPermutation && expected.tls.targetJa3
+            ? fp.clientHello?.ja3Hash === expected.tls.targetJa3
+            : Boolean(fp.clientHello?.ja3Hash && fp.clientHello?.ciphers?.length)) &&
+          normSettings(h2.settings) === normSettings(expected.http2.settings) &&
+          Number(h2.windowUpdate) === Number(expected.http2.windowUpdate) &&
+          normPrio(h2.priorities) === normPrio(expected.http2.priorities) &&
+          pseudoOrder.join(",") === expected.http2.pseudoHeaderOrder.join(",") &&
+          fp.requestHeaders?.["user-agent"]?.[0] === expected.headers.userAgent &&
+          fp.requestHeaders?.["sec-ch-ua"]?.[0] === expected.headers.secChUa;
+        let jsOk = false;
+        let jsNote = "";
+        const helium = Bun.which("helium-browser") || (existsSync("/usr/bin/helium-browser") ? "/usr/bin/helium-browser" : null);
+        if (helium) {
+          const dom = await execBox(
+            "audit_tls",
+            `timeout 20 helium-browser --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=/tmp/audit-hprof --virtual-time-budget=2000 --dump-dom https://localhost:${tlsPort}/page 2>/dev/null`,
+            30000,
+          );
+          const m = /RESULT:(\{[^<]+\})/.exec(dom.out);
+          if (m) {
+            try {
+              const js = JSON.parse(m[1]);
+              const ej = expected?.js ?? {};
+              const uadOk = !ej.userAgentData || (js.uad &&
+                js.uad.platform === ej.userAgentData.platform &&
+                Boolean(js.uad.mobile) === Boolean(ej.userAgentData.mobile) &&
+                Array.isArray(js.uad.brands) && js.uad.brands.length > 0);
+              const glOk = !js.gl || (js.gl[0] === ej.webglVendor && js.gl[1] === ej.webglRenderer);
+              jsOk = js.ua === ej.userAgent &&
+                js.platform === ej.platform &&
+                js.vendor === ej.vendor &&
+                js.hc === ej.hardwareConcurrency &&
+                (ej.deviceMemory === undefined || js.dm === ej.deviceMemory) &&
+                js.mtp === ej.maxTouchPoints &&
+                js.lang === ej.language &&
+                JSON.stringify(js.langs) === JSON.stringify(ej.languages) &&
+                Array.isArray(js.screen) &&
+                js.screen[0] === ej.screen.width && js.screen[1] === ej.screen.height && js.screen[2] === ej.screen.colorDepth &&
+                uadOk && glOk &&
+                (!ej.timezone || !js.tz || js.tz === ej.timezone);
+              jsNote = `Helium JS: ua/platform/vendor/screen/uad ${jsOk ? "ok" : "mismatch"}${js.gl ? ", WebGL ok" : " (WebGL headless=n/a)"}`;
+            } catch {
+              jsNote = "Helium JS: не удалось разобрать RESULT";
+            }
+          } else {
+            jsNote = `Helium JS: нет RESULT (rc=${dom.code})`;
+          }
+        } else {
+          const patchPath = path.join(boxRoot("audit_tls"), "tls", "ext-chromium", "patch.js");
+          const manifestPath = path.join(boxRoot("audit_tls"), "tls", "ext-chromium", "manifest.json");
+          const xpiPath = path.join(boxRoot("audit_tls"), "tls", "firefox-ext.xpi");
+          const ffPolicyPath = path.join(boxRoot("audit_tls"), "tls", "firefox-policy.json");
+          const patchText = existsSync(patchPath) ? readFileSync(patchPath, "utf8") : "";
+          const manifestText = existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : "";
+          const ffPolicy = existsSync(ffPolicyPath) ? readFileSync(ffPolicyPath, "utf8") : "";
+          jsOk = Boolean(expected) &&
+            patchText.includes(JSON.stringify(expected.headers.userAgent)) &&
+            patchText.includes(JSON.stringify(expected.js.platform)) &&
+            manifestText.includes("\"world\": \"MAIN\"") &&
+            existsSync(xpiPath) &&
+            ffPolicy.includes("general.useragent.override");
+          jsNote = "JS-ассеты (Chromium MV3 MAIN-world extension, Firefox XPI/policy) проверены; Helium не установлен — runtime JS пропущен";
+        }
+        check(
+          "Spoofing: TLS fingerprint (uTLS JA3/JA4, HTTP/2, JS)",
+          fpOk && jsOk,
+          "spoofing.browser.profile → один Go-движок + декларативный профиль: uTLS ClientHello, HTTP/2 SETTINGS/WINDOW_UPDATE/PRIORITY, pseudo/header order, UA/Client Hints, JS extension",
+          `JA4=${fp?.clientHello?.ja4 ?? "?"} JA3=${fp?.clientHello?.ja3Hash ?? "?"} HTTP/2 settings/priorities/pseudo-order совпали; ${jsNote}`,
+          `fpOk=${fpOk} jsOk=${jsOk} JA4=${fp?.clientHello?.ja4 ?? "?"} want=${expected?.tls?.targetJa4 ?? "?"} h2=${normSettings(h2.settings)} / ${normSettings(expected?.http2?.settings ?? [])} ${jsNote}`,
+        );
+        await delBox("audit_tls");
+      } catch (e) {
+        bad("Spoofing: TLS/UA (per-box CA, trust store, User-Agent/Client Hints)", "box audit_tls", `ошибка: ${clean(e)}`);
+        bad("Spoofing: TLS fingerprint (uTLS JA3/JA4, HTTP/2, JS)", "box audit_tls", `ошибка: ${clean(e)}`);
+      } finally {
+        try {
+          tlsServer?.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   // --- presets + addons ---
   try {
     const presets = await rpc<any[]>("presets.list");
@@ -4390,7 +4621,7 @@ PY`;
       const vmFile = path.join(ovDir, "vm-audit.txt");
       const vm = await execBox(
         "audit_vm",
-        `echo CMDLINE=$(cat /proc/cmdline); echo KVM=$(test -e /dev/kvm && echo present || echo absent); echo VM_DATA > ${vmFile}; echo W=$?; cat ${vmFile}; echo HOSTDATA=$(ls -A ${path.join(workdir, "data")} 2>&1 | wc -l); echo VM_DISK=$(cat /sys/block/vda/serial 2>/dev/null || cat /sys/block/sda/serial 2>/dev/null || true)`,
+        `echo CMDLINE=$(cat /proc/cmdline); echo KVM=$(test -e /dev/kvm && echo present || echo absent); echo VM_DATA > ${vmFile}; echo W=$?; cat ${vmFile}; echo HOSTDATA=$(ls -A ${path.join(workdir, "data")} 2>&1 | wc -l); echo VM_DISK=$(cat /sys/block/*/serial 2>/dev/null | head -n 1)`,
         20000,
       );
       const hostHasFile = existsSync(vmFile);

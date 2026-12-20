@@ -248,6 +248,999 @@ export const DEFAULT_SECRET_MASK_PATHS = ["~/.ssh", "~/.gnupg", "~/.local/share/
 export type SpoofingConsistency = "strict" | "best-effort";
 export type SpoofingProfile = "generic-desktop" | "generic-laptop";
 export type SpoofingTcpProfile = "linux" | "windows" | "macos";
+export type SpoofingOsPresetId =
+  | "ubuntu"
+  | "debian"
+  | "fedora"
+  | "arch"
+  | "android"
+  | "windows"
+  | "linuxmint"
+  | "kali"
+  | "opensuse"
+  | "alpine";
+
+export interface SpoofingOsPresetDefinition {
+  id: SpoofingOsPresetId;
+  label: string;
+  sysname: string;
+  release: string;
+  version: string;
+  /** Compiler/build line used in /proc/version after the kernel release. */
+  build: string;
+  /** Prefix used in /proc/version (Linux version / Windows NT version). */
+  procPrefix?: string;
+  osName: string;
+  osVersion: string;
+  osId: string;
+  osCodename?: string;
+  osVersionId?: string;
+  osIdLike?: string;
+  homeUrl: string;
+  supportUrl?: string;
+  bugReportUrl?: string;
+  privacyUrl?: string;
+  desktop?: string;
+  locale?: string;
+}
+
+export const SPOOFING_OS_PRESETS: readonly SpoofingOsPresetDefinition[] = [
+  {
+    id: "ubuntu",
+    label: "Ubuntu 24.04 LTS",
+    sysname: "Linux",
+    release: "6.8.0-51-generic",
+    version: "#52-Ubuntu SMP PREEMPT_DYNAMIC Mon Oct 14 13:42:15 UTC 2024",
+    build: "(buildd@lcy02-amd64-080) (gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0, GNU ld (GNU Binutils for Ubuntu) 2.42)",
+    osName: "Ubuntu",
+    osVersion: "24.04.1 LTS",
+    osId: "ubuntu",
+    osCodename: "noble",
+    osVersionId: "24.04",
+    osIdLike: "debian",
+    homeUrl: "https://www.ubuntu.com/",
+    supportUrl: "https://help.ubuntu.com/",
+    bugReportUrl: "https://bugs.launchpad.net/ubuntu/",
+    privacyUrl: "https://www.ubuntu.com/legal/terms-and-policies/privacy-policy",
+    desktop: "GNOME",
+  },
+  {
+    id: "debian",
+    label: "Debian 12 (bookworm)",
+    sysname: "Linux",
+    release: "6.1.0-28-amd64",
+    version: "#1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)",
+    build: "(buildd@lcy02-amd64-080) (gcc (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40)",
+    osName: "Debian GNU/Linux",
+    osVersion: "12 (bookworm)",
+    osId: "debian",
+    osCodename: "bookworm",
+    osVersionId: "12",
+    homeUrl: "https://www.debian.org/",
+    supportUrl: "https://www.debian.org/support",
+    bugReportUrl: "https://bugs.debian.org/",
+    desktop: "GNOME",
+  },
+  {
+    id: "fedora",
+    label: "Fedora 41 Workstation",
+    sysname: "Linux",
+    release: "6.11.10-300.fc41.x86_64",
+    version: "#1 SMP PREEMPT_DYNAMIC Fri Nov 22 18:04:11 UTC 2024",
+    build: "(mockbuild@bkernel01.iad2.fedoraproject.org) (gcc (GCC) 14.2.1 20240912 (Red Hat 14.2.1-3), GNU ld version 2.43.1-2.fc41)",
+    osName: "Fedora Linux",
+    osVersion: "41 (Workstation Edition)",
+    osId: "fedora",
+    osCodename: "Forty One",
+    osVersionId: "41",
+    osIdLike: "rhel fedora",
+    homeUrl: "https://fedoraproject.org/",
+    supportUrl: "https://fedoraproject.org/wiki/Support",
+    bugReportUrl: "https://bugzilla.redhat.com/",
+    privacyUrl: "https://fedoraproject.org/wiki/Legal:PrivacyPolicy",
+    desktop: "GNOME",
+  },
+  {
+    id: "arch",
+    label: "Arch Linux (rolling)",
+    sysname: "Linux",
+    release: "6.12.4-arch1-1",
+    version: "#1 SMP PREEMPT_DYNAMIC Thu, 12 Dec 2024 18:20:00 +0000",
+    build: "(linux@archlinux) (gcc (GCC) 14.2.1 20240910, GNU ld (GNU Binutils) 2.43.0)",
+    osName: "Arch Linux",
+    osVersion: "rolling",
+    osId: "arch",
+    homeUrl: "https://archlinux.org/",
+    supportUrl: "https://bbs.archlinux.org/",
+    bugReportUrl: "https://gitlab.archlinux.org/archlinux/archlinux/-/issues",
+    privacyUrl: "https://terms.archlinux.org/docs/privacy-policy/",
+    desktop: "GNOME",
+  },
+  {
+    id: "android",
+    label: "Android 14",
+    sysname: "Linux",
+    release: "6.1.75-android14-11-g3f1a2b4c5d6e",
+    version: "#1 SMP PREEMPT Tue Oct 8 12:00:00 UTC 2024",
+    build: "(build-user@build-host) (Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r416183c) clang version 18.0.0, LLD 18.0.0)",
+    osName: "Android",
+    osVersion: "14",
+    osId: "android",
+    osCodename: "UpsideDownCake",
+    osVersionId: "14",
+    homeUrl: "https://www.android.com/",
+    supportUrl: "https://support.google.com/android/",
+    bugReportUrl: "https://issuetracker.google.com/",
+    privacyUrl: "https://policies.google.com/privacy",
+    desktop: "Android",
+  },
+  {
+    id: "windows",
+    label: "Windows 11 24H2",
+    sysname: "Windows_NT",
+    release: "10.0.26100",
+    version: "Windows 11 Pro 24H2 (build 26100)",
+    procPrefix: "Windows NT version",
+    build: "",
+    osName: "Windows 11",
+    osVersion: "24H2 (build 26100)",
+    osId: "windows",
+    osCodename: "24H2",
+    osVersionId: "26100",
+    homeUrl: "https://www.microsoft.com/windows/",
+    supportUrl: "https://support.microsoft.com/windows",
+    bugReportUrl: "https://feedbackportal.microsoft.com/",
+    privacyUrl: "https://privacy.microsoft.com/privacystatement",
+    desktop: "Windows",
+    locale: "en-US",
+  },
+  {
+    id: "linuxmint",
+    label: "Linux Mint 22 (Wilma)",
+    sysname: "Linux",
+    release: "6.8.0-51-generic",
+    version: "#52-Ubuntu SMP PREEMPT_DYNAMIC Mon Oct 14 13:42:15 UTC 2024",
+    build: "(buildd@lcy02-amd64-080) (gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0, GNU ld (GNU Binutils for Ubuntu) 2.42)",
+    osName: "Linux Mint",
+    osVersion: "22 (Wilma)",
+    osId: "linuxmint",
+    osCodename: "wilma",
+    osVersionId: "22",
+    osIdLike: "ubuntu debian",
+    homeUrl: "https://linuxmint.com/",
+    supportUrl: "https://forums.linuxmint.com/",
+    bugReportUrl: "https://github.com/linuxmint/linuxmint/issues",
+    privacyUrl: "https://linuxmint.com/privacy.php",
+    desktop: "Cinnamon",
+  },
+  {
+    id: "kali",
+    label: "Kali Linux 2024.4",
+    sysname: "Linux",
+    release: "6.11.2-amd64",
+    version: "#1 SMP PREEMPT_DYNAMIC Kali 6.11.2-1kali1 (2024-10-15)",
+    build: "(buildd@kali) (gcc (Debian 14.2.0-8) 14.2.0, GNU ld (GNU Binutils for Debian) 2.43.1)",
+    osName: "Kali GNU/Linux",
+    osVersion: "2024.4",
+    osId: "kali",
+    osCodename: "kali-rolling",
+    osVersionId: "2024.4",
+    osIdLike: "debian",
+    homeUrl: "https://www.kali.org/",
+    supportUrl: "https://forums.kali.org/",
+    bugReportUrl: "https://bugs.kali.org/",
+    privacyUrl: "https://www.kali.org/legal/privacy-policy/",
+    desktop: "XFCE",
+  },
+  {
+    id: "opensuse",
+    label: "openSUSE Tumbleweed",
+    sysname: "Linux",
+    release: "6.11.8-1-default",
+    version: "#1 SMP PREEMPT_DYNAMIC openSUSE Tumbleweed 6.11.8-1 (2024-12-05)",
+    build: "(abuild@buildhost) (gcc (SUSE Linux) 14.2.0, GNU ld (GNU Binutils; openSUSE Tumbleweed) 2.43.0)",
+    osName: "openSUSE Tumbleweed",
+    osVersion: "20241201",
+    osId: "opensuse-tumbleweed",
+    osCodename: "tumbleweed",
+    osVersionId: "20241201",
+    osIdLike: "opensuse suse",
+    homeUrl: "https://www.opensuse.org/",
+    supportUrl: "https://forums.opensuse.org/",
+    bugReportUrl: "https://bugzilla.opensuse.org/",
+    privacyUrl: "https://en.opensuse.org/Privacy_policy",
+    desktop: "KDE",
+  },
+  {
+    id: "alpine",
+    label: "Alpine Linux 3.21",
+    sysname: "Linux",
+    release: "6.12.4-0-lts",
+    version: "#1-Alpine SMP PREEMPT_DYNAMIC 2024-12-12 10:00:00",
+    build: "(buildozer@build) (gcc (Alpine 14.2.0) 14.2.0, GNU ld (GNU Binutils) 2.43)",
+    osName: "Alpine Linux",
+    osVersion: "3.21.0",
+    osId: "alpine",
+    osCodename: "v3.21",
+    osVersionId: "3.21.0",
+    homeUrl: "https://alpinelinux.org/",
+    supportUrl: "https://wiki.alpinelinux.org/",
+    bugReportUrl: "https://gitlab.alpinelinux.org/alpine/aports/-/issues",
+    privacyUrl: "https://alpinelinux.org/privacy-policy/",
+    desktop: "XFCE",
+  },
+];
+
+export const SPOOFING_OS_PRESET_IDS = SPOOFING_OS_PRESETS.map((p) => p.id) as readonly SpoofingOsPresetId[];
+export const SPOOFING_OS_IDENTITY_FIELDS = [
+  "sysname",
+  "release",
+  "version",
+  "osName",
+  "osVersion",
+  "osId",
+  "desktop",
+] as const;
+
+export function resolveSpoofingOsPreset(id?: string | null): SpoofingOsPresetDefinition | undefined {
+  if (!id) return undefined;
+  const key = id.trim().toLowerCase();
+  if (!key || key === "auto" || key === "none") return undefined;
+  return SPOOFING_OS_PRESETS.find((p) => p.id === key || p.osId === key);
+}
+
+export function spoofingOsPresetFields(id: string): Partial<SpoofingOsConfig> | undefined {
+  const preset = resolveSpoofingOsPreset(id);
+  if (!preset) return undefined;
+  return {
+    preset: preset.id,
+    sysname: preset.sysname,
+    release: preset.release,
+    version: preset.version,
+    osName: preset.osName,
+    osVersion: preset.osVersion,
+    osId: preset.osId,
+    desktop: preset.desktop,
+  };
+}
+
+export type SpoofingHardwarePresetId = "office" | "gaming" | "workstation" | "laptop" | "ultrabook" | "minimal";
+
+export interface SpoofingHardwareCpuChoice {
+  brand: string;
+  vendor: "GenuineIntel" | "AuthenticAMD";
+  cores: number;
+  threads: number;
+  mhz: number;
+}
+
+export interface SpoofingHardwareMemoryChoice {
+  totalMb: number;
+  type: string;
+  speedMhz: number;
+  modules: number;
+  formFactor: "DIMM" | "SODIMM";
+}
+
+export interface SpoofingHardwareDiskChoice {
+  model: string;
+  vendor: string;
+  sizeGb: number;
+  rotational: boolean;
+  nvme: boolean;
+}
+
+export interface SpoofingHardwareGpuChoice {
+  model: string;
+  vendorId: string;
+  deviceId: string;
+  vramMb: number;
+}
+
+export interface SpoofingHardwareMonitorChoice {
+  make: string;
+  model: string;
+  width: number;
+  height: number;
+  refresh: number;
+  widthMm: number;
+  heightMm: number;
+}
+
+export interface SpoofingHardwareDmiChoice {
+  sysVendor: string;
+  product: string;
+  boardVendor: string;
+  boardName: string;
+  biosVendor: string;
+  family?: string;
+}
+
+export interface SpoofingHardwarePresetDefinition {
+  id: SpoofingHardwarePresetId;
+  label: string;
+  description: string;
+  profile: SpoofingProfile;
+  cpu: readonly SpoofingHardwareCpuChoice[];
+  memory: readonly SpoofingHardwareMemoryChoice[];
+  disks: readonly SpoofingHardwareDiskChoice[];
+  gpu: readonly SpoofingHardwareGpuChoice[];
+  monitors: readonly SpoofingHardwareMonitorChoice[];
+  dmi: readonly SpoofingHardwareDmiChoice[];
+  battery: boolean;
+  keyboard?: string;
+  mouse?: string;
+  audioCard?: string;
+}
+
+export const SPOOFING_HARDWARE_PRESETS: readonly SpoofingHardwarePresetDefinition[] = [
+  {
+    id: "office",
+    label: "Office PC",
+    description: "офисный ПК: 8–32 ГБ RAM, 512 ГБ–1 ТБ SSD, 1080p 60 Гц",
+    profile: "generic-desktop",
+    cpu: [
+      { brand: "Intel(R) Core(TM) i5-12400 CPU @ 2.50GHz", vendor: "GenuineIntel", cores: 6, threads: 12, mhz: 2500 },
+      { brand: "Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz", vendor: "GenuineIntel", cores: 6, threads: 12, mhz: 2904 },
+      { brand: "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz", vendor: "GenuineIntel", cores: 8, threads: 16, mhz: 2904 },
+    ],
+    memory: [
+      { totalMb: 8192, type: "DDR4", speedMhz: 2666, modules: 2, formFactor: "DIMM" },
+      { totalMb: 16384, type: "DDR4", speedMhz: 3200, modules: 2, formFactor: "DIMM" },
+      { totalMb: 32768, type: "DDR4", speedMhz: 3200, modules: 2, formFactor: "DIMM" },
+    ],
+    disks: [
+      { model: "Samsung SSD 870 EVO 500GB", vendor: "Samsung", sizeGb: 500, rotational: false, nvme: false },
+      { model: "WDC PC SN730 SDBPNTY-512G-1001", vendor: "WDC", sizeGb: 512, rotational: false, nvme: true },
+      { model: "CT1000MX500SSD1", vendor: "Crucial", sizeGb: 1000, rotational: false, nvme: false },
+    ],
+    gpu: [
+      { model: "Intel(R) UHD Graphics 630", vendorId: "8086", deviceId: "3e92", vramMb: 1024 },
+      { model: "Intel(R) UHD Graphics 770", vendorId: "8086", deviceId: "4680", vramMb: 2048 },
+    ],
+    monitors: [
+      { make: "Dell Inc.", model: "DELL P2419H", width: 1920, height: 1080, refresh: 60, widthMm: 527, heightMm: 296 },
+      { make: "LG Electronics", model: "LG 24MK600M", width: 1920, height: 1080, refresh: 60, widthMm: 527, heightMm: 296 },
+      { make: "HP", model: "HP E24 G5", width: 1920, height: 1080, refresh: 60, widthMm: 527, heightMm: 296 },
+    ],
+    dmi: [
+      { sysVendor: "Dell Inc.", product: "OptiPlex 7090", boardVendor: "Dell Inc.", boardName: "0K3J1V", biosVendor: "Dell Inc." },
+      { sysVendor: "HP", product: "EliteDesk 800 G6 Desktop Mini PC", boardVendor: "HP", boardName: "87C4", biosVendor: "HP" },
+      { sysVendor: "LENOVO", product: "ThinkCentre M70q Gen 3", boardVendor: "LENOVO", boardName: "32T1", biosVendor: "LENOVO" },
+    ],
+    battery: false,
+    keyboard: "Dell KB216 Wired Keyboard",
+    mouse: "Dell MS116 USB Optical Mouse",
+    audioCard: "HDA Intel PCH",
+  },
+  {
+    id: "gaming",
+    label: "Gaming PC",
+    description: "игровой ПК: 32–64 ГБ DDR5, 2 ТБ NVMe, 1440p 165 Гц",
+    profile: "generic-desktop",
+    cpu: [
+      { brand: "AMD Ryzen 7 5800X3D 8-Core Processor", vendor: "AuthenticAMD", cores: 8, threads: 16, mhz: 3400 },
+      { brand: "AMD Ryzen 7 7800X3D 8-Core Processor", vendor: "AuthenticAMD", cores: 8, threads: 16, mhz: 4200 },
+      { brand: "Intel(R) Core(TM) i7-13700K", vendor: "GenuineIntel", cores: 16, threads: 24, mhz: 3400 },
+    ],
+    memory: [
+      { totalMb: 32768, type: "DDR5", speedMhz: 5600, modules: 2, formFactor: "DIMM" },
+      { totalMb: 32768, type: "DDR5", speedMhz: 6000, modules: 2, formFactor: "DIMM" },
+      { totalMb: 65536, type: "DDR5", speedMhz: 5600, modules: 2, formFactor: "DIMM" },
+    ],
+    disks: [
+      { model: "Samsung SSD 990 PRO 2TB", vendor: "Samsung", sizeGb: 2000, rotational: false, nvme: true },
+      { model: "WDC Black SN850X 2TB", vendor: "WDC", sizeGb: 2000, rotational: false, nvme: true },
+      { model: "Crucial P5 Plus 2TB", vendor: "Crucial", sizeGb: 2000, rotational: false, nvme: true },
+    ],
+    gpu: [
+      { model: "AMD Radeon RX 6700 XT", vendorId: "1002", deviceId: "73df", vramMb: 12288 },
+      { model: "NVIDIA GeForce RTX 3060", vendorId: "10de", deviceId: "2504", vramMb: 12288 },
+      { model: "NVIDIA GeForce RTX 4070", vendorId: "10de", deviceId: "2786", vramMb: 12288 },
+    ],
+    monitors: [
+      { make: "ASUSTeK Computer Inc.", model: "ASUS VG27AQ", width: 2560, height: 1440, refresh: 165, widthMm: 596, heightMm: 336 },
+      { make: "LG Electronics", model: "LG 27GL850", width: 2560, height: 1440, refresh: 144, widthMm: 597, heightMm: 336 },
+      { make: "AOC", model: "AOC 24G2W1G4", width: 1920, height: 1080, refresh: 144, widthMm: 527, heightMm: 296 },
+    ],
+    dmi: [
+      { sysVendor: "ASUS", product: "System Product Name", boardVendor: "ASUSTeK COMPUTER INC.", boardName: "ROG STRIX B650E-F GAMING WIFI", biosVendor: "American Megatrends Inc." },
+      { sysVendor: "Micro-Star International Co., Ltd.", product: "MS-7D75", boardVendor: "Micro-Star International Co., Ltd.", boardName: "MAG B650 TOMAHAWK WIFI", biosVendor: "American Megatrends Inc." },
+      { sysVendor: "Gigabyte Technology Co., Ltd.", product: "X670 AORUS ELITE AX", boardVendor: "Gigabyte Technology Co., Ltd.", boardName: "X670 AORUS ELITE AX", biosVendor: "American Megatrends Inc." },
+    ],
+    battery: false,
+    keyboard: "Logitech G413 Carbon Mechanical Keyboard",
+    mouse: "Logitech G502 HERO Gaming Mouse",
+    audioCard: "HDA ATI HDMI",
+  },
+  {
+    id: "workstation",
+    label: "Workstation",
+    description: "рабочая станция: 64–128 ГБ RAM, 2 ТБ NVMe, 4K 60 Гц",
+    profile: "generic-desktop",
+    cpu: [
+      { brand: "AMD Ryzen 9 7950X 16-Core Processor", vendor: "AuthenticAMD", cores: 16, threads: 32, mhz: 4500 },
+      { brand: "Intel(R) Core(TM) i9-13900K", vendor: "GenuineIntel", cores: 24, threads: 32, mhz: 3000 },
+      { brand: "AMD Ryzen 9 5950X 16-Core Processor", vendor: "AuthenticAMD", cores: 16, threads: 32, mhz: 3400 },
+    ],
+    memory: [
+      { totalMb: 65536, type: "DDR5", speedMhz: 5600, modules: 4, formFactor: "DIMM" },
+      { totalMb: 131072, type: "DDR5", speedMhz: 5200, modules: 4, formFactor: "DIMM" },
+      { totalMb: 65536, type: "DDR4", speedMhz: 3600, modules: 4, formFactor: "DIMM" },
+    ],
+    disks: [
+      { model: "Samsung SSD 990 PRO 2TB", vendor: "Samsung", sizeGb: 2000, rotational: false, nvme: true },
+      { model: "WDC Black SN850X 2TB", vendor: "WDC", sizeGb: 2000, rotational: false, nvme: true },
+      { model: "Seagate FireCuda 530 2TB", vendor: "Seagate", sizeGb: 2000, rotational: false, nvme: true },
+    ],
+    gpu: [
+      { model: "NVIDIA GeForce RTX 4070", vendorId: "10de", deviceId: "2786", vramMb: 12288 },
+      { model: "NVIDIA GeForce RTX 4090", vendorId: "10de", deviceId: "2684", vramMb: 24576 },
+      { model: "AMD Radeon PRO W6800", vendorId: "1002", deviceId: "73a3", vramMb: 32768 },
+    ],
+    monitors: [
+      { make: "Dell Inc.", model: "DELL U2723QE", width: 3840, height: 2160, refresh: 60, widthMm: 597, heightMm: 336 },
+      { make: "LG Electronics", model: "LG 27UL500", width: 3840, height: 2160, refresh: 60, widthMm: 597, heightMm: 336 },
+      { make: "ASUSTeK Computer Inc.", model: "ASUS ProArt PA279CV", width: 3840, height: 2160, refresh: 60, widthMm: 596, heightMm: 335 },
+    ],
+    dmi: [
+      { sysVendor: "HP", product: "HP Z4 G4 Workstation", boardVendor: "HP", boardName: "81C5", biosVendor: "HP" },
+      { sysVendor: "Dell Inc.", product: "Precision 3660 Tower", boardVendor: "Dell Inc.", boardName: "0K3J1V", biosVendor: "Dell Inc." },
+      { sysVendor: "LENOVO", product: "ThinkStation P360 Tower", boardVendor: "LENOVO", boardName: "1058", biosVendor: "LENOVO" },
+    ],
+    battery: false,
+    keyboard: "Dell KB522 Business Multimedia Keyboard",
+    mouse: "Logitech MX Master 3S",
+    audioCard: "HDA Intel PCH",
+  },
+  {
+    id: "laptop",
+    label: "Laptop",
+    description: "ноутбук: 8–32 ГБ RAM, 512 ГБ–1 ТБ SSD, 1080p 60 Гц, батарея",
+    profile: "generic-laptop",
+    cpu: [
+      { brand: "Intel(R) Core(TM) i5-1240P", vendor: "GenuineIntel", cores: 12, threads: 16, mhz: 1700 },
+      { brand: "Intel(R) Core(TM) i7-1260P", vendor: "GenuineIntel", cores: 12, threads: 16, mhz: 2100 },
+      { brand: "AMD Ryzen 5 5625U with Radeon Graphics", vendor: "AuthenticAMD", cores: 6, threads: 12, mhz: 2300 },
+    ],
+    memory: [
+      { totalMb: 8192, type: "DDR4", speedMhz: 3200, modules: 2, formFactor: "SODIMM" },
+      { totalMb: 16384, type: "DDR4", speedMhz: 3200, modules: 2, formFactor: "SODIMM" },
+      { totalMb: 16384, type: "DDR5", speedMhz: 4800, modules: 2, formFactor: "SODIMM" },
+      { totalMb: 32768, type: "DDR5", speedMhz: 4800, modules: 2, formFactor: "SODIMM" },
+    ],
+    disks: [
+      { model: "WDC PC SN730 SDBPNTY-512G-1001", vendor: "WDC", sizeGb: 512, rotational: false, nvme: true },
+      { model: "Samsung SSD 980 1TB", vendor: "Samsung", sizeGb: 1000, rotational: false, nvme: true },
+      { model: "Crucial P3 Plus 1TB", vendor: "Crucial", sizeGb: 1000, rotational: false, nvme: true },
+    ],
+    gpu: [
+      { model: "Intel(R) Iris(R) Xe Graphics", vendorId: "8086", deviceId: "9a49", vramMb: 4096 },
+      { model: "AMD Radeon 660M", vendorId: "1002", deviceId: "1681", vramMb: 2048 },
+      { model: "Intel(R) UHD Graphics 620", vendorId: "8086", deviceId: "5917", vramMb: 1024 },
+    ],
+    monitors: [
+      { make: "BOE", model: "BOE NV140FHM-N4K", width: 1920, height: 1080, refresh: 60, widthMm: 309, heightMm: 174 },
+      { make: "AU Optronics", model: "AUO B156HAN02.1", width: 1920, height: 1080, refresh: 60, widthMm: 344, heightMm: 194 },
+      { make: "Sharp", model: "LQ133M1JW41", width: 2560, height: 1600, refresh: 60, widthMm: 286, heightMm: 179 },
+    ],
+    dmi: [
+      { sysVendor: "Dell Inc.", product: "Latitude 5420", boardVendor: "Dell Inc.", boardName: "0H2X3V", biosVendor: "Dell Inc.", family: "Latitude" },
+      { sysVendor: "LENOVO", product: "ThinkPad T14 Gen 2i", boardVendor: "LENOVO", boardName: "20W0S0P800", biosVendor: "LENOVO", family: "ThinkPad" },
+      { sysVendor: "HP", product: "EliteBook 840 G8 Notebook PC", boardVendor: "HP", boardName: "8800", biosVendor: "HP", family: "EliteBook" },
+      { sysVendor: "ASUS", product: "ZenBook UX425EA", boardVendor: "ASUSTeK COMPUTER INC.", boardName: "UX425EA", biosVendor: "ASUSTeK COMPUTER INC.", family: "ZenBook" },
+    ],
+    battery: true,
+    keyboard: "AT Translated Set 2 keyboard",
+    mouse: "SynPS/2 Synaptics TouchPad",
+    audioCard: "HDA Intel PCH",
+  },
+  {
+    id: "ultrabook",
+    label: "Ultrabook",
+    description: "ультрабук: 16–32 ГБ RAM, 1–2 ТБ NVMe, 2.8K/3K 120 Гц, батарея",
+    profile: "generic-laptop",
+    cpu: [
+      { brand: "Intel(R) Core(TM) i7-1355U", vendor: "GenuineIntel", cores: 10, threads: 12, mhz: 1700 },
+      { brand: "Intel(R) Core(TM) i7-1165G7 @ 2.80GHz", vendor: "GenuineIntel", cores: 4, threads: 8, mhz: 2800 },
+      { brand: "AMD Ryzen 7 7840U w/ Radeon 780M Graphics", vendor: "AuthenticAMD", cores: 8, threads: 16, mhz: 3300 },
+    ],
+    memory: [
+      { totalMb: 16384, type: "DDR5", speedMhz: 5200, modules: 2, formFactor: "SODIMM" },
+      { totalMb: 32768, type: "DDR5", speedMhz: 5600, modules: 2, formFactor: "SODIMM" },
+      { totalMb: 32768, type: "DDR4", speedMhz: 4266, modules: 2, formFactor: "SODIMM" },
+    ],
+    disks: [
+      { model: "Samsung SSD 980 1TB", vendor: "Samsung", sizeGb: 1000, rotational: false, nvme: true },
+      { model: "Samsung SSD 990 PRO 2TB", vendor: "Samsung", sizeGb: 2000, rotational: false, nvme: true },
+      { model: "WDC Black SN850X 2TB", vendor: "WDC", sizeGb: 2000, rotational: false, nvme: true },
+    ],
+    gpu: [
+      { model: "Intel(R) Iris(R) Xe Graphics", vendorId: "8086", deviceId: "9a49", vramMb: 4096 },
+      { model: "AMD Radeon 780M", vendorId: "1002", deviceId: "15bf", vramMb: 4096 },
+    ],
+    monitors: [
+      { make: "Samsung", model: "ATNA40CU05-0", width: 2880, height: 1800, refresh: 120, widthMm: 302, heightMm: 189 },
+      { make: "BOE", model: "BOE NE135A1M-N61", width: 2560, height: 1600, refresh: 120, widthMm: 286, heightMm: 179 },
+      { make: "Sharp", model: "LQ134R1JX52", width: 3840, height: 2400, refresh: 60, widthMm: 288, heightMm: 180 },
+    ],
+    dmi: [
+      { sysVendor: "Dell Inc.", product: "XPS 13 9340", boardVendor: "Dell Inc.", boardName: "0N0W1V", biosVendor: "Dell Inc.", family: "XPS" },
+      { sysVendor: "LENOVO", product: "ThinkPad X1 Carbon Gen 11", boardVendor: "LENOVO", boardName: "21HM000GUS", biosVendor: "LENOVO", family: "ThinkPad" },
+      { sysVendor: "HP", product: "Spectre x360 14", boardVendor: "HP", boardName: "8BE1", biosVendor: "HP", family: "Spectre" },
+    ],
+    battery: true,
+    keyboard: "AT Translated Set 2 keyboard",
+    mouse: "MSFT0001:00 04F3:3140 Touchpad",
+    audioCard: "HDA Intel PCH",
+  },
+  {
+    id: "minimal",
+    label: "Minimal / Budget",
+    description: "бюджетный ПК: 4–8 ГБ RAM, 240–500 ГБ диск, 1366x768–1080p",
+    profile: "generic-desktop",
+    cpu: [
+      { brand: "Intel(R) Core(TM) i3-10100 CPU @ 3.60GHz", vendor: "GenuineIntel", cores: 4, threads: 8, mhz: 3600 },
+      { brand: "Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz", vendor: "GenuineIntel", cores: 6, threads: 12, mhz: 2904 },
+      { brand: "AMD Ryzen 3 3200G with Radeon Vega Graphics", vendor: "AuthenticAMD", cores: 4, threads: 4, mhz: 3600 },
+    ],
+    memory: [
+      { totalMb: 4096, type: "DDR4", speedMhz: 2400, modules: 1, formFactor: "DIMM" },
+      { totalMb: 8192, type: "DDR4", speedMhz: 2666, modules: 2, formFactor: "DIMM" },
+      { totalMb: 8192, type: "DDR3", speedMhz: 1600, modules: 2, formFactor: "DIMM" },
+    ],
+    disks: [
+      { model: "Kingston A400 240GB", vendor: "Kingston", sizeGb: 240, rotational: false, nvme: false },
+      { model: "Crucial BX500 240GB", vendor: "Crucial", sizeGb: 240, rotational: false, nvme: false },
+      { model: "ST500DM002-1BD142", vendor: "Seagate", sizeGb: 500, rotational: true, nvme: false },
+    ],
+    gpu: [
+      { model: "Intel(R) UHD Graphics 630", vendorId: "8086", deviceId: "3e92", vramMb: 1024 },
+      { model: "AMD Radeon Vega 8 Graphics", vendorId: "1002", deviceId: "15d8", vramMb: 2048 },
+    ],
+    monitors: [
+      { make: "AOC", model: "AOC e1670Sw", width: 1366, height: 768, refresh: 60, widthMm: 410, heightMm: 230 },
+      { make: "Dell Inc.", model: "DELL E2016H", width: 1600, height: 900, refresh: 60, widthMm: 442, heightMm: 249 },
+      { make: "LG Electronics", model: "LG 22MK400H", width: 1920, height: 1080, refresh: 60, widthMm: 487, heightMm: 274 },
+    ],
+    dmi: [
+      { sysVendor: "Dell Inc.", product: "OptiPlex 3070", boardVendor: "Dell Inc.", boardName: "0K3J1V", biosVendor: "Dell Inc." },
+      { sysVendor: "HP", product: "ProDesk 400 G5 Desktop Mini", boardVendor: "HP", boardName: "843F", biosVendor: "HP" },
+      { sysVendor: "LENOVO", product: "ThinkCentre M720q", boardVendor: "LENOVO", boardName: "312D", biosVendor: "LENOVO" },
+    ],
+    battery: false,
+    keyboard: "Logitech K120 Keyboard",
+    mouse: "Logitech USB Optical Mouse",
+    audioCard: "HDA Intel PCH",
+  },
+];
+
+export const SPOOFING_HARDWARE_PRESET_IDS = SPOOFING_HARDWARE_PRESETS.map((p) => p.id) as readonly SpoofingHardwarePresetId[];
+
+export function resolveSpoofingHardwarePreset(id?: string | null): SpoofingHardwarePresetDefinition | undefined {
+  if (!id) return undefined;
+  const key = id.trim().toLowerCase();
+  if (!key || key === "auto" || key === "none") return undefined;
+  return SPOOFING_HARDWARE_PRESETS.find((p) => p.id === key);
+}
+
+export type SpoofingBrowserProfileId = "chrome-131" | "edge-131" | "firefox-133" | "chrome-android-131";
+export type SpoofingBrowserPlatform = "windows" | "linux" | "android";
+export type SpoofingBrowserFailMode = "fail-open" | "fail-closed";
+
+export interface SpoofingBrowserTlsProfile {
+  /** utls ClientHello preset id (engine maps it to a concrete utls.ClientHelloID). */
+  utlsClientHello: string;
+  minVersion: "1.2" | "1.3";
+  maxVersion: "1.2" | "1.3";
+  alpn: string[];
+  cipherSuites: number[];
+  extensions: number[];
+  grease: boolean;
+  extensionPermutation: boolean;
+  supportedGroups: number[];
+  keyShares: number[];
+  signatureAlgorithms: number[];
+  certCompression: string[];
+  sessionTickets: boolean;
+  targetJa3?: string;
+  targetJa4?: string;
+}
+
+export interface SpoofingBrowserHttp2Profile {
+  settings: Array<{ id: number; value: number }>;
+  windowUpdate: number;
+  priorities: Array<{ stream: number; dependency: number; weight: number; exclusive: boolean }>;
+  pseudoHeaderOrder: string[];
+  headerOrder: string[];
+}
+
+export interface SpoofingBrowserJsProfile {
+  platform: string;
+  vendor: string;
+  oscpu?: string;
+  hardwareConcurrency: number;
+  deviceMemory?: number;
+  maxTouchPoints: number;
+  language: string;
+  languages: string[];
+  webglVendor: string;
+  webglRenderer: string;
+  screen: { width: number; height: number; availWidth: number; availHeight: number; colorDepth: number; pixelDepth: number };
+  mobile: boolean;
+}
+
+export interface SpoofingBrowserPlatformData {
+  userAgent: string;
+  /** Client Hints low-entropy values (Chromium only). */
+  secChUa?: string;
+  secChUaMobile?: string;
+  secChUaPlatform?: string;
+  /** High-entropy Client Hints values, used only when the client requested them. */
+  secChUaPlatformVersion?: string;
+  secChUaArch?: string;
+  secChUaBitness?: string;
+  secChUaModel?: string;
+  secChUaFullVersionList?: string;
+  secChUaFullVersion?: string;
+  accept: string;
+  acceptLanguage: string;
+  js: SpoofingBrowserJsProfile;
+}
+
+export interface SpoofingBrowserProfileDefinition {
+  id: SpoofingBrowserProfileId;
+  label: string;
+  family: "chromium" | "firefox";
+  version: string;
+  platforms: readonly SpoofingBrowserPlatform[];
+  osPresets: readonly SpoofingOsPresetId[];
+  tls: SpoofingBrowserTlsProfile;
+  http2: SpoofingBrowserHttp2Profile;
+  platform: Record<SpoofingBrowserPlatform, SpoofingBrowserPlatformData>;
+}
+
+export interface SpoofingBrowserConfig {
+  enabled: boolean;
+  /** undefined = auto (compatible profile for the selected OS preset) */
+  profile?: SpoofingBrowserProfileId;
+  /** Hosts/patterns that bypass TLS interception and are relayed raw (pinning/mTLS/ECH). */
+  bypass: string[];
+  /** fail-open relays raw TCP when upstream MITM cannot be established; fail-closed returns an error. */
+  failMode: SpoofingBrowserFailMode;
+  /** Block QUIC (UDP/443) so browsers fall back to TCP/TLS interception. */
+  blockQuic: boolean;
+  /** Inject navigator/screen/WebGL JS patch into supported browsers. */
+  jsPatch: boolean;
+}
+
+const CHROME_CIPHERS = [
+  4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49171, 49172, 156, 157, 47, 53,
+];
+const CHROME_EXTENSIONS = [
+  35, 18, 65281, 10, 5, 13, 45, 11, 16, 17513, 27, 51, 23, 65037, 43, 0,
+];
+const CHROME_GROUPS = [4588, 29, 23, 24];
+const CHROME_KEY_SHARES = [4588, 29];
+const CHROME_SIGALGS = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
+const CHROME_HTTP2: SpoofingBrowserHttp2Profile = {
+  settings: [
+    { id: 1, value: 65536 },
+    { id: 2, value: 0 },
+    { id: 4, value: 6291456 },
+    { id: 6, value: 262144 },
+  ],
+  windowUpdate: 15663105,
+  priorities: [
+    { stream: 3, dependency: 0, weight: 200, exclusive: false },
+    { stream: 5, dependency: 0, weight: 100, exclusive: false },
+    { stream: 7, dependency: 0, weight: 0, exclusive: false },
+    { stream: 9, dependency: 7, weight: 0, exclusive: false },
+    { stream: 11, dependency: 3, weight: 0, exclusive: false },
+    { stream: 13, dependency: 0, weight: 0, exclusive: false },
+  ],
+  pseudoHeaderOrder: [":method", ":authority", ":scheme", ":path"],
+  headerOrder: [
+    "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests",
+    "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user",
+    "sec-fetch-dest", "referer", "accept-encoding", "accept-language", "priority", "cookie",
+  ],
+};
+const FIREFOX_TLS: SpoofingBrowserTlsProfile = {
+  utlsClientHello: "HelloFirefox_120",
+  minVersion: "1.2",
+  maxVersion: "1.3",
+  alpn: ["h2", "http/1.1"],
+  cipherSuites: [4865, 4867, 4866, 49195, 49199, 52393, 52392, 49196, 49200, 49162, 49161, 49171, 49172, 156, 157, 47, 53],
+  extensions: [0, 23, 65281, 10, 11, 35, 16, 5, 34, 51, 43, 13, 45, 28, 65037],
+  grease: false,
+  extensionPermutation: false,
+  supportedGroups: [29, 23, 24, 25, 256, 257],
+  keyShares: [29, 23],
+  signatureAlgorithms: [0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601],
+  certCompression: ["zlib", "brotli", "zstd"],
+  sessionTickets: true,
+  targetJa3: "b5001237acdf006056b409cc433726b0",
+  targetJa4: "t13d1715h2_5b57614c22b0_5c2c66f702b0",
+};
+const FIREFOX_HTTP2: SpoofingBrowserHttp2Profile = {
+  settings: [
+    { id: 1, value: 65536 },
+    { id: 4, value: 131072 },
+    { id: 5, value: 16384 },
+  ],
+  windowUpdate: 12517377,
+  priorities: [],
+  pseudoHeaderOrder: [":method", ":path", ":authority", ":scheme"],
+  headerOrder: [
+    "user-agent", "accept", "accept-language", "accept-encoding", "sec-fetch-dest",
+    "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user", "upgrade-insecure-requests",
+    "referer", "cookie",
+  ],
+};
+
+export const SPOOFING_BROWSER_PROFILES: readonly SpoofingBrowserProfileDefinition[] = [
+  {
+    id: "chrome-131",
+    label: "Chrome 131 · Windows/Linux",
+    family: "chromium",
+    version: "131",
+    platforms: ["windows", "linux"],
+    osPresets: ["windows", "ubuntu", "debian", "fedora", "arch", "linuxmint", "kali", "opensuse", "alpine"],
+    tls: {
+      utlsClientHello: "HelloChrome_131",
+      minVersion: "1.2",
+      maxVersion: "1.3",
+      alpn: ["h2", "http/1.1"],
+      cipherSuites: CHROME_CIPHERS,
+      extensions: CHROME_EXTENSIONS,
+      grease: true,
+      extensionPermutation: true,
+      supportedGroups: CHROME_GROUPS,
+      keyShares: CHROME_KEY_SHARES,
+      signatureAlgorithms: CHROME_SIGALGS,
+      certCompression: ["brotli", "zstd"],
+      sessionTickets: true,
+      targetJa3: "0c2f05de7885e0fac75331e94086c1e2",
+      targetJa4: "t13d1516h2_8daaf6152771_02713d6af862",
+    },
+    http2: CHROME_HTTP2,
+    platform: {
+      windows: {
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        secChUa: '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        secChUaMobile: "?0",
+        secChUaPlatform: '"Windows"',
+        secChUaPlatformVersion: '"15.0.0"',
+        secChUaArch: '"x86"',
+        secChUaBitness: '"64"',
+        secChUaModel: '""',
+        secChUaFullVersionList: '"Google Chrome";v="131.0.6778.86", "Chromium";v="131.0.6778.86", "Not_A Brand";v="24.0.0.0"',
+        secChUaFullVersion: '"131.0.6778.86"',
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        acceptLanguage: "en-US,en;q=0.9",
+        js: {
+          platform: "Win32",
+          vendor: "Google Inc.",
+          hardwareConcurrency: 8,
+          deviceMemory: 8,
+          maxTouchPoints: 0,
+          language: "en-US",
+          languages: ["en-US", "en"],
+          webglVendor: "Google Inc. (NVIDIA)",
+          webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+          screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 },
+          mobile: false,
+        },
+      },
+      linux: {
+        userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        secChUa: '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        secChUaMobile: "?0",
+        secChUaPlatform: '"Linux"',
+        secChUaArch: '"x86"',
+        secChUaBitness: '"64"',
+        secChUaModel: '""',
+        secChUaFullVersionList: '"Google Chrome";v="131.0.6778.86", "Chromium";v="131.0.6778.86", "Not_A Brand";v="24.0.0.0"',
+        secChUaFullVersion: '"131.0.6778.86"',
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        acceptLanguage: "en-US,en;q=0.9",
+        js: {
+          platform: "Linux x86_64",
+          vendor: "Google Inc.",
+          hardwareConcurrency: 8,
+          deviceMemory: 8,
+          maxTouchPoints: 0,
+          language: "en-US",
+          languages: ["en-US", "en"],
+          webglVendor: "Google Inc. (Mesa)",
+          webglRenderer: "ANGLE (Mesa, llvmpipe (LLVM 19.1.7, 256 bits), OpenGL 4.5)",
+          screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 },
+          mobile: false,
+        },
+      },
+      android: {
+        userAgent: "",
+        accept: "",
+        acceptLanguage: "",
+        js: {
+          platform: "Linux armv8l", vendor: "Google Inc.", hardwareConcurrency: 8, deviceMemory: 8,
+          maxTouchPoints: 5, language: "en-US", languages: ["en-US", "en"], webglVendor: "Google Inc.",
+          webglRenderer: "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)", screen: { width: 412, height: 915, availWidth: 412, availHeight: 915, colorDepth: 24, pixelDepth: 24 }, mobile: true,
+        },
+      },
+    },
+  },
+  {
+    id: "edge-131",
+    label: "Edge 131 · Windows",
+    family: "chromium",
+    version: "131",
+    platforms: ["windows"],
+    osPresets: ["windows"],
+    tls: {
+      utlsClientHello: "HelloChrome_131",
+      minVersion: "1.2",
+      maxVersion: "1.3",
+      alpn: ["h2", "http/1.1"],
+      cipherSuites: CHROME_CIPHERS,
+      extensions: CHROME_EXTENSIONS,
+      grease: true,
+      extensionPermutation: true,
+      supportedGroups: CHROME_GROUPS,
+      keyShares: CHROME_KEY_SHARES,
+      signatureAlgorithms: CHROME_SIGALGS,
+      certCompression: ["brotli", "zstd"],
+      sessionTickets: true,
+      targetJa3: "0c2f05de7885e0fac75331e94086c1e2",
+      targetJa4: "t13d1516h2_8daaf6152771_02713d6af862",
+    },
+    http2: CHROME_HTTP2,
+    platform: {
+      windows: {
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+        secChUa: '"Microsoft Edge";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        secChUaMobile: "?0",
+        secChUaPlatform: '"Windows"',
+        secChUaPlatformVersion: '"15.0.0"',
+        secChUaArch: '"x86"',
+        secChUaBitness: '"64"',
+        secChUaModel: '""',
+        secChUaFullVersionList: '"Microsoft Edge";v="131.0.2903.86", "Chromium";v="131.0.6778.86", "Not_A Brand";v="24.0.0.0"',
+        secChUaFullVersion: '"131.0.2903.86"',
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        acceptLanguage: "en-US,en;q=0.9",
+        js: {
+          platform: "Win32", vendor: "Google Inc.", hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: 0,
+          language: "en-US", languages: ["en-US", "en"], webglVendor: "Google Inc. (NVIDIA)",
+          webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+          screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 }, mobile: false,
+        },
+      },
+      linux: { userAgent: "", accept: "", acceptLanguage: "", js: { platform: "Linux x86_64", vendor: "Google Inc.", hardwareConcurrency: 8, maxTouchPoints: 0, language: "en-US", languages: ["en-US", "en"], webglVendor: "Google Inc. (Mesa)", webglRenderer: "ANGLE (Mesa, llvmpipe)", screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 }, mobile: false } },
+      android: { userAgent: "", accept: "", acceptLanguage: "", js: { platform: "Linux armv8l", vendor: "Google Inc.", hardwareConcurrency: 8, maxTouchPoints: 5, language: "en-US", languages: ["en-US", "en"], webglVendor: "Google Inc.", webglRenderer: "ANGLE", screen: { width: 412, height: 915, availWidth: 412, availHeight: 915, colorDepth: 24, pixelDepth: 24 }, mobile: true } },
+    },
+  },
+  {
+    id: "firefox-133",
+    label: "Firefox 133 · Linux",
+    family: "firefox",
+    version: "133",
+    platforms: ["linux"],
+    osPresets: ["ubuntu", "debian", "fedora", "arch", "linuxmint", "kali", "opensuse", "alpine"],
+    tls: FIREFOX_TLS,
+    http2: FIREFOX_HTTP2,
+    platform: {
+      windows: { userAgent: "", accept: "", acceptLanguage: "", js: { platform: "Win32", vendor: "", hardwareConcurrency: 8, maxTouchPoints: 0, language: "en-US", languages: ["en-US", "en"], webglVendor: "Mozilla", webglRenderer: "Mozilla", screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 }, mobile: false } },
+      linux: {
+        userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        acceptLanguage: "en-US,en;q=0.5",
+        js: {
+          platform: "Linux x86_64", vendor: "", oscpu: "Linux x86_64", hardwareConcurrency: 8, maxTouchPoints: 0,
+          language: "en-US", languages: ["en-US", "en"], webglVendor: "Mozilla", webglRenderer: "Mozilla",
+          screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 }, mobile: false,
+        },
+      },
+      android: { userAgent: "", accept: "", acceptLanguage: "", js: { platform: "Linux armv8l", vendor: "", hardwareConcurrency: 8, maxTouchPoints: 5, language: "en-US", languages: ["en-US", "en"], webglVendor: "Mozilla", webglRenderer: "Mozilla", screen: { width: 412, height: 915, availWidth: 412, availHeight: 915, colorDepth: 24, pixelDepth: 24 }, mobile: true } },
+    },
+  },
+  {
+    id: "chrome-android-131",
+    label: "Chrome 131 · Android",
+    family: "chromium",
+    version: "131",
+    platforms: ["android"],
+    osPresets: ["android"],
+    tls: {
+      utlsClientHello: "HelloChrome_131",
+      minVersion: "1.2",
+      maxVersion: "1.3",
+      alpn: ["h2", "http/1.1"],
+      cipherSuites: CHROME_CIPHERS,
+      extensions: CHROME_EXTENSIONS,
+      grease: true,
+      extensionPermutation: true,
+      supportedGroups: CHROME_GROUPS,
+      keyShares: CHROME_KEY_SHARES,
+      signatureAlgorithms: CHROME_SIGALGS,
+      certCompression: ["brotli", "zstd"],
+      sessionTickets: true,
+      targetJa3: "0c2f05de7885e0fac75331e94086c1e2",
+      targetJa4: "t13d1516h2_8daaf6152771_02713d6af862",
+    },
+    http2: CHROME_HTTP2,
+    platform: {
+      windows: { userAgent: "", accept: "", acceptLanguage: "", js: { platform: "Win32", vendor: "Google Inc.", hardwareConcurrency: 8, maxTouchPoints: 0, language: "en-US", languages: ["en-US", "en"], webglVendor: "Google Inc.", webglRenderer: "ANGLE", screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 }, mobile: false } },
+      linux: { userAgent: "", accept: "", acceptLanguage: "", js: { platform: "Linux x86_64", vendor: "Google Inc.", hardwareConcurrency: 8, maxTouchPoints: 0, language: "en-US", languages: ["en-US", "en"], webglVendor: "Google Inc.", webglRenderer: "ANGLE", screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 }, mobile: false } },
+      android: {
+        userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        secChUa: '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        secChUaMobile: "?1",
+        secChUaPlatform: '"Android"',
+        secChUaPlatformVersion: '"14.0.0"',
+        secChUaArch: '""',
+        secChUaBitness: '""',
+        secChUaModel: '"Pixel 8"',
+        secChUaFullVersionList: '"Google Chrome";v="131.0.6778.135", "Chromium";v="131.0.6778.135", "Not_A Brand";v="24.0.0.0"',
+        secChUaFullVersion: '"131.0.6778.135"',
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        acceptLanguage: "en-US,en;q=0.9",
+        js: {
+          platform: "Linux armv8l", vendor: "Google Inc.", hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: 5,
+          language: "en-US", languages: ["en-US", "en"], webglVendor: "Google Inc.",
+          webglRenderer: "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)",
+          screen: { width: 412, height: 915, availWidth: 412, availHeight: 915, colorDepth: 24, pixelDepth: 24 }, mobile: true,
+        },
+      },
+    },
+  },
+];
+
+export const SPOOFING_BROWSER_PROFILE_IDS = SPOOFING_BROWSER_PROFILES.map((p) => p.id) as readonly SpoofingBrowserProfileId[];
+
+export function resolveSpoofingBrowserProfile(id?: string | null): SpoofingBrowserProfileDefinition | undefined {
+  if (!id) return undefined;
+  const key = id.trim().toLowerCase();
+  if (!key || key === "auto" || key === "none") return undefined;
+  return SPOOFING_BROWSER_PROFILES.find((p) => p.id === key);
+}
+
+/** Resolve the browser platform implied by the OS spoofing configuration. */
+export function resolveSpoofingBrowserPlatform(os?: Partial<SpoofingOsConfig> | null): SpoofingBrowserPlatform {
+  const preset = resolveSpoofingOsPreset(os?.preset);
+  if (preset?.id === "windows") return "windows";
+  if (preset?.id === "android") return "android";
+  if (preset) return "linux";
+  const sysname = os?.sysname?.trim().toLowerCase() ?? "";
+  const osId = os?.osId?.trim().toLowerCase() ?? "";
+  if (sysname === "windows_nt" || osId === "windows") return "windows";
+  if (osId === "android") return "android";
+  return "linux";
+}
+
+export function spoofingBrowserProfileForOs(
+  os?: Partial<SpoofingOsConfig> | null,
+  requested?: string | null,
+): SpoofingBrowserProfileDefinition {
+  const platform = resolveSpoofingBrowserPlatform(os);
+  const explicit = resolveSpoofingBrowserProfile(requested);
+  if (explicit) {
+    if (!explicit.platforms.includes(platform)) {
+      throw new Error(
+        `browser.profile "${explicit.id}" is incompatible with OS platform "${platform}" (supported: ${explicit.platforms.join(", ")})`,
+      );
+    }
+    return explicit;
+  }
+  const preferred =
+    platform === "windows" ? "chrome-131" : platform === "android" ? "chrome-android-131" : "chrome-131";
+  return SPOOFING_BROWSER_PROFILES.find((p) => p.id === preferred)!;
+}
+
+export function spoofingBrowserSupportsOs(profile: SpoofingBrowserProfileDefinition, os?: Partial<SpoofingOsConfig> | null): boolean {
+  return profile.platforms.includes(resolveSpoofingBrowserPlatform(os));
+}
 
 export interface SpoofingCpuConfig {
   enabled: boolean;
@@ -348,6 +1341,8 @@ export interface SpoofingPciConfig {
 
 export interface SpoofingOsConfig {
   enabled: boolean;
+  /** Optional OS/distro preset; explicit fields below override preset values. */
+  preset?: SpoofingOsPresetId;
   sysname?: string;
   release?: string;
   version?: string;
@@ -387,8 +1382,14 @@ export interface SpoofingConfig {
   enabled: boolean;
   /** Deterministic per-box seed; empty = derived from box name */
   seed: string;
+  /** Generate a fresh random seed (and hardware characteristics) on every start */
+  random: boolean;
   consistency: SpoofingConsistency;
   profile: SpoofingProfile;
+  /** Optional coherent hardware class preset (CPU/RAM/disk/GPU/monitor/DMI) */
+  hardwarePreset?: SpoofingHardwarePresetId;
+  /** Browser/TLS/HTTP2/User-Agent/JS spoofing profile and interception policy */
+  browser: SpoofingBrowserConfig;
   cpu: SpoofingCpuConfig;
   memory: SpoofingMemoryConfig;
   dmi: SpoofingDmiConfig;
@@ -409,8 +1410,11 @@ export interface SpoofingConfig {
 export interface SpoofingInput {
   enabled?: boolean;
   seed?: string;
+  random?: boolean;
   consistency?: SpoofingConsistency;
   profile?: SpoofingProfile;
+  hardwarePreset?: SpoofingHardwarePresetId;
+  browser?: Partial<SpoofingBrowserConfig>;
   cpu?: Partial<SpoofingCpuConfig>;
   memory?: Partial<SpoofingMemoryConfig>;
   dmi?: Partial<SpoofingDmiConfig>;
@@ -553,6 +1557,22 @@ export interface PrivilegedInput {
   gid?: number | null;
 }
 
+/** Dedicated in-sandbox Linux profile/user (separate home and host subordinate UID). */
+export interface UserConfig {
+  /** Run box processes as a dedicated user with an isolated home (default false for legacy/direct configs; CLI/TUI new boxes enable it) */
+  enabled: boolean;
+  /** Username inside the sandbox (/etc/passwd, $USER, $HOME) */
+  name: string;
+  /** Home directory inside the sandbox (default /home/<name>) */
+  home?: string;
+}
+
+export interface UserInput {
+  enabled?: boolean;
+  name?: string;
+  home?: string | null;
+}
+
 export type IsolationBackend = "namespace" | "microvm";
 
 export interface MicroVmConfig {
@@ -651,6 +1671,7 @@ export interface BoxConfig {
   triggers: TriggersConfig;
   programs: ProgramsConfig;
   privileged: PrivilegedConfig;
+  user: UserConfig;
   /** Last applied preset/template name (informational) */
   preset?: string;
   limits: LimitsConfig;
@@ -768,6 +1789,7 @@ export interface CreateBoxInput {
   triggers?: TriggersInput;
   programs?: ProgramsInput;
   privileged?: PrivilegedInput;
+  user?: UserInput;
   /** Optional preset/template applied at creation */
   preset?: string;
   /** Initial container password (only used at creation when encryption.enabled) */
@@ -1133,6 +2155,20 @@ export function normalizePrivilegedConfig(input?: PrivilegedInput | null): Privi
   };
 }
 
+export function normalizeUserConfig(input?: UserInput | null): UserConfig {
+  const raw = input ?? {};
+  const rawName = typeof raw.name === "string" ? raw.name.trim() : "";
+  const name = /^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$/.test(rawName) && rawName !== "root" && rawName !== "nobody" ? rawName : "sandbox";
+  const rawHome = typeof raw.home === "string" ? raw.home.trim() : "";
+  const home =
+    rawHome.startsWith("/home/") && rawHome !== "/home/" && !rawHome.split("/").includes("..") ? rawHome : undefined;
+  return {
+    enabled: raw.enabled ?? false,
+    name,
+    home,
+  };
+}
+
 export function usesProtectedContainer(encryption?: { enabled?: boolean; rootProtection?: boolean } | null): boolean {
   return Boolean(encryption?.enabled && encryption?.rootProtection);
 }
@@ -1219,13 +2255,28 @@ export function normalizeSpoofingConfig(input?: SpoofingInput | null): SpoofingC
   const sensors = raw.sensors ?? {};
   const tcp = raw.tcp ?? {};
   const antiVm = raw.antiVm ?? {};
+  const browserRaw = raw.browser ?? {};
   const tcpProfile: SpoofingTcpProfile =
     tcp.profile === "windows" || tcp.profile === "macos" ? tcp.profile : "linux";
+  const browserBypass = (Array.isArray(browserRaw.bypass) ? browserRaw.bypass : [])
+    .map((v) => String(v).trim().toLowerCase())
+    .filter(Boolean);
   return {
     enabled,
     seed: typeof raw.seed === "string" ? raw.seed.trim() : "",
+    random: raw.random === true,
     consistency,
     profile,
+    hardwarePreset: resolveSpoofingHardwarePreset(typeof raw.hardwarePreset === "string" ? raw.hardwarePreset : undefined)?.id,
+    browser: {
+      // New opt-in layer: old configs without `browser` keep the previous behavior even when spoofing is enabled.
+      enabled: browserRaw.enabled === true,
+      profile: resolveSpoofingBrowserProfile(typeof browserRaw.profile === "string" ? browserRaw.profile : undefined)?.id,
+      bypass: [...new Set(browserBypass)],
+      failMode: browserRaw.failMode === "fail-open" ? "fail-open" : "fail-closed",
+      blockQuic: browserRaw.blockQuic !== false,
+      jsPatch: browserRaw.jsPatch !== false,
+    },
     cpu: {
       enabled: grpOn(cpu.enabled),
       cores: optInt(cpu.cores, 1, 256),
@@ -1312,6 +2363,7 @@ export function normalizeSpoofingConfig(input?: SpoofingInput | null): SpoofingC
     pci: { enabled: grpOn(pci.enabled) },
     os: {
       enabled: grpOn(osCfg.enabled),
+      preset: resolveSpoofingOsPreset(typeof osCfg.preset === "string" ? osCfg.preset : undefined)?.id,
       sysname: cleanOptString(osCfg.sysname),
       release: cleanOptString(osCfg.release),
       version: cleanOptString(osCfg.version),
@@ -1355,7 +2407,7 @@ export function mergeSpoofingConfig(current: SpoofingConfig, patch?: SpoofingInp
   if (patch.enabled === true && !current.enabled) {
     const raw = { ...(current as unknown as Record<string, unknown>), enabled: true } as Record<string, unknown>;
     for (const key of [
-      "cpu", "memory", "dmi", "disks", "gpu", "network", "monitors", "input",
+      "browser", "cpu", "memory", "dmi", "disks", "gpu", "network", "monitors", "input",
       "audio", "usb", "pci", "os", "sensors", "tcp", "antiVm",
     ]) {
       const g = raw[key];
@@ -1449,6 +2501,7 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
     triggers: normalizeTriggersConfig(input.triggers),
     programs: normalizeProgramsConfig(input.programs),
     privileged: normalizePrivilegedConfig(input.privileged),
+    user: normalizeUserConfig(input.user),
     preset: input.preset?.trim() || undefined,
     limits: normalizeLimitsConfig(input.limits),
     audit: input.audit ?? true,
@@ -1490,6 +2543,7 @@ export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
     triggers: normalizeTriggersConfig(config.triggers ?? defaults.triggers),
     programs: normalizeProgramsConfig(config.programs ?? defaults.programs),
     privileged: normalizePrivilegedConfig(config.privileged ?? defaults.privileged),
+    user: normalizeUserConfig(config.user ?? defaults.user),
     limits: normalizeLimitsConfig({ ...defaults.limits, ...(config.limits ?? {}) }),
     env: { ...(config.env ?? {}) },
   };

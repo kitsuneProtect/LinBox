@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <linux/capability.h>
 #include <linux/landlock.h>
@@ -380,28 +381,38 @@ static int apply_landlock(void) {
 #define CAP_LAST_CAP 40
 #endif
 
-/* Best-effort capability drop for nsenter-spawned commands (not children of bwrap). */
-static void drop_caps(void) {
+static void drop_bounding_and_ambient(void) {
+  prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+  for (int cap = 0; cap <= CAP_LAST_CAP; cap++) {
+    prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+  }
+}
+
+static void clear_caps_after_drop(void) {
   struct __user_cap_header_struct hdr;
   struct __user_cap_data_struct data[2];
   memset(&hdr, 0, sizeof(hdr));
   memset(data, 0, sizeof(data));
   hdr.version = _LINUX_CAPABILITY_VERSION_3;
   hdr.pid = 0;
-  if (syscall(SYS_capset, &hdr, data) != 0) {
-    /* no CAP_SETPCAP in this namespace: effective/permitted are likely already empty */
-  }
+  syscall(SYS_capset, &hdr, data);
   prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-  for (int cap = 0; cap <= CAP_LAST_CAP; cap++) {
-    prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
-  }
   prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+}
+
+/* Best-effort capability drop for nsenter-spawned commands (not children of bwrap). */
+static void drop_caps(void) {
+  clear_caps_after_drop();
+  drop_bounding_and_ambient();
 }
 
 int main(int argc, char **argv) {
   long mem_mb = 0;
   const char *landlock_conf = NULL;
   int drop_caps_flag = 0;
+  long target_uid = -1;
+  long target_gid = -1;
+  const char *own_runtime = NULL;
   int cmd_idx = -1;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--")) {
@@ -413,6 +424,12 @@ int main(int argc, char **argv) {
       landlock_conf = argv[++i];
     } else if (!strcmp(argv[i], "--drop-caps")) {
       drop_caps_flag = 1;
+    } else if (!strcmp(argv[i], "--uid") && i + 1 < argc) {
+      target_uid = atol(argv[++i]);
+    } else if (!strcmp(argv[i], "--gid") && i + 1 < argc) {
+      target_gid = atol(argv[++i]);
+    } else if (!strcmp(argv[i], "--own-runtime") && i + 1 < argc) {
+      own_runtime = argv[++i];
     } else {
       fprintf(stderr, "sandbox-launcher: unknown argument: %s\n", argv[i]);
       return 126;
@@ -431,7 +448,37 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (drop_caps_flag) drop_caps();
+  if (own_runtime && geteuid() == 0) {
+    uid_t owner_uid = target_uid >= 0 ? (uid_t)target_uid : (uid_t)-1;
+    gid_t owner_gid = target_gid >= 0 ? (gid_t)target_gid : (gid_t)-1;
+    if (chown(own_runtime, owner_uid, owner_gid) != 0) {
+      /* directory may not exist in minimal GUI configs */
+    }
+    if (chmod(own_runtime, 0700) != 0) {
+      /* best effort */
+    }
+  }
+
+  int dropping = target_uid >= 0 || target_gid >= 0;
+  if (dropping) {
+    if (geteuid() == 0) {
+      drop_bounding_and_ambient();
+      if (setgroups(0, NULL) != 0) {
+        fprintf(stderr, "sandbox-launcher: setgroups: %s\n", strerror(errno));
+      }
+      if (target_gid >= 0 && setgid((gid_t)target_gid) != 0) {
+        fprintf(stderr, "sandbox-launcher: setgid(%ld): %s\n", target_gid, strerror(errno));
+        return 126;
+      }
+      if (target_uid >= 0 && setuid((uid_t)target_uid) != 0) {
+        fprintf(stderr, "sandbox-launcher: setuid(%ld): %s\n", target_uid, strerror(errno));
+        return 126;
+      }
+    }
+    clear_caps_after_drop();
+  } else if (drop_caps_flag) {
+    drop_caps();
+  }
 
   if (landlock_conf) {
     load_config(landlock_conf);

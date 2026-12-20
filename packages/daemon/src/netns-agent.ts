@@ -5,7 +5,7 @@
  * then spawns bwrap (sharing the managed netns) and waits for it.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSocket } from "node:dgram";
 import { createConnection, createServer } from "node:net";
 
@@ -29,6 +29,11 @@ interface AgentConfig {
     mac?: string;
     ipv6WithPrefix?: string;
     gateway6?: string;
+  };
+  tlsProxy?: {
+    bin: string;
+    configPath: string;
+    readyFile?: string;
   };
   transProxy?: {
     bin: string;
@@ -338,6 +343,44 @@ async function startDnsRelay(socketPath: string): Promise<void> {
 
 if (config.dns) await startDnsRelay(config.dns.socketPath);
 
+let tlsChild: ChildProcess | undefined;
+if (config.tlsProxy) {
+  const tp = config.tlsProxy;
+  if (tp.readyFile) {
+    try {
+      unlinkSync(tp.readyFile);
+    } catch {
+      /* ignore */
+    }
+  }
+  tlsChild = spawn(tp.bin, ["--run", tp.configPath], { stdio: ["ignore", "inherit", "inherit"] });
+  tlsChild.on("error", (err) => console.error(`netns-agent: tlsproxy error: ${String(err)}`));
+  let ready = false;
+  if (tp.readyFile) {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (existsSync(tp.readyFile)) {
+        ready = true;
+        break;
+      }
+      if (tlsChild.exitCode !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  } else {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    ready = tlsChild.exitCode === null;
+  }
+  if (!ready) {
+    console.error("netns-agent: TLS helper did not become ready");
+    try {
+      tlsChild.kill("SIGKILL");
+    } catch {
+      /* ignore */
+    }
+    process.exit(1);
+  }
+}
+
 let child: ChildProcess;
 try {
   const stdio: Array<"ignore" | "inherit" | number> = ["ignore", "inherit", "inherit"];
@@ -371,6 +414,13 @@ function cleanup(): void {
   if (cleaned) return;
   cleaned = true;
   for (const fn of stopFns) fn();
+  if (tlsChild && tlsChild.exitCode === null) {
+    try {
+      tlsChild.kill("SIGTERM");
+    } catch {
+      /* ignore */
+    }
+  }
   if (proxyChild && proxyChild.exitCode === null) {
     try {
       proxyChild.kill("SIGTERM");

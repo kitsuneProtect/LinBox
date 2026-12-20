@@ -130,6 +130,25 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
 - Logs (`packages/daemon/src/logs.ts`): size-based rotation of `log.txt`, `audit.log`, `trace.log`
   on start/stop/exit (`SANDBOX_LOG_MAX_MB` default 10, `SANDBOX_LOG_KEEP` default 3); client
   rotates `daemon.log` before spawning the daemon.
+- Dedicated sandbox user/profile (`packages/daemon/src/user.ts`, `config.user`): new CLI/TUI
+  boxes default to `user.enabled=true`, `name=sandbox`, `home=/home/<name>`. `effectiveOverlaySpecs()`
+  replaces the host-home overlay entry with a clean per-box home (`<box>/home-lower` as empty
+  lowerdir, `<box>/upper/<index>` as upper) and `buildBwrapArgs` mounts `--tmpfs /home` plus
+  only the sandbox home (the host `/home` tree is hidden). `/etc/passwd`/`/etc/group` always get
+  the sandbox user entry. When `/etc/subuid`+`/etc/subgid` and `setfacl` are available (and
+  `network.mode != "managed"`), `bwrapCommand()` wraps bwrap with
+  `unshare --user --map-users=0:<hostuid>:1 --map-users=<insideUid>:<subuid>:1` (and groups);
+  inside the outer userns bwrap uses explicit namespaces (no `--unshare-user`) and
+  `sandbox-launcher --uid/--gid --own-runtime` drops to the sandbox user, which maps to a real
+  subordinate host UID (e.g. 100000). `sandbox-init` stays as the uid 0/dumpable namespace entry
+  point for `nsenter`; `applyUpperAcl()` grants the daemon and subordinate UID rwx on upper dirs
+  (POSIX ACL + default ACL) so both can write. `user.enabled=false` (legacy/direct configs and
+  existing boxes without `user`) keeps the old bwrap `--unshare-all --unshare-user` + host home.
+  Managed-network boxes fall back to the in-userns uid (pasta/slirp create their own userns).
+  Desktop sockets are chmod 0666, `XDG_RUNTIME_DIR` is chowned to the sandbox user, the PulseAudio
+  cookie and Xauthority are copied into the box, and direct host Wayland is proxied via
+  `sandbox-wlproxy`. `changes`/`commit` use `effectiveOverlaySpecs()`; clean home changes are
+  not committable to the host.
 - Overlayfs provides persistent copy-on-write for the selected paths. Writes land in
   `<data>/boxes/<name>/upper/<index>` and can be inspected and committed.
 - `--tmpfs` hides the Sandbox state directory and the host `$XDG_RUNTIME_DIR` from inside the box.
@@ -173,15 +192,35 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   modules|bus/input|bus/pci`, `/sys/devices/system/cpu|node`, `/sys/block|class/block|dev/block`,
   `/dev/disk/by-id|by-uuid|by-label|by-partuuid`, `/sys/bus/pci|usb/devices`, `/sys/class/drm|net|
   input|sound|hwmon|thermal|power_supply`, `/proc/asound`, `/etc/os-release`, `/etc/issue`,
-  `/etc/hostname`, timezone zoneinfo; `/sys/firmware/acpi` is masked with tmpfs. `ld.so` shim
+  `/etc/hostname`, timezone zoneinfo; `/sys/firmware/acpi` is masked with tmpfs. OS presets
+  (`SPOOFING_OS_PRESETS` in shared: Ubuntu, Debian, Fedora, Arch, Android, Windows 11 24H2,
+  Linux Mint, Kali, openSUSE, Alpine) provide `os.preset` + consistent `osName/osVersion/osId/release/version/
+  codename/versionId/idLike/build/procPrefix/URLs/desktop/locale`; explicit `os.*` fields override preset values,
+  `os-release` and `/proc/version` are generated per preset (no Ubuntu URLs on Debian/Fedora,
+  Arch has no `VERSION_ID`, Android gets its own kernel/build/desktop, Windows uses
+  `uname -s = Windows_NT` and `Windows NT version ...` in `/proc/version`). TUI `Spoofing → OS →
+  OS preset` fills the OS fields when cycled; CLI `--spoof-os-preset <id|auto>`; `auto` clears
+  the identity fields back to seed-based selection. Hardware presets (`SPOOFING_HARDWARE_PRESETS`:
+  office/gaming/workstation/laptop/ultrabook/minimal) pick coherent CPU/RAM/disk/GPU/monitor/DMI
+  variants from per-preset pools by seed; `spoofing.hardwarePreset` is selectable in TUI/CLI
+  (`--spoof-hardware-preset`). `spoofing.random=true` (`--spoof-random`) rotates the 128-bit seed
+  on every `startBox` (persisted via `updateBox`), so hardware/serials/UUIDs/part numbers/BIOS
+  change per restart. Windows preset cleanup: `spoofingMaskPaths` masks existing package DBs
+  (`/var/lib/pacman|dpkg|rpm|apk|flatpak|snapd`, `/usr/lib/sysimage/rpm`), fake `/proc/swaps` is
+  mounted (empty for Windows), `statfs`/`/proc/mounts` report `ntfs` (`SANDBOX_SPOOF_FS_TYPE`),
+  and env gets `XCURSOR_THEME=Windows` + `LANG=en-US` (cosmetic OS layer; Wayland/Shell/terminal
+  remain Linux). `store.updateBox` treats a complete
+  `SpoofingConfig` (TUI/CLI save) as replacement and only deep-merges partial RPC patches, so
+  cleared fields/preset actually disappear. `ld.so` shim
   (`sandbox-audit.c`, loaded when `needsShim`) adds: `uname`, `sysinfo`, `get_nprocs(_conf)`,
-  `sched_getaffinity`, `statfs(64)`/`statvfs(64)` (fake ext4 blocks for non-pseudo paths),
+  `sched_getaffinity`, `statfs(64)`/`statvfs(64)` (fake ext4/ntfs blocks for non-pseudo paths),
   redirect `/proc/mounts`, `/proc/self/mounts`, `/proc/self/mountinfo` to `/tmp/.sandbox-spoof-*`
   in `open/openat/fopen/setmntent`; CPUID faulting on x86_64 via `ARCH_SET_CPUID=0` + SIGSEGV
   handler (vendor/brand/family/model/stepping, hide hypervisor bit; dynamic binaries + Intel
   CPUID faulting only; chains/overrides `sigaction`/`signal` for SIGSEGV). `seccomp.ts` blocks
   `ioctl(SG_IO=0x2285)` when `spoofing.disks.enabled`. `spoofShimEnv()` exports
-  `SANDBOX_SPOOF_*`, `TZ`, `LANG`, `XDG_CURRENT_DESKTOP`; `boxEnv` applies it before `config.env`.
+  `SANDBOX_SPOOF_*`, `SANDBOX_SPOOF_FS_TYPE`, `TZ`, `LANG`, `XDG_CURRENT_DESKTOP`,
+  `XCURSOR_THEME`; `boxEnv` applies it before `config.env`.
   Managed netns (`netns-agent.ts`): `ifaceRename` for pasta (e.g. `eth0`), `ifaceMtu`, sysctl
   profile (`ip_default_ttl`, `tcp_timestamps`, `tcp_sack`, `tcp_window_scaling`, `tcp_ecn`,
   `tcp_mtu_probing`) and nft MSS clamp (`table ip|ip6 sandbox_spoof*`). Monitors: `desktop.ts`
@@ -191,15 +230,57 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   socket, parsing Wayland wire messages and rewriting `wl_output` geometry/mode/scale/description
   (make/model/serial/phys size/refresh) while forwarding fds; `spoofingSuppressesX11` disables X11; `spoofingSuppressesGpu`
   disables `/dev/dri`. D-Bus proxy adds `--deny org.freedesktop.UDisks2` (disks) and
-  `org.freedesktop.UPower*` (sensors) when filtering. Namespace-only: in microVM the fake
-  sysfs/procfs/shim/TCP layers do not apply (guest kernel/rootfs are separate). MicroVM (`microvm.ts`): `antiVm` adds
-  `virtio-blk` serial and spoofed MAC; `hideHypervisor`/`smbios` are rejected as unsupported
-  (they break kvmclock / QEMU microvm does not expose SMBIOS to direct-boot guests; deferred in
-  PLAN). `validateSpoofingConfig()` validates ranges/UUID/IDs; `store.ts` generates a random seed
-  on create/enable and merges group patches. Limitations: static binaries bypass shim-based
-  spoofing (bind mounts still work); TCP profile only in managed netns; network sysfs only in
-  managed/isolated (host mode untouched); deferred subtasks (TLS/HTTP2, RDTSC, exact TCP stack,
-  GPU ioctl, UPower/audio/X RandR, microVM SMBIOS/hypervisor/TSC) are listed in `docs/PLAN.md`.
+  `org.freedesktop.UPower*` (sensors) when filtering. MicroVM (`microvm.ts`): `prepareVmLaunch`
+  generates the same fake tree (`ensureSpoofingTree`) and exposes `<box>/spoof` via a second 9p
+  share `spoofroot`; initramfs includes `libsandbox-audit.so`; `sandbox-vm-init` mounts
+  `spoofroot` at `/run/.sandbox-spoof`, copies the shim to `/run/.sandbox-audit.so`, and on
+  `SETUP` bind-mounts fake `/proc`/`/sys`/`/etc/os-release`/`/proc/swaps` targets, applies
+  masks and guest TCP sysctls; `microVmEnv` injects `LD_PRELOAD=/run/.sandbox-audit.so` +
+  `SANDBOX_SPOOF_*` env, so OS/Windows preset, uname, `/etc/os-release`, DMI/CPU/RAM/disks/
+  network/sensors work inside the guest (headless: `monitors`/GUI unavailable; `antiVm.hideHypervisor`/
+  `smbios` rejected; CPUID remains host/KVM). `antiVm.diskSerial` adds `virtio-blk` serial and
+  `spoofing.network` MAC sets `virtio-net` MAC. `validateSpoofingConfig()` validates ranges/UUID/IDs;
+  `store.ts` generates a random seed on create/enable, merges group patches, and `startBox`
+  rotates the seed when `spoofing.random` is set.
+- Browser/TLS/HTTP2/User-Agent/JS spoofing (`packages/daemon/src/tls.ts`, Go helper
+  `packages/daemon/native/tlsproxy`): opt-in `spoofing.browser { enabled=false, profile?, bypass[],
+  failMode fail-closed|fail-open, blockQuic=true, jsPatch=true }`. One generic engine, profiles are
+  declarative data in shared (`SPOOFING_BROWSER_PROFILES`): `chrome-131` (Windows/Linux),
+  `edge-131` (Windows), `firefox-133` (Linux), `chrome-android-131` (Android); auto picks a
+  profile compatible with `os.preset`/OS platform, explicit incompatible combos fail validation.
+  Each profile carries TLS (utls ClientHello preset, ALPN, ciphers, extensions, groups, key shares,
+  sigalgs, GREASE/permutation, target JA3/JA4), HTTP/2 (SETTINGS, connection WINDOW_UPDATE,
+  PRIORITY frames, pseudo/header order), headers (UA, Sec-CH-UA*, Accept-Language) and JS
+  (navigator/screen/WebGL/UAData). `prepareBrowserTls()` runs `sandbox-tlsproxy --prepare` to
+  create a per-box ECDSA CA (`<box>/tls/ca.crt|ca.key`, key 0600 and never mounted), Chromium MV3
+  extension (MAIN-world `patch.js` + `background.js` proxy-auth with per-start credentials),
+  Firefox XPI/policies, combined CA bundle and NSS setup script; `buildBwrapArgs` binds CA cert,
+  bundle over system CA paths, extension/XPI and setup script (runs before the command to add CA
+  to `~/.pki/nssdb` and Firefox profiles) and sets `SSL_CERT_FILE`/`CURL_CA_BUNDLE`/
+  `NODE_EXTRA_CA_CERTS`/etc. The Go helper (`ensureTlsProxyBin()`, Go 1.24+ or prebuilt
+  `packages/daemon/bin/sandbox-tlsproxy`) terminates client TLS (dynamic leaf certs signed by the
+  box CA), speaks HTTP/2 or HTTP/1.1 to the client, dials upstream with uTLS (`utls.ClientHelloID`)
+  and custom HTTP/2 framing (profile SETTINGS/WINDOW_UPDATE/PRIORITY/HEADERS order, batched
+  receive WINDOW_UPDATE), rewrites UA/Client Hints/Accept-Language, strips Alt-Svc, supports
+  `CONNECT`/plain HTTP proxy, transparent `SO_ORIGINAL_DST` listener (IPv4/IPv6), upstream
+  HTTP/SOCKS5 proxy, per-box auth, network-rule enforcement (managed), bypass host patterns (raw
+  relay), fail-open raw relay on upstream TLS failure and fail-closed otherwise. Host mode starts a
+  loopback helper per box (`startHostTlsHelper`, env proxy + Chromium `--proxy-server`/extension
+  auth, ephemeral helper for one-shot exec); managed mode runs the helper inside the netns
+  (`netns-agent` waits for `ready.json`) and nft redirects TCP 80/443 to port 19081 (`tlsPort`),
+  marks helper upstream sockets 0x3 and optionally drops UDP/443 (`blockQuic`); isolated mode has
+  no egress. Chromium/Helium gets `--load-extension=/tmp/.sandbox-browser-ext`,
+  `--proxy-bypass-list=<-loopback>` and `--disable-quic` through generated `cmdline.rules`;
+  Firefox uses XPI/policy when `/etc/firefox/policies` exists. `sandbox-tlsproxy --selftest
+  <runtime-profile.json>` runs an in-process TLS/HTTP2 capture server and prints JA3/JA4, HTTP/2
+  frames/headers and request headers (used by audit). MicroVM rejects `browser.enabled`
+  (`MICROVM_UNSUPPORTED`); real ECH/pinning/mTLS require `bypass`/`fail-open`; ECH GREASE is
+  ignored. `validateSpoofingConfig()` validates profile compatibility/bypass patterns.
+  Limitations: static binaries bypass shim-based spoofing (bind mounts still work); TCP profile
+  only in managed netns (microVM: sysctls in guest, no nft MSS clamp); network sysfs only in
+  managed/isolated (host mode untouched); browser/TLS only namespace; deferred subtasks (RDTSC,
+  exact TCP stack, GPU ioctl, UPower/audio/X RandR, microVM SMBIOS/hypervisor/TSC/CPUID) are
+  listed in `docs/PLAN.md`.
 - Launcher (`packages/daemon/native/sandbox-launcher.c`): bound into the box as
   `/tmp/.sandbox-launcher` when Landlock or per-process memory limit is enabled. Applies
   `RLIMIT_AS` (`limits.processMemoryMb`), then Landlock rules from `landlock.conf`
@@ -498,6 +579,10 @@ returns `write`/`resize`/`close` methods while delivering snapshot/data/exit eve
 `--spoof-json`, `--spoof-seed`, `--spoof-reseed`, `--spoof-<group>/--no-spoof-<group>`, `--spoof-battery`,
 `--spoof-tcp-profile/ttl/mss`, `--spoof-cpu-brand/cores/threads`, `--spoof-memory-mb`, `--spoof-dmi-product/serial`,
 `--spoof-disk-model/serial`, `--spoof-gpu-model`, `--spoof-monitor-model`, `--spoof-os-release`,
+`--spoof-os-preset`, `--spoof-hardware-preset`, `--spoof-random/--no-spoof-random`,
+`--spoof-browser/--no-spoof-browser`, `--spoof-browser-profile`, `--spoof-browser-bypass`,
+`--spoof-browser-fail-mode`, `--spoof-browser-block-quic/--no-spoof-browser-block-quic`,
+`--spoof-browser-js/--no-spoof-browser-js`,
 repeated `--cmdline-rule 'exe=...;action=...'` (or JSON) /
 `--no-cmdline-rules`, `--ram-disk/--no-ram-disk`, `--protect/--no-protect`,
 `--nested-wayland/--no-nested-wayland`, `--dbus-filter/--no-dbus-filter`,
@@ -506,7 +591,7 @@ repeated `--cmdline-rule 'exe=...;action=...'` (or JSON) /
 `--incremental|--native|--encrypt|--no-encrypt|--password|--note`; `snapshot restore` accepts
 `--path a,b` and `--password`; `container <name> status|init|unlock|lock|backup-key`; `erase`
 accepts `--snapshots --logs --passes N`; `export` accepts `--snapshots --encrypt --password`;
-`import` accepts `--name --password`. `create`/`update` accept `--preset`, repeated `--trigger-{init,start,stop,exit,recovery}`, `--trigger-timeout`, `--force-programs`, `--start-programs`, `--privileged/--no-privileged`, `--priv-uid/--priv-gid`, `--isolation namespace|microvm`, `--microvm/--no-microvm`, `--vm-cpus N`, `--vm-memory MB`, `--vm-disk MB`, `--vm-kernel PATH` (`--no-vm-kernel`); `archive export|import` wraps archive formats; `launch -- <cmd>` uses force rules; `presets`, `addons`, `addon apply <box> <addon>`, `privileged`, `microvm` expose templates/addons/helper/microVM status. `sandbox list` prints an `ISO` column (`namespace`/`microvm`). Snapshot passwords fall back to `SANDBOX_SNAPSHOT_PASSWORD`
+`import` accepts `--name --password`. `create`/`update` accept `--preset`, repeated `--trigger-{init,start,stop,exit,recovery}`, `--trigger-timeout`, `--force-programs`, `--start-programs`, `--privileged/--no-privileged`, `--priv-uid/--priv-gid`, `--user/--no-user`, `--user-name NAME`, `--user-home PATH`, `--no-user-home`, `--isolation namespace|microvm`, `--microvm/--no-microvm`, `--vm-cpus N`, `--vm-memory MB`, `--vm-disk MB`, `--vm-kernel PATH` (`--no-vm-kernel`); `archive export|import` wraps archive formats; `launch -- <cmd>` uses force rules; `presets`, `addons`, `addon apply <box> <addon>`, `privileged`, `microvm` expose templates/addons/helper/microVM status. `sandbox list` prints an `ISO` column (`namespace`/`microvm`). Snapshot passwords fall back to `SANDBOX_SNAPSHOT_PASSWORD`
 (or container password env), `.box` images to `SANDBOX_BOX_PASSWORD`.
 `network <name> [--reset]`
 prints backend, IPv4/IPv6 identity, proxy/UDP capability, DNS stats (with cache hits/misses) and nft counters.
@@ -524,7 +609,7 @@ Screens:
   the active tab, `Shift+C` commits files, `y` copies active tab
 - `p`: preset comparison modal (comparison matrix: Security Hardened / Data Protection /
   Compatibility / Virtualization / Encrypted / Confidential; Esc/q close, `y` copies the table). `?` help also lists it.
-- `n`: new sandbox form — top-level `Mode` selector (`Namespace (seccomp)` / `MicroVM (KVM)`); `formTreeFor(mode, backend)` + `childrenFor(gid, backend)` build backend-specific trees: microVM shows only `MicroVM` (vCPU/RAM/disk/kernel; disk locked outside `overlay`), Network (isolated/host, env-proxy, ports >=1024, static MAC), Privacy (masking/machine-id), Spoofing (enabled/seed, AntiVM disk serial, Network MAC; JSON overrides hidden), Triggers, Programs (force/start), Privileged (UID/GID), Limits (cgroup limits on QEMU; `processMemoryMb` hidden); namespace shows the full set. `compat.ts` validates host ports `<1024` (`✗`), locks proxy/ports/staticMac when isolated, warns on env-proxy reachability (host is `10.0.2.2`), `memory.max < vmMemory+64`, Static MAC override of spoof MAC, forces `antiVm.hideHypervisor/smbios=false` and all namespace-only spoof group toggles `false` in microVM (only `antiVm`/`network` remain), and warns/locks namespace `spoofing.network` outside managed netns and `antiVm.hideHypervisor` without the CPU group. `visibleFormRows`/`allFormFields`/search use the same backend-filtered tree. Compact hierarchical menu with arbitrary-depth nested groups (`GROUP_CHILDREN` is recursive; `visibleFormRows`/`allFormFields` walk children with depth/indent): basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, root protection, filesystem, `Preset`) plus collapsed groups with summaries: `Network → Mode & proxy / DNS / Rules & ports`, `Desktop`, `Protect`, `Hardening → Strict / conf / Seccomp / caps / Landlock`, `Privacy → Masking / Fingerprint`, `Spoofing → CPU / Memory / DMI / Disks / GPU / Network / Monitors / Input / Audio / USB / PCI / OS / Sensors / TCP / AntiVM` (each subgroup has its own toggle/fields and summary), `Triggers`, `Programs`, `Privileged`, `Isolation`, `Limits`, `Audit`. `Enter`/`→` expands a group at any level, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
+- `n`: new sandbox form — top-level `Mode` selector (`Namespace (seccomp)` / `MicroVM (KVM)`); `formTreeFor(mode, backend)` + `childrenFor(gid, backend)` build backend-specific trees: microVM shows only `MicroVM` (vCPU/RAM/disk/kernel; disk locked outside `overlay`), Network (isolated/host, env-proxy, ports >=1024, static MAC), Privacy (masking/machine-id), Spoofing (full group tree incl. `Hardware preset`, `Random per start`, OS preset, `Browser/TLS` profile/bypass/fail mode/QUIC/JS and JSON overrides; only `monitors` is forced off as headless and `browser` is forced off as unsupported, `AntiVM` shows `diskSerial`, `Network` shows MAC), Triggers, Programs (force/start), Privileged (UID/GID), Limits (cgroup limits on QEMU; `processMemoryMb` hidden); namespace shows the full set. `compat.ts` validates host ports `<1024` (`✗`), locks proxy/ports/staticMac when isolated, warns on env-proxy reachability (host is `10.0.2.2`), `memory.max < vmMemory+64`, Static MAC override of spoof MAC, forces `antiVm.hideHypervisor/smbios=false`, `sp_monitors_enabled=false` and `sp_browser_enabled=false` in microVM (other spoof groups are applied in the guest), restricts `Browser/TLS profile` to OS-compatible profiles (`✗` on mismatch), warns host/isolated TLS interception limits, and warns/locks namespace `spoofing.network` outside managed netns and `antiVm.hideHypervisor` without the CPU group. `visibleFormRows`/`allFormFields`/search use the same backend-filtered tree. Compact hierarchical menu with arbitrary-depth nested groups (`GROUP_CHILDREN` is recursive; `visibleFormRows`/`allFormFields` walk children with depth/indent): basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, root protection, filesystem, `Preset`) plus collapsed groups with summaries: `Network → Mode & proxy / DNS / Rules & ports`, `Desktop`, `Protect`, `Hardening → Strict / conf / Seccomp / caps / Landlock`, `Privacy → Masking / Fingerprint`, `Spoofing → CPU / Memory / DMI / Disks / GPU / Network / Monitors / Input / Audio / USB / PCI / OS / Browser/TLS / Sensors / TCP / AntiVM` (each subgroup has its own toggle/fields and summary), `Triggers`, `Programs`, `Privileged`, `User` (`User isolation`, `Username`, `Home`; namespace view), `Isolation`, `Limits`, `Audit`. `Enter`/`→` expands a group at any level, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
 - `e`: edit sandbox settings — same groups plus hostname/work dir and encrypted-container toggles (encrypt enable/disable with password prompt + container init, auto-lock, encrypt snapshots, root protection); all groups start collapsed with live summaries.
 - `Ctrl+F` (main/new/edit): search modal. In main it filters boxes by name/description/status/config and Enter selects the box; in new/edit it searches all setting labels/groups/current values across collapsed groups, Enter expands ancestor groups and focuses the matching field.
 - `t`: built-in PTY terminal (`terminal` view) for the selected running box. Uses `TerminalScreen`

@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include <wlr/backend.h>
+#include <wlr/backend/wayland.h>
+#include <wlr/backend/multi.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/types/wlr_compositor.h>
@@ -17,6 +19,7 @@
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
 #include <xkbcommon/xkbcommon.h>
 #include <linux/input-event-codes.h>
 #include <sys/socket.h>
@@ -44,6 +47,9 @@ struct server {
     struct wl_listener cursor_motion, cursor_motion_abs, cursor_button, cursor_axis, cursor_frame;
     struct wl_listener seat_request_cursor;
     struct wl_listener seat_request_selection;
+    struct wl_listener client_created;
+    struct wl_global *fake_output;
+    struct wlr_backend *wl_backend;
     struct wl_list toplevels, outputs, keyboards;
     int width, height;
     bool clipboard;
@@ -59,6 +65,7 @@ struct output {
     struct wlr_output *wlr_output;
     struct wlr_scene_output *scene_output;
     struct wl_listener frame;
+    struct wl_listener destroy;
     struct server *server;
     struct wl_list link;
 };
@@ -74,6 +81,11 @@ struct keyboard {
     struct wlr_keyboard *wlr_keyboard;
     struct wl_listener modifiers, key;
     struct wl_list link;
+    struct server *server;
+};
+struct client_watch {
+    struct wl_listener resource_created;
+    struct wl_listener destroy;
     struct server *server;
 };
 static volatile sig_atomic_t stop = 0;
@@ -106,7 +118,9 @@ static void toplevel_commit(struct wl_listener *l, void *data) {
     struct toplevel *t = wl_container_of(l, t, commit);
     if (!t->configured) {
         t->configured = true;
-        wlr_xdg_toplevel_set_size(t->xdg_toplevel, t->server->width, t->server->height);
+        int tw = t->server->out_width > 0 ? t->server->out_width : t->server->width;
+        int th = t->server->out_height > 0 ? t->server->out_height : t->server->height;
+        wlr_xdg_toplevel_set_size(t->xdg_toplevel, tw, th);
     }
 }
 static void toplevel_request_maximize(struct wl_listener *l, void *data) {
@@ -140,6 +154,11 @@ static void toplevel_destroy(struct wl_listener *l, void *data) {
 static void new_toplevel(struct wl_listener *l, void *data) {
     struct server *s = wl_container_of(l, s, new_xdg_toplevel);
     struct wlr_xdg_toplevel *xdg = data;
+    /* Create the host-visible output lazily for GUI clients (xdg_toplevel), not for
+     * CLI tools like fastfetch that only probe wl_output. */
+    if (wl_list_empty(&s->outputs) && s->wl_backend) {
+        wlr_wl_output_create(s->wl_backend);
+    }
     struct toplevel *t = calloc(1, sizeof(*t));
     t->server = s;
     t->xdg_toplevel = xdg;
@@ -162,6 +181,104 @@ static void new_toplevel(struct wl_listener *l, void *data) {
     wl_signal_add(&xdg->events.request_minimize, &t->request_minimize);
 }
 
+static void client_resource_created(struct wl_listener *l, void *data) {
+    struct client_watch *w = wl_container_of(l, w, resource_created);
+    struct wl_resource *res = data;
+    const struct wl_interface *ri = wl_resource_get_interface(res);
+    const char *iface = ri ? ri->name : NULL;
+    if (!iface) return;
+    /* Only GUI clients (compositor/xdg-shell users) create a host-visible output;
+     * CLI probes like fastfetch bind only wl_output and should not open a window. */
+    if (strcmp(iface, "wl_compositor") != 0 && strcmp(iface, "xdg_wm_base") != 0) return;
+    struct server *s = w->server;
+    if (wl_list_empty(&s->outputs) && s->wl_backend) {
+        wlr_wl_output_create(s->wl_backend);
+    }
+}
+
+static void client_watch_destroy(struct wl_listener *l, void *data) {
+    (void)data;
+    struct client_watch *w = wl_container_of(l, w, destroy);
+    wl_list_remove(&w->resource_created.link);
+    wl_list_remove(&w->destroy.link);
+    free(w);
+}
+
+static void client_created(struct wl_listener *l, void *data) {
+    struct server *s = wl_container_of(l, s, client_created);
+    struct wl_client *client = data;
+    struct client_watch *w = calloc(1, sizeof(*w));
+    if (!w) return;
+    w->server = s;
+    w->resource_created.notify = client_resource_created;
+    w->destroy.notify = client_watch_destroy;
+    wl_client_add_resource_created_listener(client, &w->resource_created);
+    wl_client_add_destroy_listener(client, &w->destroy);
+}
+
+/*
+ * Synthetic wl_output global.
+ *
+ * The real host-visible wlroots output is created lazily only for GUI clients
+ * (so CLI commands do not flash a compositor window). CLI probes such as
+ * fastfetch only bind wl_output and would otherwise see no display at all
+ * while no window is open. This global always advertises the box display
+ * (spoofed monitor metadata when configured, otherwise the compositor
+ * defaults) without creating any host window. The wlroots output's own
+ * wl_output global is suppressed in new_output() so clients see exactly one
+ * display.
+ */
+static void fake_output_release(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_output_interface fake_output_impl = {
+    .release = fake_output_release,
+};
+
+static void fake_output_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server *s = data;
+    if (version > 4) version = 4;
+    struct wl_resource *res = wl_resource_create(client, &wl_output_interface, (int)version, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &fake_output_impl, s, NULL);
+    int width = s->spoof_output && s->out_width > 0 ? s->out_width : s->width;
+    int height = s->spoof_output && s->out_height > 0 ? s->out_height : s->height;
+    int refresh = s->spoof_output && s->out_refresh_mhz > 0 ? s->out_refresh_mhz : 0;
+    int phys_w = s->spoof_output ? s->out_phys_width : 0;
+    int phys_h = s->spoof_output ? s->out_phys_height : 0;
+    int scale = 1;
+    if (s->spoof_output && s->out_scale >= 0.5f) {
+        scale = (int)(s->out_scale + 0.5f);
+        if (scale < 1) scale = 1;
+    }
+    const char *make = s->spoof_output && s->out_make && s->out_make[0] ? s->out_make : "Unknown";
+    const char *model = s->spoof_output && s->out_model && s->out_model[0] ? s->out_model : "Unknown";
+    const char *serial = s->spoof_output && s->out_serial ? s->out_serial : "";
+    wl_output_send_geometry(res, 0, 0, phys_w, phys_h, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+        make, model, WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+        width, height, refresh);
+    if (version >= 2) wl_output_send_scale(res, scale);
+    if (version >= 4) {
+        wl_output_send_name(res, "WL-1");
+        char desc[384];
+        if (s->spoof_output && (strcmp(make, "Unknown") != 0 || strcmp(model, "Unknown") != 0)) {
+            snprintf(desc, sizeof(desc), "%s %s%s%s", make, model,
+                serial[0] ? " (" : "", serial[0] ? serial : "");
+            if (serial[0]) strncat(desc, ")", sizeof(desc) - strlen(desc) - 1);
+        } else {
+            snprintf(desc, sizeof(desc), "Wayland output 1");
+        }
+        wl_output_send_description(res, desc);
+    }
+    if (version >= 2) wl_output_send_done(res);
+}
+
 static void output_frame(struct wl_listener *l, void *data) {
     (void)data;
     struct output *o = wl_container_of(l, o, frame);
@@ -178,6 +295,27 @@ static void replace_str(char **dst, const char *val) {
     *dst = copy;
 }
 
+static void find_wl_backend(struct wlr_backend *backend, void *data) {
+    if (wlr_backend_is_wl(backend)) {
+        *(struct wlr_backend **)data = backend;
+    }
+}
+
+static void output_destroy(struct wl_listener *l, void *data) {
+    (void)data;
+    struct output *o = wl_container_of(l, o, destroy);
+    /* wlr_scene/wlr_output_layout clean up their own per-output state on output destroy;
+     * only detach our frame listener and drop the wrapper. */
+    wl_list_remove(&o->frame.link);
+    wl_list_remove(&o->destroy.link);
+    wl_list_remove(&o->link);
+    struct server *srv = o->server;
+    free(o);
+    /* Host window closed: exit cleanly; the daemon restarts the compositor on demand
+     * (wlproxy stays listening, and the next Wayland client gets a fresh output). */
+    if (srv && wl_list_empty(&srv->outputs)) stop = 1;
+}
+
 static void new_output(struct wl_listener *l, void *data) {
     struct server *s = wl_container_of(l, s, new_output);
     struct wlr_output *wlr_output = data;
@@ -190,29 +328,44 @@ static void new_output(struct wl_listener *l, void *data) {
     }
     wlr_output_init_render(wlr_output, s->allocator, s->renderer);
     struct wlr_output_state state;
+    struct wlr_output_mode *preferred = wlr_output_preferred_mode(wlr_output);
+    /* First enable the output in a mode the host Wayland backend accepts. */
     wlr_output_state_init(&state);
     wlr_output_state_set_enabled(&state, true);
+    if (preferred) wlr_output_state_set_mode(&state, preferred);
+    else wlr_output_state_set_custom_mode(&state, s->width, s->height, 0);
+    if (!wlr_output_commit_state(wlr_output, &state)) {
+        wlr_log(WLR_ERROR, "initial output mode commit failed");
+    }
+    wlr_output_state_finish(&state);
+    /* Custom/spoofed mode can only be applied once the output is enabled. */
     if (s->spoof_output) {
+        wlr_output_state_init(&state);
+        wlr_output_state_set_enabled(&state, true);
+        /* The host Wayland backend rejects non-zero custom refresh in its swapchain test;
+         * clients still see the spoofed refresh via sandbox-wlproxy wl_output rewrite. */
         wlr_output_state_set_custom_mode(&state,
             s->out_width > 0 ? s->out_width : s->width,
             s->out_height > 0 ? s->out_height : s->height,
-            s->out_refresh_mhz > 0 ? s->out_refresh_mhz : 60000);
+            0);
         if (s->out_scale >= 0.5f && s->out_scale <= 4.0f) wlr_output_state_set_scale(&state, s->out_scale);
-    } else {
-        struct wlr_output_mode *mode = wlr_output_preferred_mode(wlr_output);
-        if (mode) wlr_output_state_set_mode(&state, mode);
-        else wlr_output_state_set_custom_mode(&state, s->width, s->height, 0);
+        if (!wlr_output_commit_state(wlr_output, &state)) {
+            wlr_log(WLR_ERROR, "spoofed output mode commit failed, keeping preferred mode");
+        }
+        wlr_output_state_finish(&state);
     }
-    wlr_output_commit_state(wlr_output, &state);
-    wlr_output_state_finish(&state);
     struct output *o = calloc(1, sizeof(*o));
     o->wlr_output = wlr_output;
     o->server = s;
     struct wlr_output_layout_output *lo = wlr_output_layout_add_auto(s->output_layout, wlr_output);
+    /* The synthetic wl_output global is the single display advertised to clients. */
+    if (wlr_output->global) wlr_output_destroy_global(wlr_output);
     o->scene_output = wlr_scene_output_create(s->scene, wlr_output);
     wlr_scene_output_layout_add_output(s->scene_layout, lo, o->scene_output);
     o->frame.notify = output_frame;
     wl_signal_add(&wlr_output->events.frame, &o->frame);
+    o->destroy.notify = output_destroy;
+    wl_signal_add(&wlr_output->events.destroy, &o->destroy);
     wl_list_insert(&s->outputs, &o->link);
 }
 
@@ -372,6 +525,7 @@ int main(int argc, char **argv) {
     struct wl_event_loop *loop = wl_display_get_event_loop(s.display);
     s.backend = wlr_backend_autocreate(loop, NULL);
     if (!s.backend) { fprintf(stderr, "backend failed\n"); return 1; }
+    wlr_multi_for_each_backend(s.backend, find_wl_backend, &s.wl_backend);
     s.renderer = wlr_renderer_autocreate(s.backend);
     if (!s.renderer) { fprintf(stderr, "renderer failed\n"); return 1; }
     wlr_renderer_init_wl_display(s.renderer, s.display);
@@ -391,6 +545,10 @@ int main(int argc, char **argv) {
     wlr_xcursor_manager_load(s.cursor_mgr, 1);
     wlr_cursor_set_xcursor(s.cursor, s.cursor_mgr, "default");
     s.new_output.notify = new_output; wl_signal_add(&s.backend->events.new_output, &s.new_output);
+    s.client_created.notify = client_created;
+    wl_display_add_client_created_listener(s.display, &s.client_created);
+    s.fake_output = wl_global_create(s.display, &wl_output_interface, 4, &s, fake_output_bind);
+    if (!s.fake_output) fprintf(stderr, "sandbox-wayland-comp: failed to create wl_output global\n");
     s.new_xdg_toplevel.notify = new_toplevel; wl_signal_add(&s.xdg_shell->events.new_toplevel, &s.new_xdg_toplevel);
     s.new_input.notify = new_input; wl_signal_add(&s.backend->events.new_input, &s.new_input);
     s.cursor_motion.notify = cursor_motion; wl_signal_add(&s.cursor->events.motion, &s.cursor_motion);
@@ -426,6 +584,7 @@ int main(int argc, char **argv) {
     struct output *o, *otmp;
     wl_list_for_each_safe(o, otmp, &s.outputs, link) {
         wl_list_remove(&o->frame.link);
+        wl_list_remove(&o->destroy.link);
         wl_list_remove(&o->link);
         free(o);
     }
@@ -439,6 +598,7 @@ int main(int argc, char **argv) {
     wl_list_remove(&s.new_xdg_toplevel.link);
     wl_list_remove(&s.new_output.link);
     wl_list_remove(&s.new_input.link);
+    wl_list_remove(&s.client_created.link);
     wl_display_destroy(s.display);
     unlink(socket_path);
     return 0;

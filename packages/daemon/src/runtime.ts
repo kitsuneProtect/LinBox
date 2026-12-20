@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import net, { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import {
@@ -30,7 +30,15 @@ import type {
 } from "@sandbox/shared";
 import { DEFAULT_SECRET_MASK_PATHS, usesProtectedContainer } from "@sandbox/shared";
 import { boxPaths, dataDir } from "./paths";
-import { readConfig, readRuntime, writeRuntime, RpcError } from "./store";
+import { ensureAuditLib } from "./auditlib";
+import { readConfig, readRuntime, updateBox, writeRuntime, RpcError } from "./store";
+import {
+  applyUpperAcl,
+  effectiveOverlayPaths,
+  effectiveOverlaySpecs,
+  repairUpperPermissions,
+  resolveBoxUser,
+} from "./user";
 import { buildSeccompFilter } from "./seccomp";
 import { joinCgroup, joinCgroupTree, killCgroup, removeCgroup, setupCgroup } from "./cgroup";
 import { startDnsServer, stopDnsServer, getDnsStats, resetDnsStats } from "./dns";
@@ -73,6 +81,18 @@ import {
   validateSpoofingConfig,
 } from "./spoofing";
 import {
+  browserCommandLineArgs,
+  browserTlsEnabled,
+  browserTlsEnv,
+  findFreeLoopbackPort,
+  prepareBrowserTls,
+  tlsProxyCredentials,
+  updateChromiumProxyAuth,
+  tlsProxyUrl,
+  writeTlsHelperConfig,
+  type BrowserTlsPlan,
+} from "./tls";
+import {
   activeIsMicroVm,
   execInMicroVm,
   isMicroVmConfig,
@@ -84,6 +104,7 @@ import {
 
 const children = new Map<string, ChildProcess>();
 const vethRelays = new Map<string, RelayHandle[]>();
+const tlsHelpers = new Map<string, ChildProcess>();
 
 function ensureDir(dir: string) {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -91,6 +112,25 @@ function ensureDir(dir: string) {
 
 function homePath(): string {
   return process.env.HOME || os.homedir() || "/home";
+}
+
+function sandboxHome(config: BoxConfig): string {
+  const user = resolveBoxUser(config);
+  return user.enabled ? user.home : homePath();
+}
+
+function sandboxUserName(config: BoxConfig): string {
+  const user = resolveBoxUser(config);
+  return user.enabled ? user.name : userName();
+}
+
+function launcherUserActive(config: BoxConfig): boolean {
+  const user = resolveBoxUser(config);
+  return Boolean(user.enabled && user.subuid);
+}
+
+function needsSupervisor(config: BoxConfig): boolean {
+  return Boolean(config.security?.confidential || launcherUserActive(config));
 }
 
 function userName(): string {
@@ -180,22 +220,6 @@ function getGuiHostInfo(): GuiHostInfo {
     };
   }
   return { runtimeDir, wayland, x11Dir, display, xauthority, pipewire, pipewireLock, pulseNative, dbus };
-}
-
-export function ensureAuditLib(): string | null {
-  const src = fileURLToPath(new URL("../native/sandbox-audit.c", import.meta.url));
-  const bin = fileURLToPath(new URL("../bin/libsandbox-audit.so", import.meta.url));
-  try {
-    if (!existsSync(src)) return null;
-    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
-      mkdirSync(path.dirname(bin), { recursive: true });
-      const res = spawnSync("gcc", ["-shared", "-fPIC", "-O2", "-o", bin, src, "-ldl"], { stdio: "ignore" });
-      if (res.status !== 0 || !existsSync(bin)) return null;
-    }
-    return bin;
-  } catch {
-    return null;
-  }
 }
 
 export function ensureTransProxyBin(): string | null {
@@ -441,12 +465,12 @@ function teardownVethHelper(name: string): void {
   }
 }
 
-function expandLandlockPath(input: string): string {
+function expandLandlockPath(input: string, home = homePath()): string {
   const raw = input.trim();
-  if (raw === "~") return homePath();
-  if (raw.startsWith("~/")) return path.join(homePath(), raw.slice(2));
+  if (raw === "~") return home;
+  if (raw.startsWith("~/")) return path.join(home, raw.slice(2));
   if (path.isAbsolute(raw)) return raw;
-  return path.join(homePath(), raw);
+  return path.join(home, raw);
 }
 
 function ensureLandlockConfig(name: string, config: BoxConfig): string {
@@ -454,15 +478,16 @@ function ensureLandlockConfig(name: string, config: BoxConfig): string {
   ensureDir(p.root);
   const file = path.join(p.root, "landlock.conf");
   const ll = config.security.landlock;
+  const home = sandboxHome(config);
   const lines: string[] = [];
   lines.push(`mode ${ll.mode}`);
   lines.push(`access ${ll.access}`);
   for (const item of ll.allow) {
-    const expanded = expandLandlockPath(item);
+    const expanded = expandLandlockPath(item, home);
     if (expanded && !expanded.includes("\n")) lines.push(`allow ${expanded}`);
   }
   for (const item of ll.deny) {
-    const expanded = expandLandlockPath(item);
+    const expanded = expandLandlockPath(item, home);
     if (expanded && !expanded.includes("\n")) lines.push(`deny ${expanded}`);
   }
   lines.push(`net_restrict ${ll.network.enabled ? 1 : 0}`);
@@ -483,18 +508,27 @@ function needsLauncher(config: BoxConfig): boolean {
   return Boolean(
     config.security.dropCaps ||
       config.security.landlock.enabled ||
-      (config.limits.processMemoryMb && config.limits.processMemoryMb > 0),
+      (config.limits.processMemoryMb && config.limits.processMemoryMb > 0) ||
+      resolveBoxUser(config).enabled,
   );
 }
 
 function launcherArgs(config: BoxConfig): string[] {
   if (!needsLauncher(config)) return [];
+  const user = resolveBoxUser(config);
   const out = ["/tmp/.sandbox-launcher"];
   if (config.limits.processMemoryMb && config.limits.processMemoryMb > 0) {
     out.push("--mem-mb", String(Math.floor(config.limits.processMemoryMb)));
   }
   if (config.security.dropCaps) out.push("--drop-caps");
   if (config.security.landlock.enabled) out.push("--landlock", "/tmp/.sandbox-landlock.conf");
+  if (user.enabled && user.subuid) {
+    out.push("--uid", String(user.insideUid), "--gid", String(user.insideGid));
+    const gui = getGuiHostInfo();
+    const desktop = getActiveDesktop(config.name);
+    const runtimeDir = desktop?.runtimeDir ?? gui.runtimeDir;
+    if (runtimeDir) out.push("--own-runtime", runtimeDir);
+  }
   out.push("--");
   return out;
 }
@@ -521,6 +555,112 @@ function managedPaths(name: string, config: BoxConfig) {
     dnsSock: path.join(p.root, "dns.sock"),
     resolv: path.join(p.root, "resolv.conf"),
   };
+}
+
+function hostUpstreamProxy(config: BoxConfig) {
+  if (!config.network.proxy || config.network.proxyMode === "off") return undefined;
+  const parsed = parseProxyUrl(config.network.proxy);
+  const host = parsed.host === "localhost" ? "127.0.0.1" : parsed.host;
+  return {
+    kind: parsed.kind,
+    host,
+    port: parsed.port,
+    username: parsed.username,
+    password: parsed.password,
+  };
+}
+
+function stopHostTlsHelper(name: string, config?: BoxConfig): void {
+  const child = tlsHelpers.get(name);
+  tlsHelpers.delete(name);
+  if (child && child.exitCode === null) {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      /* ignore */
+    }
+    const pid = child.pid;
+    if (pid) {
+      setTimeout(() => {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }, 800).unref();
+    }
+  }
+  if (config) {
+    try {
+      const p = boxPaths(name, config.storagePath, config.ramDisk);
+      unlinkSync(path.join(p.root, "tls", "ready.json"));
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function startHostTlsHelper(
+  name: string,
+  config: BoxConfig,
+  logFile: string,
+): Promise<{ plan: BrowserTlsPlan; url: string } | null> {
+  const plan = prepareBrowserTls(name, config);
+  if (!plan) return null;
+  if (config.network.mode === "isolated") {
+    return { plan, url: "" };
+  }
+  stopHostTlsHelper(name, config);
+  const port = await findFreeLoopbackPort();
+  const creds = tlsProxyCredentials();
+  updateChromiumProxyAuth(plan, creds);
+  const configPath = writeTlsHelperConfig(plan, {
+    proxyListen: `127.0.0.1:${port}`,
+    authUser: creds.user,
+    authPass: creds.pass,
+    upstreamProxy: hostUpstreamProxy(config),
+    logFile,
+    readyFile: plan.readyFile,
+    mark: 0,
+    enforceRules: false,
+  });
+  try {
+    unlinkSync(plan.readyFile);
+  } catch {
+    /* ignore */
+  }
+  ensureDir(path.dirname(logFile));
+  const logFd = openSync(logFile, "a");
+  let child: ChildProcess;
+  try {
+    child = spawn(plan.helperBin, ["--run", configPath], {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: { ...process.env },
+    });
+  } finally {
+    closeSync(logFd);
+  }
+  if (!child.pid) {
+    throw new RpcError("TLS_HELPER_FAILED", "Failed to spawn sandbox-tlsproxy helper");
+  }
+  tlsHelpers.set(name, child);
+  child.on("exit", () => {
+    if (tlsHelpers.get(name) === child) tlsHelpers.delete(name);
+  });
+  const ready = await waitForPath(plan.readyFile, 8000, () => child.exitCode === null);
+  if (!ready) {
+    stopHostTlsHelper(name, config);
+    let tail = "";
+    try {
+      tail = readFileSync(logFile, "utf8").split("\n").slice(-8).join("\n");
+    } catch {
+      /* ignore */
+    }
+    throw new RpcError("TLS_HELPER_FAILED", `sandbox-tlsproxy did not become ready${tail ? `:\n${tail}` : ""}`);
+  }
+  child.unref();
+  return { plan, url: tlsProxyUrl("127.0.0.1", port, creds) };
 }
 
 function cleanupManagedFiles(name: string, config?: BoxConfig): void {
@@ -556,13 +696,21 @@ function traceLogPath(name: string, config: BoxConfig): string {
   return file;
 }
 
+function browserNeedsCmdlineRules(config: BoxConfig): boolean {
+  return Boolean(browserTlsEnabled(config) && config.spoofing.browser.jsPatch);
+}
+
+function hasCmdlineRules(config: BoxConfig): boolean {
+  return (config.programs?.commandLine?.length ?? 0) > 0 || browserNeedsCmdlineRules(config);
+}
+
 function needsShim(config: BoxConfig): boolean {
   return Boolean(
     config.audit ||
       config.trace ||
       config.security?.confidential ||
       config.spoofing?.enabled ||
-      (config.programs?.commandLine?.length ?? 0) > 0,
+      hasCmdlineRules(config),
   );
 }
 
@@ -570,13 +718,53 @@ function hexField(value?: string): string {
   return Buffer.from(value ?? "", "utf8").toString("hex");
 }
 
-function ensureCmdlineRulesFile(name: string, config: BoxConfig): string {
+function ensureCmdlineRulesFile(name: string, config: BoxConfig, tlsProxyUrlValue?: string): string {
   const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   ensureDir(p.root);
   const file = path.join(p.root, "cmdline.rules");
-  const rules = [...(config.programs?.commandLine ?? [])]
+  const rules: Array<{
+    exe: string;
+    action: string;
+    at?: "start" | "end";
+    ifEmpty?: boolean;
+    ifNotEmpty?: boolean;
+    match?: string;
+    args?: string;
+    ifParent?: string;
+    skipParent?: string;
+    ifArg?: string;
+    skipArg?: string;
+    order?: number;
+  }> = [...(config.programs?.commandLine ?? [])]
     .filter((r) => !r.disabled && r.exe)
     .sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+  if (browserNeedsCmdlineRules(config)) {
+    const plan = prepareBrowserTls(name, config);
+    if (plan) {
+      let proxyAddr: string | undefined;
+      if (tlsProxyUrlValue) {
+        try {
+          const u = new URL(tlsProxyUrlValue);
+          proxyAddr = `${u.hostname}:${u.port}`;
+        } catch {
+          proxyAddr = undefined;
+        }
+      }
+      let order = 900;
+      for (const item of browserCommandLineArgs(plan, proxyAddr)) {
+        for (const arg of item.args) {
+          rules.push({
+            exe: item.exe,
+            action: "add",
+            at: "end",
+            args: arg,
+            skipArg: arg.startsWith("--load-extension") ? "--load-extension*" : undefined,
+            order: order++,
+          });
+        }
+      }
+    }
+  }
   const lines = rules.map((r) => {
     const flags = (r.ifEmpty ? 1 : 0) | (r.ifNotEmpty ? 2 : 0);
     return [
@@ -609,15 +797,25 @@ function auditPrefix(config: BoxConfig): string[] {
   if (config.audit) out.push("SANDBOX_AUDIT_LOG=/tmp/.sandbox-audit.log");
   if (config.trace) out.push("SANDBOX_TRACE=1", "SANDBOX_TRACE_LOG=/tmp/.sandbox-trace.log");
   if (config.security?.confidential) out.push("SANDBOX_CONFIDENTIAL=1");
-  if ((config.programs?.commandLine?.length ?? 0) > 0) out.push("SANDBOX_CMDLINE_RULES=/tmp/.sandbox-cmdline.rules");
+  if (hasCmdlineRules(config)) out.push("SANDBOX_CMDLINE_RULES=/tmp/.sandbox-cmdline.rules");
   return out;
 }
 
+function hostPulseCookie(): string | null {
+  for (const candidate of [path.join(homePath(), ".config", "pulse", "cookie"), path.join(homePath(), ".pulse-cookie")]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnvUrl?: string): Record<string, string> {
+  const user = resolveBoxUser(config);
+  const home = user.enabled ? user.home : homePath();
+  const name = user.enabled ? user.name : userName();
   const env: Record<string, string> = {
-    HOME: homePath(),
-    USER: userName(),
-    LOGNAME: userName(),
+    HOME: home,
+    USER: name,
+    LOGNAME: name,
     PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
     TERM: process.env.TERM || "xterm-256color",
     LANG: process.env.LANG || "C.UTF-8",
@@ -633,25 +831,35 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
     const x11Allowed = (desktop ? desktop.effectiveX11 : policy.x11) && !spoofingSuppressesX11(config);
     if (x11Allowed && gui.x11Dir && gui.display) {
       env.DISPLAY = gui.display;
-      if (gui.xauthority) env.XAUTHORITY = gui.xauthority;
+      if (gui.xauthority) env.XAUTHORITY = user.enabled ? "/tmp/.sandbox-xauthority" : gui.xauthority;
     }
     const audioPolicy = desktop?.audioPolicy ?? policy.audioPolicy;
     if (config.gui.audio && runtimeDir && audioPolicy === "full") env.PIPEWIRE_RUNTIME_DIR = runtimeDir;
     if (config.gui.audio && gui.pulseNative && audioPolicy === "pulse") {
       env.PULSE_SERVER = `unix:${gui.pulseNative}`;
+      if (user.enabled && hostPulseCookie()) env.PULSE_COOKIE = "/tmp/.sandbox-pulse-cookie";
     }
     const dbusAddress =
       desktop?.dbus?.address ??
       (config.gui.dbus && gui.dbus && !policy.dbusFilter && !policy.protect ? gui.dbus.address : undefined);
     if (dbusAddress) env.DBUS_SESSION_BUS_ADDRESS = dbusAddress;
+    const dbusFiltered = Boolean(desktop?.dbus?.filtered ?? (policy.dbusFilter || policy.protect));
+    const a11yAllowed =
+      config.gui.dbus &&
+      dbusFiltered &&
+      config.gui.dbusAllow.some((pat) => pat === "org.a11y.Bus" || (pat.endsWith("*") && "org.a11y.Bus".startsWith(pat.slice(0, -1))));
+    if (!config.gui.dbus || (dbusFiltered && !a11yAllowed)) env.GTK_A11Y = "none";
   }
   Object.assign(env, spoofShimEnv(config));
+  Object.assign(env, browserTlsEnv(config));
   Object.assign(env, config.env);
   const proxyMode = config.network.proxyMode;
-  if (config.network.proxy && (proxyMode === "env" || proxyMode === "both")) {
-    const proxy = proxyEnvUrl ?? config.network.proxy;
+  const proxyUrl =
+    proxyEnvUrl ??
+    (config.network.proxy && (proxyMode === "env" || proxyMode === "both") ? config.network.proxy : undefined);
+  if (proxyUrl) {
     for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
-      env[key] = proxy;
+      env[key] = proxyUrl;
     }
   }
   return env;
@@ -671,7 +879,16 @@ export function microVmEnv(config: BoxConfig): Record<string, string> {
   ]) {
     delete env[key];
   }
+  // The microVM backend keeps the host home/user environment for now (guest rootfs has no /home/<sandbox>).
+  env.HOME = homePath();
+  env.USER = userName();
+  env.LOGNAME = userName();
   Object.assign(env, config.env);
+  if (config.spoofing?.enabled) {
+    const preload = "/run/.sandbox-audit.so";
+    const existing = env.LD_PRELOAD?.trim();
+    env.LD_PRELOAD = existing ? `${preload}:${existing}` : preload;
+  }
   env.SANDBOX_VM = "1";
   return env;
 }
@@ -717,9 +934,10 @@ function boxMachineId(name: string): string {
 
 function privacyPaths(config: BoxConfig): string[] {
   const raw = [...(config.privacy.maskSecrets ? DEFAULT_SECRET_MASK_PATHS : []), ...config.privacy.maskPaths];
+  const home = sandboxHome(config);
   const out: string[] = [];
   for (const item of raw) {
-    const expanded = expandLandlockPath(item);
+    const expanded = expandLandlockPath(item, home);
     if (!expanded || expanded.includes("\n") || expanded.includes("\0")) continue;
     const resolved = path.resolve(expanded);
     if (resolved === "/") continue;
@@ -768,32 +986,47 @@ function ensurePasswdFiles(name: string, config: BoxConfig): { passwd: string; g
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const info = safeUserInfo();
+  const user = resolveBoxUser(config);
   const passwdFile = path.join(p.root, "passwd");
   const groupFile = path.join(p.root, "group");
   const passwdLines: string[] = [];
-  if (info.uid === 0) {
-    passwdLines.push(`root:x:0:0:root:${info.homedir}:/bin/sh`);
-  } else {
-    passwdLines.push("root:x:0:0:root:/root:/bin/sh");
-    passwdLines.push(`${info.username}:x:${info.uid}:${info.gid}:${info.username}:${info.homedir}:/bin/sh`);
-  }
-  passwdLines.push("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin");
-  writePrivateFile(passwdFile, passwdLines.join("\n") + "\n", 0o444);
-  const hostGroups = parseHostGroups();
-  const gids = new Set<number>([0, info.gid, 65534]);
-  try {
-    if (typeof process.getgroups === "function") {
-      for (const g of process.getgroups()) if (Number.isInteger(g)) gids.add(g);
+  const groupLines: string[] = [];
+  if (user.enabled) {
+    if (user.insideUid === 0) {
+      passwdLines.push(`root:x:0:0:root:${user.home}:/bin/sh`);
+    } else {
+      passwdLines.push("root:x:0:0:root:/root:/bin/sh");
+      passwdLines.push(`${user.name}:x:${user.insideUid}:${user.insideGid}:${user.name}:${user.home}:/bin/sh`);
     }
-  } catch {
-    /* ignore */
+    passwdLines.push("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin");
+    groupLines.push("root:x:0:");
+    if (user.insideGid !== 0) groupLines.push(`${user.name}:x:${user.insideGid}:`);
+    groupLines.push("nogroup:x:65534:");
+  } else {
+    if (info.uid === 0) {
+      passwdLines.push(`root:x:0:0:root:${info.homedir}:/bin/sh`);
+    } else {
+      passwdLines.push("root:x:0:0:root:/root:/bin/sh");
+      passwdLines.push(`${info.username}:x:${info.uid}:${info.gid}:${info.username}:${info.homedir}:/bin/sh`);
+    }
+    passwdLines.push("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin");
+    const hostGroups = parseHostGroups();
+    const gids = new Set<number>([0, info.gid, 65534]);
+    try {
+      if (typeof process.getgroups === "function") {
+        for (const g of process.getgroups()) if (Number.isInteger(g)) gids.add(g);
+      }
+    } catch {
+      /* ignore */
+    }
+    const ordered: number[] = [];
+    for (const g of [0, info.gid, ...gids]) if (!ordered.includes(g)) ordered.push(g);
+    for (const gid of ordered) {
+      const gname = gid === 0 ? "root" : gid === 65534 ? "nogroup" : hostGroups.get(gid) || `group${gid}`;
+      groupLines.push(`${gname}:x:${gid}:`);
+    }
   }
-  const ordered: number[] = [];
-  for (const g of [0, info.gid, ...gids]) if (!ordered.includes(g)) ordered.push(g);
-  const groupLines = ordered.map((gid) => {
-    const gname = gid === 0 ? "root" : gid === 65534 ? "nogroup" : hostGroups.get(gid) || `group${gid}`;
-    return `${gname}:x:${gid}:`;
-  });
+  writePrivateFile(passwdFile, passwdLines.join("\n") + "\n", 0o444);
   writePrivateFile(groupFile, groupLines.join("\n") + "\n", 0o444);
   return { passwd: passwdFile, group: groupFile };
 }
@@ -801,6 +1034,11 @@ function ensurePasswdFiles(name: string, config: BoxConfig): { passwd: string; g
 function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): void {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
+  const user = resolveBoxUser(config);
+  const home = user.enabled ? user.home : homePath();
+  const defaultMask = new Set(
+    config.privacy.maskSecrets ? DEFAULT_SECRET_MASK_PATHS.map((item) => path.resolve(expandLandlockPath(item, home))) : [],
+  );
   let emptyFile: string | undefined;
   const getEmpty = () => (emptyFile ??= ensureMaskEmptyFile(name, config));
   for (const masked of privacyPaths(config)) {
@@ -808,6 +1046,9 @@ function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): vo
     try {
       lst = lstatSync(masked);
     } catch {
+      if (user.enabled && defaultMask.has(masked)) {
+        args.push("--tmpfs", masked, "--chmod", "0700", masked);
+      }
       continue;
     }
     let target = masked;
@@ -842,7 +1083,7 @@ function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): vo
       /* ignore */
     }
   }
-  if (fp.passwd) {
+  if (fp.passwd || user.enabled) {
     const { passwd, group } = ensurePasswdFiles(name, config);
     args.push("--ro-bind", passwd, "/etc/passwd", "--ro-bind", group, "/etc/group");
     if (existsSync("/etc/shadow")) args.push("--ro-bind", getEmpty(), "/etc/shadow");
@@ -881,33 +1122,83 @@ function ensureSeccompFile(name: string, config: BoxConfig): string {
   return file;
 }
 
+function cleanupStaleBrowserLocks(config: BoxConfig): void {
+  if (!config.user?.enabled) return;
+  const p = boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
+  const profiles = [
+    ".config/net.imput.helium",
+    ".config/helium",
+    ".config/chromium",
+    ".config/google-chrome",
+    ".config/google-chrome-beta",
+    ".config/BraveSoftware/Brave-Browser",
+    ".config/vivaldi",
+    ".config/microsoft-edge",
+  ];
+  const specs = effectiveOverlaySpecs(config);
+  specs.forEach((spec, index) => {
+    if (!spec.clean) return;
+    const base = path.join(p.upper, String(index));
+    for (const rel of profiles) {
+      const dir = path.join(base, rel);
+      if (!existsSync(dir)) continue;
+      for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+        const file = path.join(dir, name);
+        try {
+          lstatSync(file);
+          unlinkSync(file);
+        } catch {
+          /* absent or not removable */
+        }
+      }
+    }
+  });
+}
+
 function buildBwrapArgs(
   config: BoxConfig,
   commandOverride?: string,
   seccompFd?: number,
-  opts?: { proxyEnvUrl?: string },
+  opts?: { proxyEnvUrl?: string; tlsProxyUrl?: string },
 ): string[] {
   const name = config.name;
   const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   ensureDir(p.root);
   ensureDir(p.upper);
   ensureDir(p.work);
+  repairUpperPermissions(config);
+  cleanupStaleBrowserLocks(config);
+  const tlsPlan = browserTlsEnabled(config) ? prepareBrowserTls(name, config) : null;
   const gui = getGuiHostInfo();
   const desktop = getActiveDesktop(name);
   const guiPolicy = effectiveGuiPolicy(config.gui);
   const desktopRuntimeDir = desktop?.runtimeDir ?? gui.runtimeDir;
   const insideRuntimeDir = desktopRuntimeDir || `/tmp/sandbox-runtime-${process.getuid?.() ?? 0}`;
   const netMode = config.network.mode;
+  const user = resolveBoxUser(config);
+  const userMode = user.enabled;
+  const outerUserns = userMode && user.subuid;
 
-  const args: string[] = ["--unshare-all", "--unshare-user", "--hostname", config.hostname || name, "--clearenv"];
-  if (config.privileged?.uid !== undefined) args.push("--uid", String(config.privileged.uid));
-  if (config.privileged?.gid !== undefined) args.push("--gid", String(config.privileged.gid));
+  const args: string[] = [];
+  if (outerUserns) {
+    args.push("--unshare-ipc", "--unshare-pid", "--unshare-uts", "--unshare-cgroup");
+    if (netMode !== "host" && netMode !== "managed") args.push("--unshare-net");
+  } else {
+    args.push("--unshare-all", "--unshare-user");
+    if (netMode === "host" || netMode === "managed") args.push("--share-net");
+  }
+  args.push("--hostname", config.hostname || name, "--clearenv");
 
-  if (netMode === "host" || netMode === "managed") {
-    args.push("--share-net");
+  if (outerUserns) {
+    // bwrap runs as uid 0 in the pre-mapped user namespace; the launcher drops to the sandbox user.
+  } else if (userMode) {
+    args.push("--uid", String(user.insideUid), "--gid", String(user.insideGid));
+  } else {
+    if (config.privileged?.uid !== undefined) args.push("--uid", String(config.privileged.uid));
+    if (config.privileged?.gid !== undefined) args.push("--gid", String(config.privileged.gid));
   }
 
-  if (config.security.dropCaps) {
+  if (config.security.dropCaps && !outerUserns) {
     args.push("--cap-drop", "ALL");
   }
   if (config.security.disableUserns) {
@@ -916,6 +1207,12 @@ function buildBwrapArgs(
 
   // Read-only host root first, then selective writable overlays.
   args.push("--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp");
+  if (userMode) {
+    // bwrap creates /tmp as uid 0 inside the user namespace; the sandbox user needs a writable temp dir.
+    args.push("--chmod", "1777", "/tmp");
+    // Isolated home: hide the host home tree and create the sandbox home mountpoint.
+    args.push("--tmpfs", "/home", "--dir", user.home);
+  }
 
   if (netMode === "managed") {
     const resolv = path.join(p.root, "resolv.conf");
@@ -951,6 +1248,16 @@ function buildBwrapArgs(
     }
     if (x11Allowed && gui.x11Dir && gui.display) {
       args.push("--dir", "/tmp/.X11-unix", "--chmod", "1777", "/tmp/.X11-unix", "--bind", gui.x11Dir, "/tmp/.X11-unix");
+      if (userMode && gui.xauthority && existsSync(gui.xauthority)) {
+        const xauth = path.join(p.root, "xauthority");
+        writeFileSync(xauth, readFileSync(gui.xauthority), { mode: 0o444 });
+        try {
+          chmodSync(xauth, 0o444);
+        } catch {
+          /* ignore */
+        }
+        args.push("--ro-bind", xauth, "/tmp/.sandbox-xauthority");
+      }
     }
     if (config.gui.audio) {
       if (audioPolicy === "full") {
@@ -959,6 +1266,19 @@ function buildBwrapArgs(
       }
       if (gui.pulseNative) {
         args.push("--dir", path.dirname(gui.pulseNative), "--bind", gui.pulseNative, gui.pulseNative);
+        if (userMode && audioPolicy === "pulse") {
+          const cookie = hostPulseCookie();
+          if (cookie) {
+            const dst = path.join(p.root, "pulse-cookie");
+            writeFileSync(dst, readFileSync(cookie), { mode: 0o444 });
+            try {
+              chmodSync(dst, 0o444);
+            } catch {
+              /* ignore */
+            }
+            args.push("--ro-bind", dst, "/tmp/.sandbox-pulse-cookie");
+          }
+        }
       }
     }
     if (config.gui.dbus) {
@@ -988,18 +1308,51 @@ function buildBwrapArgs(
   }
 
   const fs = config.filesystem;
-  const overlayPaths = fs.overlayPaths.length > 0 ? fs.overlayPaths : [homePath()];
-  if (fs.mode === "overlay" || fs.mode === "ephemeral") {
+  if (userMode) {
+    const homeLower = path.join(p.root, "home-lower");
+    ensureDir(homeLower);
+    const specs = effectiveOverlaySpecs(config);
     let index = 0;
-    for (const overlayPath of overlayPaths) {
-      if (!existsSync(overlayPath)) continue;
-      if (fs.mode === "ephemeral") {
-        args.push("--overlay-src", overlayPath, "--tmp-overlay", overlayPath);
-      } else {
-        const dirs = overlayIndexDirs(name, config, index);
-        args.push("--overlay-src", overlayPath, "--overlay", dirs.upper, dirs.work, overlayPath);
+    for (const spec of specs) {
+      if (spec.clean) {
+        if (fs.mode === "overlay") {
+          const dirs = overlayIndexDirs(name, config, index);
+          applyUpperAcl(dirs.upper, config);
+          args.push("--overlay-src", homeLower, "--overlay", dirs.upper, dirs.work, spec.path);
+        } else if (fs.mode === "ephemeral") {
+          args.push("--tmp-overlay", spec.path);
+        } else {
+          args.push("--ro-bind", homeLower, spec.path);
+        }
+        index++;
+        continue;
       }
-      index++;
+      if (!existsSync(spec.source)) continue;
+      if (fs.mode === "overlay" || fs.mode === "ephemeral") {
+        if (fs.mode === "ephemeral") {
+          args.push("--overlay-src", spec.source, "--tmp-overlay", spec.path);
+        } else {
+          const dirs = overlayIndexDirs(name, config, index);
+          applyUpperAcl(dirs.upper, config);
+          args.push("--overlay-src", spec.source, "--overlay", dirs.upper, dirs.work, spec.path);
+        }
+        index++;
+      }
+    }
+  } else {
+    const overlayPaths = fs.overlayPaths.length > 0 ? fs.overlayPaths : [homePath()];
+    if (fs.mode === "overlay" || fs.mode === "ephemeral") {
+      let index = 0;
+      for (const overlayPath of overlayPaths) {
+        if (!existsSync(overlayPath)) continue;
+        if (fs.mode === "ephemeral") {
+          args.push("--overlay-src", overlayPath, "--tmp-overlay", overlayPath);
+        } else {
+          const dirs = overlayIndexDirs(name, config, index);
+          args.push("--overlay-src", overlayPath, "--overlay", dirs.upper, dirs.work, overlayPath);
+        }
+        index++;
+      }
     }
   }
 
@@ -1027,11 +1380,30 @@ function buildBwrapArgs(
     }
   }
 
+  if (tlsPlan) {
+    args.push("--ro-bind", tlsPlan.caCertPath, tlsPlan.caCertInBox);
+    args.push("--ro-bind", tlsPlan.caBundlePath, tlsPlan.caBundleInBox);
+    for (const target of tlsPlan.systemBundleTargets) {
+      args.push("--ro-bind", tlsPlan.caBundlePath, target);
+    }
+    args.push("--ro-bind", tlsPlan.setupScriptPath, tlsPlan.setupInBox);
+    if (tlsPlan.profile.jsPatch) {
+      args.push("--ro-bind", tlsPlan.extDir, tlsPlan.extInBox);
+      if (existsSync(tlsPlan.firefoxXpiPath)) {
+        args.push("--ro-bind", tlsPlan.firefoxXpiPath, tlsPlan.firefoxXpiInBox);
+      }
+    }
+    for (const target of tlsPlan.policyTargets) {
+      const src = target.includes("firefox") ? tlsPlan.firefoxPolicyPath : tlsPlan.chromiumPolicyPath;
+      if (existsSync(src) && existsSync(target)) args.push("--ro-bind", src, target);
+    }
+  }
+
   // Hide Sandbox's own state from the sandboxed process.
-  if (existsSync(dataDir())) {
+  if (!userMode && existsSync(dataDir())) {
     args.push("--tmpfs", dataDir());
   }
-  if (!p.root.startsWith(dataDir() + path.sep) && existsSync(p.root)) {
+  if (!p.root.startsWith(dataDir() + path.sep) && existsSync(p.root) && !(userMode && p.root.startsWith("/home/"))) {
     args.push("--tmpfs", p.root);
   }
 
@@ -1040,24 +1412,45 @@ function buildBwrapArgs(
     args.push("--ro-bind", shimLib, "/tmp/.sandbox-audit.so");
     if (config.audit) {
       const logFile = auditLogPath(name, config);
+      if (user.subuid) {
+        try {
+          chmodSync(logFile, 0o666);
+        } catch {
+          /* ignore */
+        }
+      }
       args.push("--bind", logFile, "/tmp/.sandbox-audit.log");
     }
     if (config.trace) {
       const traceFile = traceLogPath(name, config);
+      if (user.subuid) {
+        try {
+          chmodSync(traceFile, 0o666);
+        } catch {
+          /* ignore */
+        }
+      }
       args.push("--bind", traceFile, "/tmp/.sandbox-trace.log");
     }
-    if ((config.programs?.commandLine?.length ?? 0) > 0) {
-      const rulesFile = ensureCmdlineRulesFile(name, config);
+    if (hasCmdlineRules(config)) {
+      const rulesFile = ensureCmdlineRulesFile(name, config, opts?.tlsProxyUrl);
+      if (user.subuid) {
+        try {
+          chmodSync(rulesFile, 0o644);
+        } catch {
+          /* ignore */
+        }
+      }
       args.push("--ro-bind", rulesFile, "/tmp/.sandbox-cmdline.rules");
     }
   }
-  let confidentialInit: string | null = null;
-  if (config.security?.confidential) {
-    confidentialInit = ensureConfidentialInitBin();
-    if (!confidentialInit) {
+  const supervisor = needsSupervisor(config);
+  if (supervisor) {
+    const initBin = ensureConfidentialInitBin();
+    if (!initBin) {
       throw new RpcError("CONFIDENTIAL_INIT_FAILED", "Failed to build sandbox-init helper (gcc is required)");
     }
-    args.push("--ro-bind", confidentialInit, "/tmp/.sandbox-init");
+    args.push("--ro-bind", initBin, "/tmp/.sandbox-init");
   }
 
   if (config.security.seccomp) {
@@ -1078,7 +1471,7 @@ function buildBwrapArgs(
     }
   }
 
-  for (const [key, value] of Object.entries(boxEnv(config, gui, opts?.proxyEnvUrl))) {
+  for (const [key, value] of Object.entries(boxEnv(config, gui, opts?.tlsProxyUrl ?? opts?.proxyEnvUrl))) {
     args.push("--setenv", key, value);
   }
   if (shimLib) {
@@ -1095,17 +1488,49 @@ function buildBwrapArgs(
       );
     }
     if (config.security?.confidential) args.push("--setenv", "SANDBOX_CONFIDENTIAL", "1");
-    if ((config.programs?.commandLine?.length ?? 0) > 0) {
+    if (hasCmdlineRules(config)) {
       args.push("--setenv", "SANDBOX_CMDLINE_RULES", "/tmp/.sandbox-cmdline.rules");
     }
   }
 
-  args.push("--chdir", config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath());
+  const workDir = config.workingDir && existsSync(config.workingDir) ? config.workingDir : sandboxHome(config);
+  args.push("--chdir", workDir);
 
-  const command = commandOverride ?? config.command;
-  const initWrap = confidentialInit ? ["/tmp/.sandbox-init", "--"] : [];
-  args.push("--", ...launcherArgs(config), ...initWrap, "/bin/sh", "-c", command);
+  const rawCommand = commandOverride ?? config.command;
+  const command = tlsPlan
+    ? `if [ -x ${tlsPlan.setupInBox} ]; then ${tlsPlan.setupInBox}; fi; exec /bin/sh -c ${shellQuote(rawCommand)}`
+    : rawCommand;
+  const initWrap = supervisor ? ["/tmp/.sandbox-init", "--"] : [];
+  if (supervisor && launcherUserActive(config)) {
+    // The supervisor must stay at uid 0 in the outer user namespace (host daemon UID) for nsenter;
+    // the child launcher drops to the sandbox user.
+    args.push("--", ...initWrap, ...launcherArgs(config), "/bin/sh", "-c", command);
+  } else {
+    args.push("--", ...launcherArgs(config), ...initWrap, "/bin/sh", "-c", command);
+  }
   return args;
+}
+
+function userMapUnshareArgs(user: ReturnType<typeof resolveBoxUser>): string[] {
+  if (!user.enabled || !user.subuid || !user.subuidStart || !user.subgidStart) return [];
+  return [
+    "--user",
+    `--map-users=0:${user.daemonUid}:1`,
+    `--map-users=${user.insideUid}:${user.subuidStart}:1`,
+    `--map-groups=0:${user.daemonGid}:1`,
+    `--map-groups=${user.insideGid}:${user.subgidStart}:1`,
+  ];
+}
+
+function bwrapCommand(config: BoxConfig, bwrapArgs: string[]): { bin: string; args: string[] } {
+  const user = resolveBoxUser(config);
+  if (!user.enabled || !user.subuid) {
+    return { bin: "bwrap", args: bwrapArgs };
+  }
+  return {
+    bin: findUnshare(),
+    args: [...userMapUnshareArgs(user), "--", "bwrap", ...bwrapArgs],
+  };
 }
 
 interface PreparedManagedNetwork {
@@ -1123,6 +1548,7 @@ interface PreparedManagedNetwork {
   pidFile: string;
   dnsSock: string;
   proxyEnvUrl?: string;
+  tlsProxyUrl?: string;
   udpProxy: "socks5" | "none";
   backendPorts: NetworkConfig["ports"];
   privHelper: string | null;
@@ -1171,6 +1597,55 @@ async function prepareManagedNetwork(
   const udpTransparent = Boolean(transparent && resolvedProxy?.parsed.kind === "socks5");
   const udpProxy: "socks5" | "none" = udpTransparent ? "socks5" : "none";
   const ipv6Enabled = backend !== "slirp4netns";
+  let tlsPlan: BrowserTlsPlan | null = null;
+  if (browserTlsEnabled(config)) {
+    try {
+      tlsPlan = prepareBrowserTls(name, config);
+    } catch (error) {
+      throw new RpcError("TLS_HELPER_FAILED", error instanceof Error ? error.message : String(error));
+    }
+  }
+  let tlsProxyUrlValue: string | undefined;
+  let tlsProxyConfigPath: string | undefined;
+  let tlsProxyReadyFile: string | undefined;
+  if (tlsPlan) {
+    const creds = tlsProxyCredentials();
+    updateChromiumProxyAuth(tlsPlan, creds);
+    tlsProxyConfigPath = writeTlsHelperConfig(tlsPlan, {
+      proxyListen: "127.0.0.1:19080",
+      transparentListen: "127.0.0.1:19081",
+      transparentListen6: ipv6Enabled ? "[::1]:19081" : undefined,
+      authUser: creds.user,
+      authPass: creds.pass,
+      upstreamProxy: resolvedProxy
+        ? {
+            kind: resolvedProxy.parsed.kind,
+            host: resolvedProxy.connectHost,
+            port: resolvedProxy.parsed.port,
+            username: resolvedProxy.parsed.username,
+            password: resolvedProxy.parsed.password,
+          }
+        : undefined,
+      dnsServer: "127.0.0.1:15353",
+      logFile: p.log,
+      readyFile: tlsPlan.readyFile,
+      mark: 3,
+      enforceRules: true,
+      rules: config.network.rules.map((r) => ({
+        action: r.action,
+        cidr: r.cidr,
+        port: r.port === undefined ? undefined : String(r.port),
+        protocol: r.protocol ?? "any",
+      })),
+    });
+    tlsProxyReadyFile = tlsPlan.readyFile;
+    tlsProxyUrlValue = tlsProxyUrl("127.0.0.1", 19080, creds);
+    try {
+      unlinkSync(tlsPlan.readyFile);
+    } catch {
+      /* ignore */
+    }
+  }
   const proxyInfo = resolvedProxy
     ? { connectHost: resolvedProxy.connectHost, port: resolvedProxy.parsed.port, kind: resolvedProxy.parsed.kind }
     : null;
@@ -1178,6 +1653,8 @@ async function prepareManagedNetwork(
   try {
     nftRuleset = buildNftRuleset(config.network, identity, proxyInfo, {
       transparentPort: transPort,
+      tlsPort: tlsPlan ? 19081 : undefined,
+      blockQuic: tlsPlan?.profile.blockQuic,
       udpQueue: udpTransparent,
       ipv6: ipv6Enabled,
       tcpMss: spoofTcpMss(config) ?? undefined,
@@ -1239,6 +1716,7 @@ async function prepareManagedNetwork(
   const backendNetwork: NetworkConfig = { ...config.network, ports: backendPorts };
   const bwrapArgs = buildBwrapArgs(config, commandOverride, config.security.seccomp ? 3 : undefined, {
     proxyEnvUrl: resolvedProxy?.envUrl,
+    tlsProxyUrl: tlsProxyUrlValue,
   });
   let transProxyBin: string | null = null;
   if (transparent) {
@@ -1254,9 +1732,12 @@ async function prepareManagedNetwork(
   }
   const agentScript = fileURLToPath(new URL("./netns-agent.ts", import.meta.url));
   const agentCommand = [process.execPath, "run", agentScript, "--config", paths.netnsJson];
+  const managedUser = resolveBoxUser(config);
+  const managedOuter = Boolean(managedUser.enabled && managedUser.subuid);
+  const bwrapSpec = managedOuter ? { bin: "bwrap", args: bwrapArgs } : bwrapCommand(config, bwrapArgs);
   const agentConfig = {
-    bwrapBin: "bwrap",
-    bwrapArgs,
+    bwrapBin: bwrapSpec.bin,
+    bwrapArgs: bwrapSpec.args,
     seccompFile: config.security.seccomp ? ensureSeccompFile(name, config) : undefined,
     pidFile: forExec ? undefined : paths.pidFile,
     nftRuleset,
@@ -1281,6 +1762,10 @@ async function prepareManagedNetwork(
               gateway6: identity.gateway6,
             }
           : { backend: "pasta" },
+    tlsProxy:
+      tlsPlan && tlsProxyConfigPath
+        ? { bin: tlsPlan.helperBin, configPath: tlsProxyConfigPath, readyFile: tlsProxyReadyFile }
+        : undefined,
     transProxy:
       transparent && resolvedProxy && transProxyBin && transPort
         ? {
@@ -1325,7 +1810,10 @@ async function prepareManagedNetwork(
   if (backend === "pasta") {
     const bin = findPasta();
     if (!bin) throw new RpcError("NETWORK_BACKEND_MISSING", "Managed network mode requires pasta (install the passt package)");
-    pasta = { bin, args: buildPastaArgs(backendNetwork, identity, agentCommand, { ipv6: ipv6Enabled }) };
+    const pastaArgs = buildPastaArgs(backendNetwork, identity, agentCommand, { ipv6: ipv6Enabled });
+    pasta = managedOuter
+      ? { bin: findUnshare(), args: [...userMapUnshareArgs(managedUser), "--", bin, ...pastaArgs] }
+      : { bin, args: pastaArgs };
     spawnCommand = agentCommand;
   } else if (backend === "slirp4netns") {
     const bin = findSlirp4netns();
@@ -1337,7 +1825,9 @@ async function prepareManagedNetwork(
       /* ignore */
     }
     slirp = { bin, apiSock };
-    spawnCommand = [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
+    spawnCommand = managedOuter
+      ? [findUnshare(), ...userMapUnshareArgs(managedUser), "--net", "--", ...agentCommand]
+      : [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
   } else {
     const helper = findNetHelper();
     if (!helper) {
@@ -1389,7 +1879,9 @@ async function prepareManagedNetwork(
         names.table,
       ],
     };
-    spawnCommand = [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
+    spawnCommand = managedOuter
+      ? [findUnshare(), ...userMapUnshareArgs(managedUser), "--net", "--", ...agentCommand]
+      : [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
   }
   return {
     backend,
@@ -1402,6 +1894,7 @@ async function prepareManagedNetwork(
     pidFile: paths.pidFile,
     dnsSock: paths.dnsSock,
     proxyEnvUrl: resolvedProxy?.envUrl,
+    tlsProxyUrl: tlsProxyUrlValue,
     udpProxy,
     backendPorts,
     privHelper,
@@ -1598,6 +2091,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
         exitCode: prev.exitCode ?? code ?? (signal ? 128 : null),
         cgroup: undefined,
       });
+      repairUpperPermissions(config);
       autoLockContainer(name, config);
       void runTriggers(name, "exit", config);
     }
@@ -1673,7 +2167,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
     netPid: sup.pid,
     netAuxPid: auxChild?.pid,
     netBackend: prep.backend,
-    netProxyUrl: prep.proxyEnvUrl,
+    netProxyUrl: prep.tlsProxyUrl ?? prep.proxyEnvUrl,
     startedAt,
     command,
     cgroup,
@@ -1703,6 +2197,14 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
   const current = readRuntime(name);
   if (current.status === "running" && current.pid) {
     throw new RpcError("ALREADY_RUNNING", `Box "${name}" is already running (pid ${current.pid})`);
+  }
+  if (config.spoofing?.enabled && config.spoofing.random) {
+    const newSeed = randomBytes(16).toString("hex");
+    try {
+      config = updateBox(name, { spoofing: { ...config.spoofing, seed: newSeed } });
+    } catch {
+      config = { ...config, spoofing: { ...config.spoofing, seed: newSeed } };
+    }
   }
   if (isMicroVmConfig(config)) {
     const started = await startMicroVm(name, config, {
@@ -1750,7 +2252,10 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
     return started;
   } catch (error) {
     cleanupDesktopHost(name);
-    if (wasLocked) autoLockContainer(name, config);
+    if (wasLocked) {
+      repairUpperPermissions(config);
+      autoLockContainer(name, config);
+    }
     throw error;
   }
 }
@@ -1767,22 +2272,58 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
   const command = commandOverride ?? config.command;
   appendFileSync(p.log, `\n=== ${startedAt} start: ${command} ===\n`);
   const seccompFd = config.security.seccomp ? openSync(ensureSeccompFile(name, config), "r") : undefined;
-  const args = buildBwrapArgs(config, commandOverride, seccompFd !== undefined ? 3 : undefined);
+  let tlsProxyUrlValue: string | undefined;
+  if (browserTlsEnabled(config) && config.network.mode !== "isolated") {
+    try {
+      const tls = await startHostTlsHelper(name, config, p.log);
+      tlsProxyUrlValue = tls?.url || undefined;
+    } catch (error) {
+      if (seccompFd !== undefined) closeSync(seccompFd);
+      closeSync(logFd);
+      throw new RpcError("TLS_HELPER_FAILED", error instanceof Error ? error.message : String(error));
+    }
+  }
+  let args: string[];
+  try {
+    args = buildBwrapArgs(config, commandOverride, seccompFd !== undefined ? 3 : undefined, {
+      tlsProxyUrl: tlsProxyUrlValue,
+    });
+  } catch (error) {
+    stopHostTlsHelper(name, config);
+    if (seccompFd !== undefined) closeSync(seccompFd);
+    closeSync(logFd);
+    throw error;
+  }
+  const bwrapSpec = bwrapCommand(config, args);
   let child: ChildProcess;
   try {
-    child = spawn("bwrap", args, {
+    child = spawn(bwrapSpec.bin, bwrapSpec.args, {
       detached: true,
       stdio: ["ignore", logFd, logFd, ...(seccompFd !== undefined ? [seccompFd] : [])],
       env: { ...process.env },
     });
+  } catch (error) {
+    stopHostTlsHelper(name, config);
+    throw error;
   } finally {
     closeSync(logFd);
     if (seccompFd !== undefined) closeSync(seccompFd);
   }
-  if (!child.pid) throw new RpcError("SPAWN_FAILED", "Failed to spawn bwrap");
+  if (!child.pid) {
+    stopHostTlsHelper(name, config);
+    throw new RpcError("SPAWN_FAILED", "Failed to spawn bwrap");
+  }
   const cgroup = setupCgroup(name, child.pid, config.limits);
   children.set(name, child);
-  writeRuntime(name, { status: "running", backend: "namespace", pid: child.pid, startedAt, command, cgroup });
+  writeRuntime(name, {
+    status: "running",
+    backend: "namespace",
+    pid: child.pid,
+    netProxyUrl: tlsProxyUrlValue,
+    startedAt,
+    command,
+    cgroup,
+  });
   child.on("exit", (code, signal) => {
     children.delete(name);
     const prev = readRuntime(name);
@@ -1800,7 +2341,9 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
         exitCode: code ?? (signal ? 128 : null),
         cgroup: undefined,
       });
+      stopHostTlsHelper(name, config);
       rotateBoxLogs(name, config);
+      repairUpperPermissions(config);
       autoLockContainer(name, config);
       cleanupDesktopHost(name);
       void runTriggers(name, "exit", config);
@@ -1835,6 +2378,7 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     cleanupDesktopHost(name);
     if (config) {
       rotateBoxLogs(name, config);
+      repairUpperPermissions(config);
       autoLockContainer(name, config);
       await runTriggers(name, "stop", config);
     }
@@ -1921,9 +2465,11 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     exitCode: null,
     cgroup: undefined,
   });
+  stopHostTlsHelper(name, config);
   cleanupDesktopHost(name);
   if (config) {
     rotateBoxLogs(name, config);
+    repairUpperPermissions(config);
     autoLockContainer(name, config);
     await runTriggers(name, "stop", config);
   }
@@ -2196,18 +2742,37 @@ export async function execBox(
     if (config.network.mode === "managed") {
       return await execManagedBox(config, command, timeoutMs, env);
     }
+    const p = boxPaths(config.name, config.storagePath, config.ramDisk);
+    let tlsProxyUrlValue: string | undefined;
+    let ephemeralTls = false;
+    if (browserTlsEnabled(config) && config.network.mode !== "isolated" && !tlsHelpers.has(config.name)) {
+      const tls = await startHostTlsHelper(config.name, config, p.log);
+      tlsProxyUrlValue = tls?.url || undefined;
+      ephemeralTls = true;
+    }
     const seccompFd = config.security.seccomp ? openSync(ensureSeccompFile(config.name, config), "r") : undefined;
-    const args = buildBwrapArgs(config, command, seccompFd !== undefined ? 3 : undefined);
+    let args: string[];
+    try {
+      args = buildBwrapArgs(config, command, seccompFd !== undefined ? 3 : undefined, {
+        tlsProxyUrl: tlsProxyUrlValue,
+      });
+    } catch (error) {
+      if (ephemeralTls) stopHostTlsHelper(config.name, config);
+      if (seccompFd !== undefined) closeSync(seccompFd);
+      throw error;
+    }
+    const bwrapSpec = bwrapCommand(config, args);
     try {
       return await runCollect(
-        "bwrap",
-        args,
+        bwrapSpec.bin,
+        bwrapSpec.args,
         { ...process.env, ...env } as Record<string, string>,
         timeoutMs,
         seccompFd !== undefined ? [seccompFd] : [],
       );
     } finally {
       if (seccompFd !== undefined) closeSync(seccompFd);
+      if (ephemeralTls) stopHostTlsHelper(config.name, config);
     }
   } finally {
     if (!hadDesktop) cleanupDesktopHost(config.name);
@@ -2292,6 +2857,37 @@ export function findNamespaceEntryPid(rootPid: number): number | null {
   return findDescendantPid(rootPid);
 }
 
+async function waitForNamespaceEntryPid(rootPid: number, timeoutMs = 1500): Promise<number | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const target = findNamespaceEntryPid(rootPid);
+    if (target) {
+      try {
+        const comm = readFileSync(`/proc/${target}/comm`, "utf8").trim();
+        if (comm !== "bwrap") return target;
+      } catch {
+        /* exited */
+      }
+    }
+    try {
+      process.kill(rootPid, 0);
+    } catch {
+      return null;
+    }
+    await Bun.sleep(25);
+  }
+  return findNamespaceEntryPid(rootPid);
+}
+
+function runningBoxWorkingDir(config: BoxConfig): { wd: string; prefix: string } {
+  const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : sandboxHome(config);
+  const user = resolveBoxUser(config);
+  if (user.enabled || !existsSync(cwd)) {
+    return { wd: "/", prefix: `cd ${shellQuote(cwd)} || exit 1; ` };
+  }
+  return { wd: cwd, prefix: "" };
+}
+
 function sandboxInnerCommand(config: BoxConfig, command: string): string[] {
   const commandPart = [...launcherArgs(config), ...auditPrefix(config), "/bin/sh", "-c", command];
   if (!config.security.seccomp) return commandPart;
@@ -2305,15 +2901,15 @@ function sandboxInnerCommand(config: BoxConfig, command: string): string[] {
   ];
 }
 
-export function buildRunningBoxCommand(
+export async function buildRunningBoxCommand(
   config: BoxConfig,
   rootPid: number,
   command: string,
-): { target: number; args: string[]; env: Record<string, string> } | null {
-  const target = findNamespaceEntryPid(rootPid);
+): Promise<{ target: number; args: string[]; env: Record<string, string> } | null> {
+  const target = await waitForNamespaceEntryPid(rootPid);
   if (!target) return null;
-  const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath();
-  const inner = sandboxInnerCommand(config, command);
+  const workdir = runningBoxWorkingDir(config);
+  const inner = sandboxInnerCommand(config, `${workdir.prefix}${command}`);
   const args = [
     "-t",
     String(target),
@@ -2325,7 +2921,7 @@ export function buildRunningBoxCommand(
     ...(config.network.mode === "host" ? [] : ["-n"]),
     "-p",
     "--preserve-credentials",
-    `--wd=${cwd}`,
+    `--wd=${workdir.wd}`,
     "--",
     ...inner,
   ];
@@ -2346,7 +2942,7 @@ export async function execInRunningBox(
   if (activeIsMicroVm(config)) {
     return execInMicroVm(config.name, config, command, timeoutMs, microVmEnv(config));
   }
-  const target = findNamespaceEntryPid(rootPid);
+  const target = await waitForNamespaceEntryPid(rootPid);
   if (!target) {
     return {
       exitCode: null,
@@ -2355,8 +2951,8 @@ export async function execInRunningBox(
       timedOut: false,
     };
   }
-  const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath();
-  const inner = sandboxInnerCommand(config, command);
+  const workdir = runningBoxWorkingDir(config);
+  const inner = sandboxInnerCommand(config, `${workdir.prefix}${command}`);
   const args = [
     "-t",
     String(target),
@@ -2368,7 +2964,7 @@ export async function execInRunningBox(
     ...(config.network.mode === "host" ? [] : ["-n"]),
     "-p",
     "--preserve-credentials",
-    `--wd=${cwd}`,
+    `--wd=${workdir.wd}`,
     "--",
     ...inner,
   ];
@@ -2396,14 +2992,14 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
     const res = await spawnInMicroVm(name, config, command, microVmEnv(config));
     return { mode: "spawned", pid: res.pid, startedAt: res.startedAt };
   }
-  const target = findNamespaceEntryPid(runtime.pid);
+  const target = await waitForNamespaceEntryPid(runtime.pid);
   if (!target) throw new RpcError("NOT_RUNNING", `Box "${name}" has no live sandbox process`);
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const startedAt = new Date().toISOString();
   appendFileSync(p.log, `\n=== ${startedAt} exec: ${command} ===\n`);
-  const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath();
-  const inner = sandboxInnerCommand(config, command);
+  const workdir = runningBoxWorkingDir(config);
+  const inner = sandboxInnerCommand(config, `${workdir.prefix}${command}`);
   const args = [
     "-t",
     String(target),
@@ -2415,7 +3011,7 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
     ...(config.network.mode === "host" ? [] : ["-n"]),
     "-p",
     "--preserve-credentials",
-    `--wd=${cwd}`,
+    `--wd=${workdir.wd}`,
     "--",
     ...inner,
   ];

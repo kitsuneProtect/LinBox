@@ -93,6 +93,8 @@ static void spoof_fill_statfs(struct statfs *buf) {
     if (total_kb < 1024) return;
     unsigned long long blocks = total_kb / 4;
     buf->f_type = 0xEF53; /* EXT4_SUPER_MAGIC */
+    const char *fs_type = getenv("SANDBOX_SPOOF_FS_TYPE");
+    if (fs_type && strcmp(fs_type, "ntfs") == 0) buf->f_type = 0x5346544e; /* NTFS_SUPER_MAGIC */
     buf->f_bsize = 4096;
     buf->f_blocks = (fsblkcnt_t)blocks;
     buf->f_bfree = (fsblkcnt_t)(blocks * 38 / 100);

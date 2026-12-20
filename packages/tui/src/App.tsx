@@ -1,3 +1,6 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid";
 import { ensureDaemon, isDaemonAlive, openEventStream, openPtyStream, rpcCall, type EventStream, type PtyStream } from "@sandbox/client";
@@ -41,9 +44,15 @@ import {
   PRESET_NAMES,
   PRESET_TRAIT_COLUMNS,
   PRESETS,
+  SPOOFING_OS_PRESET_IDS,
+  SPOOFING_HARDWARE_PRESET_IDS,
+  SPOOFING_BROWSER_PROFILE_IDS,
   mergeSpoofingConfig,
   normalizeSpoofingConfig,
   resolvePresetName,
+  resolveSpoofingOsPreset,
+  resolveSpoofingHardwarePreset,
+  resolveSpoofingBrowserProfile,
 } from "@sandbox/shared";
 import { buildConnectionGraph, buildFileGraph } from "./graph";
 import { TerminalScreen, type TermSnapshot } from "./terminal";
@@ -83,10 +92,23 @@ const SPOOF_PROFILES = ["generic-desktop", "generic-laptop"] as const;
 const SPOOF_CONSISTENCY = ["strict", "best-effort"] as const;
 const SPOOF_GROUP_KEYS = [
   "cpu", "memory", "dmi", "disks", "gpu", "network", "monitors", "input",
-  "audio", "usb", "pci", "os", "sensors", "tcp", "antiVm",
+  "audio", "usb", "pci", "os", "browser", "sensors", "tcp", "antiVm",
 ] as const;
 const TRISTATE_CHOICES = ["auto", "yes", "no"] as const;
 const SPOOF_ALL_GROUPS = SPOOF_GROUP_KEYS.join(",");
+const SPOOF_OS_PRESET_CHOICES = ["auto", ...SPOOFING_OS_PRESET_IDS] as const;
+const SPOOF_HARDWARE_PRESET_CHOICES = ["auto", ...SPOOFING_HARDWARE_PRESET_IDS] as const;
+const SPOOF_BROWSER_PROFILE_CHOICES = ["auto", ...SPOOFING_BROWSER_PROFILE_IDS] as const;
+const SPOOF_BROWSER_FAIL_MODE_CHOICES = ["fail-closed", "fail-open"] as const;
+const SPOOF_OS_IDENTITY_SIGNAL_IDS = [
+  "sp_os_sysname",
+  "sp_os_release",
+  "sp_os_version",
+  "sp_os_osName",
+  "sp_os_osVersion",
+  "sp_os_osId",
+  "sp_os_desktop",
+] as const;
 
 type SpoofFieldKind = "toggle" | "text" | "number" | "choice" | "tristate";
 interface SpoofFieldSpec {
@@ -176,6 +198,7 @@ const SPOOF_FIELD_SPECS = [
   { id: "sp_pci_enabled", label: "PCI enabled", group: "pci", field: "enabled", kind: "toggle", note: "fake /sys/bus/pci/devices + /proc/bus/pci/devices" },
   // OS
   { id: "sp_os_enabled", label: "OS enabled", group: "os", field: "enabled", kind: "toggle", note: "uname, /proc/version, os-release, uptime, boot_id, TZ/LANG" },
+  { id: "sp_os_preset", label: "OS preset", group: "os", field: "preset", kind: "choice", choices: SPOOF_OS_PRESET_CHOICES, note: "auto = из seed; выбор заполняет поля ОС" },
   { id: "sp_os_sysname", label: "OS sysname", group: "os", field: "sysname", kind: "text", placeholder: "Linux" },
   { id: "sp_os_release", label: "OS release", group: "os", field: "release", kind: "text", placeholder: "auto (kernel release)" },
   { id: "sp_os_version", label: "OS version", group: "os", field: "version", kind: "text", placeholder: "auto (kernel version)" },
@@ -185,6 +208,13 @@ const SPOOF_FIELD_SPECS = [
   { id: "sp_os_timezone", label: "OS timezone", group: "os", field: "timezone", kind: "text", placeholder: "UTC" },
   { id: "sp_os_locale", label: "OS locale", group: "os", field: "locale", kind: "text", placeholder: "C.UTF-8" },
   { id: "sp_os_desktop", label: "OS desktop", group: "os", field: "desktop", kind: "text", placeholder: "GNOME" },
+  // Browser / TLS / HTTP2 / UA / JS
+  { id: "sp_browser_enabled", label: "Browser/TLS enabled", group: "browser", field: "enabled", kind: "toggle", note: "per-box TLS MITM + uTLS ClientHello (JA3/JA4) + HTTP/2 + UA/Client Hints + JS" },
+  { id: "sp_browser_profile", label: "Browser/TLS profile", group: "browser", field: "profile", kind: "choice", choices: SPOOF_BROWSER_PROFILE_CHOICES, note: "auto = совместимый с OS preset; движок один, профили — данные" },
+  { id: "sp_browser_bypass", label: "TLS bypass hosts", group: "browser", field: "bypass", kind: "text", placeholder: "pinned.example.com, *.mtls.local" },
+  { id: "sp_browser_failMode", label: "TLS fail mode", group: "browser", field: "failMode", kind: "choice", choices: SPOOF_BROWSER_FAIL_MODE_CHOICES, note: "fail-open = raw relay при ошибке upstream; fail-closed = блокировать" },
+  { id: "sp_browser_blockQuic", label: "Block QUIC", group: "browser", field: "blockQuic", kind: "toggle", note: "блокировать UDP/443 (HTTP/3) → fallback на TCP/TLS" },
+  { id: "sp_browser_jsPatch", label: "JS patch", group: "browser", field: "jsPatch", kind: "toggle", note: "navigator/screen/WebGL extension для Chromium/Helium/Firefox" },
   // Sensors
   { id: "sp_sensors_enabled", label: "Sensors enabled", group: "sensors", field: "enabled", kind: "toggle", note: "hwmon/thermal/power_supply; UPower hidden in D-Bus filter" },
   { id: "sp_sensors_battery", label: "Battery", group: "sensors", field: "battery", kind: "tristate", note: "auto = profile default" },
@@ -215,7 +245,9 @@ function spoofSpecById(id: string): SpoofFieldSpec | undefined {
 }
 
 function spoofDefaultValue(spec: SpoofFieldSpec): string | boolean {
-  if (spec.kind === "toggle") return spec.id === "sp_antiVm_diskSerial";
+  if (spec.kind === "toggle") {
+    return spec.id === "sp_antiVm_diskSerial" || spec.id === "sp_browser_blockQuic" || spec.id === "sp_browser_jsPatch";
+  }
   if (spec.kind === "choice") return spec.choices?.[0] ?? "";
   if (spec.kind === "tristate") return "auto";
   return "";
@@ -273,6 +305,8 @@ function buildSpoofingFromSignals(
   enabled: boolean,
   profile: string,
   consistency: string,
+  hardwarePreset: string,
+  random: boolean,
   seed: string,
   jsonText: string,
 ): SpoofingConfig {
@@ -280,6 +314,8 @@ function buildSpoofingFromSignals(
     enabled,
     profile: profile === "generic-laptop" ? "generic-laptop" : "generic-desktop",
     consistency: consistency === "best-effort" ? "best-effort" : "strict",
+    hardwarePreset: resolveSpoofingHardwarePreset(hardwarePreset)?.id,
+    random,
     seed: seed.trim(),
   };
   for (const g of SPOOF_GROUP_KEYS) {
@@ -305,6 +341,11 @@ function buildSpoofingFromSignals(
     } else if (spec.kind === "choice") {
       const v = String(value);
       if (v !== "" && !((spec.choices as readonly string[] | undefined)?.includes("auto") && v === "auto")) grp[spec.field] = v;
+    } else if (spec.group === "browser" && spec.field === "bypass") {
+      grp.bypass = String(value)
+        .split(/[\s,]+/)
+        .map((v) => v.trim())
+        .filter(Boolean);
     } else {
       const text = String(value).trim();
       if (text !== "") grp[spec.field] = text;
@@ -337,9 +378,10 @@ const FORM_FIELDS = [
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
-  "spoofEnabled", "spoofProfile", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
+  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
   "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
+  "userEnabled", "userName", "userHome",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
@@ -358,9 +400,10 @@ const EDIT_FIELDS = [
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
-  "spoofEnabled", "spoofProfile", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
+  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
   "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
+  "userEnabled", "userName", "userHome",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
@@ -420,6 +463,72 @@ function truncateLeft(s: string, max: number): string {
   return "…" + s.slice(-(max - 1));
 }
 
+const RUN_HISTORY_LIMIT = 50;
+
+interface RunCommandHint {
+  cmd: string;
+  desc: string;
+  kind: "history" | "hint";
+}
+
+const RUN_COMMAND_HINTS: ReadonlyArray<{ cmd: string; desc: string }> = [
+  { cmd: "helium-browser", desc: "запустить Helium (нативный sandbox, если настроено)" },
+  { cmd: "helium-browser --no-sandbox", desc: "запустить Helium без внутреннего sandbox" },
+  { cmd: "fastfetch", desc: "информация о системе" },
+  { cmd: "bash", desc: "интерактивный shell" },
+  { cmd: "sh", desc: "минимальный shell" },
+  { cmd: "ls -la", desc: "список файлов и прав" },
+  { cmd: "pwd", desc: "текущий каталог" },
+  { cmd: "id", desc: "пользователь и группы" },
+  { cmd: "cat /etc/os-release", desc: "версия ОС внутри песочницы" },
+  { cmd: "df -h", desc: "свободное место на дисках" },
+  { cmd: "ip addr", desc: "сетевые интерфейсы" },
+  { cmd: "ps aux", desc: "процессы в песочнице" },
+  { cmd: "htop", desc: "монитор процессов (если установлен)" },
+  { cmd: "python3", desc: "Python REPL" },
+  { cmd: "git status", desc: "статус git-репозитория" },
+  { cmd: "curl -sI https://example.com", desc: "проверить сетевой доступ" },
+  { cmd: "nano file.txt", desc: "редактор nano" },
+  { cmd: "vim file.txt", desc: "редактор vim" },
+];
+
+function tuiRunHistoryPath(): string {
+  const portable = process.env.SANDBOX_HOME?.trim();
+  if (portable) {
+    const expanded = portable === "~" || portable.startsWith("~/") ? path.join(os.homedir(), portable.slice(1)) : portable;
+    return path.join(path.resolve(expanded), "config", "tui-run-history.json");
+  }
+  const base = process.env.XDG_CONFIG_HOME
+    ? path.join(process.env.XDG_CONFIG_HOME, "sandbox")
+    : path.join(os.homedir(), ".config", "sandbox");
+  return path.join(base, "tui-run-history.json");
+}
+
+function loadRunHistory(): string[] {
+  try {
+    const file = tuiRunHistoryPath();
+    if (!existsSync(file)) return [];
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => v.trim())
+      .slice(0, RUN_HISTORY_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+function saveRunHistory(entries: string[]): void {
+  try {
+    const file = tuiRunHistoryPath();
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(entries.slice(0, RUN_HISTORY_LIMIT), null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    /* history persistence is best-effort */
+  }
+}
+
 const FORM_LABEL_WIDTH = 22;
 
 function formModalWidthFor(termW: number): number {
@@ -437,8 +546,8 @@ const EDIT_TOGGLES = [
   "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
-  "spoofEnabled", "spoofProfile", "spoofConsistency",
-  "privileged", "isolationBackend", "audit", "trace",
+  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency",
+  "privileged", "userEnabled", "isolationBackend", "audit", "trace",
 ] as const;
 const NEW_TOGGLES = [
   "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
@@ -447,8 +556,8 @@ const NEW_TOGGLES = [
   "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
-  "spoofEnabled", "spoofProfile", "spoofConsistency",
-  "privileged", "isolationBackend", "audit", "trace",
+  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency",
+  "privileged", "userEnabled", "isolationBackend", "audit", "trace",
 ] as const;
 
 type SpoofSubgroupId = `spoofing:${(typeof SPOOF_GROUP_KEYS)[number]}`;
@@ -459,7 +568,7 @@ type NestedGroupId =
   | SpoofSubgroupId;
 type GroupId =
   | "network" | "gui" | "protect" | "hardening" | "privacy" | "spoofing"
-  | "triggers" | "programs" | "privileged" | "isolation" | "microvm" | "audit" | "limits"
+  | "triggers" | "programs" | "privileged" | "user" | "isolation" | "microvm" | "audit" | "limits"
   | NestedGroupId;
 type GroupKey = `group:${GroupId}`;
 type AllFormField = FormField | EditField;
@@ -484,6 +593,7 @@ const SPOOF_SUBGROUP_LABELS: Record<SpoofSubgroupId, string> = {
   "spoofing:usb": "USB",
   "spoofing:pci": "PCI",
   "spoofing:os": "OS",
+  "spoofing:browser": "Browser/TLS",
   "spoofing:sensors": "Sensors",
   "spoofing:tcp": "TCP",
   "spoofing:antiVm": "AntiVM",
@@ -518,6 +628,7 @@ const GROUP_LABELS: Record<GroupId, string> = {
   triggers: "Triggers",
   programs: "Programs",
   privileged: "Privileged",
+  user: "User",
   isolation: "Isolation",
   microvm: "MicroVM",
   audit: "Audit",
@@ -542,7 +653,7 @@ const GROUP_CHILDREN = {
   "privacy:mask": ["maskSecrets", "maskPaths"],
   "privacy:fingerprint": ["antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp"],
   spoofing: [
-    "spoofEnabled", "spoofProfile", "spoofConsistency", "spoofSeed",
+    "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency", "spoofSeed",
     ...SPOOF_SUBGROUP_IDS.map((gid) => `group:${gid}` as GroupKey),
     "spoofJson",
   ],
@@ -550,6 +661,7 @@ const GROUP_CHILDREN = {
   triggers: ["triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout"],
   programs: ["programForce", "programStart", "cmdlineRules"],
   privileged: ["privileged", "privUid", "privGid"],
+  user: ["userEnabled", "userName", "userHome"],
   isolation: ["vmCpus", "vmMemory", "vmDisk", "vmKernel"],
   microvm: ["vmCpus", "vmMemory", "vmDisk", "vmKernel"],
   audit: ["audit", "trace"],
@@ -563,14 +675,14 @@ const NEW_TREE: FormNode[] = [
   "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
   "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset", "isolationBackend",
   "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy", "group:spoofing",
-  "group:triggers", "group:programs", "group:privileged", "group:limits", "group:audit",
+  "group:triggers", "group:programs", "group:privileged", "group:user", "group:limits", "group:audit",
 ];
 
 const EDIT_TREE: FormNode[] = [
   "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
   "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset", "isolationBackend",
   "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy", "group:spoofing",
-  "group:triggers", "group:programs", "group:privileged", "group:limits", "group:audit",
+  "group:triggers", "group:programs", "group:privileged", "group:user", "group:limits", "group:audit",
 ];
 
 const MICROVM_TREE_FIELDS: FormNode[] = [
@@ -598,7 +710,7 @@ function childrenFor(gid: GroupId, backend: string): FormNode[] {
       case "privacy:fingerprint":
         return ["antiFingerprint", "fpMachineId"];
       case "spoofing":
-        return ["spoofEnabled", "spoofSeed", "group:spoofing:antiVm", "group:spoofing:network"];
+        return GROUP_CHILDREN.spoofing;
       case "spoofing:antiVm":
         return ["sp_antiVm_enabled", "sp_antiVm_diskSerial"];
       case "spoofing:network":
@@ -805,6 +917,8 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   fpIp: "FP IP",
   spoofEnabled: "Spoofing",
   spoofProfile: "Spoof profile",
+  spoofHardwarePreset: "Spoof hardware preset",
+  spoofRandom: "Spoof random per start",
   spoofConsistency: "Spoof consistency",
   spoofGroups: "Spoof groups",
   spoofSeed: "Spoof seed",
@@ -821,6 +935,9 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   privileged: "Privileged mode",
   privUid: "Privileged UID",
   privGid: "Privileged GID",
+  userEnabled: "User isolation",
+  userName: "Username",
+  userHome: "Home",
   isolationBackend: "Execution mode",
   vmCpus: "VM vCPUs",
   vmMemory: "VM memory MB",
@@ -1123,6 +1240,8 @@ export function App() {
   const [fFpIp, setFFpIp] = createSignal(false);
   const [fSpoofEnabled, setFSpoofEnabled] = createSignal(false);
   const [fSpoofProfile, setFSpoofProfile] = createSignal<(typeof SPOOF_PROFILES)[number]>("generic-desktop");
+  const [fSpoofHardwarePreset, setFSpoofHardwarePreset] = createSignal("auto");
+  const [fSpoofRandom, setFSpoofRandom] = createSignal(false);
   const [fSpoofConsistency, setFSpoofConsistency] = createSignal<(typeof SPOOF_CONSISTENCY)[number]>("strict");
   const [fSpoofGroups, setFSpoofGroups] = createSignal(SPOOF_ALL_GROUPS);
   const [fSpoofSeed, setFSpoofSeed] = createSignal("");
@@ -1140,6 +1259,9 @@ export function App() {
   const [fPrivileged, setFPrivileged] = createSignal(false);
   const [fPrivUid, setFPrivUid] = createSignal("");
   const [fPrivGid, setFPrivGid] = createSignal("");
+  const [fUserEnabled, setFUserEnabled] = createSignal(true);
+  const [fUserName, setFUserName] = createSignal("sandbox");
+  const [fUserHome, setFUserHome] = createSignal("");
   const [fIsolationBackend, setFIsolationBackend] = createSignal<IsolationBackend>("namespace");
   const [fVmCpus, setFVmCpus] = createSignal("2");
   const [fVmMemory, setFVmMemory] = createSignal("1024");
@@ -1222,6 +1344,8 @@ export function App() {
   const [eFpIp, setEFpIp] = createSignal(false);
   const [eSpoofEnabled, setESpoofEnabled] = createSignal(false);
   const [eSpoofProfile, setESpoofProfile] = createSignal<(typeof SPOOF_PROFILES)[number]>("generic-desktop");
+  const [eSpoofHardwarePreset, setESpoofHardwarePreset] = createSignal("auto");
+  const [eSpoofRandom, setESpoofRandom] = createSignal(false);
   const [eSpoofConsistency, setESpoofConsistency] = createSignal<(typeof SPOOF_CONSISTENCY)[number]>("strict");
   const [eSpoofGroups, setESpoofGroups] = createSignal(SPOOF_ALL_GROUPS);
   const [eSpoofSeed, setESpoofSeed] = createSignal("");
@@ -1241,6 +1365,9 @@ export function App() {
   const [ePrivileged, setEPrivileged] = createSignal(false);
   const [ePrivUid, setEPrivUid] = createSignal("");
   const [ePrivGid, setEPrivGid] = createSignal("");
+  const [eUserEnabled, setEUserEnabled] = createSignal(false);
+  const [eUserName, setEUserName] = createSignal("sandbox");
+  const [eUserHome, setEUserHome] = createSignal("");
   const [eIsolationBackend, setEIsolationBackend] = createSignal<IsolationBackend>("namespace");
   const [eVmCpus, setEVmCpus] = createSignal("2");
   const [eVmMemory, setEVmMemory] = createSignal("1024");
@@ -1278,6 +1405,9 @@ export function App() {
 
   // run-command form
   const [runCommand, setRunCommand] = createSignal("");
+  const [runHistory, setRunHistory] = createSignal<string[]>(loadRunHistory());
+  const [runSelected, setRunSelected] = createSignal(-1);
+  const [runDraft, setRunDraft] = createSignal("");
 
   // search modal (Ctrl+F)
   const [searchMode, setSearchMode] = createSignal<"boxes" | "new" | "edit">("boxes");
@@ -1368,6 +1498,10 @@ export function App() {
       if (pick(fIsolationBackend, eIsolationBackend) === "microvm") {
         if (key === "network") return "on · MAC из seed";
         if (key === "antiVm") return "on · disk serial";
+      }
+      if (key === "os") {
+        const preset = resolveSpoofingOsPreset(String(spoofGet("sp_os_preset" as SpoofFieldId, isEdit)));
+        if (preset) return `on · ${preset.label}`;
       }
       const specs = SPOOF_FIELD_SPECS.filter((spec) => spec.group === key && spec.field !== "enabled");
       let overrides = 0;
@@ -1492,8 +1626,10 @@ export function App() {
             ? `on · antiVm ${spoofGet("sp_antiVm_enabled" as SpoofFieldId, false) ? "on" : "off"} · MAC ${spoofGet("sp_network_enabled" as SpoofFieldId, false) ? "on" : "off"}`
             : "off";
         }
+        const osPreset = resolveSpoofingOsPreset(String(spoofGet("sp_os_preset" as SpoofFieldId, false)));
+        const hwPreset = resolveSpoofingHardwarePreset(fSpoofHardwarePreset());
         return fSpoofEnabled()
-          ? `${fSpoofProfile()} · ${fSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, false))).length}`
+          ? `${fSpoofProfile()} · ${fSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, false))).length}${hwPreset ? ` · hw:${hwPreset.id}` : ""}${fSpoofRandom() ? " · random" : ""}${osPreset ? ` · os:${osPreset.id}` : ""}`
           : "off";
       case "triggers": {
         const parts = [
@@ -1522,6 +1658,9 @@ export function App() {
         return fPrivileged()
           ? `on${fPrivUid().trim() ? ` · uid ${fPrivUid().trim()}` : ""}${fPrivGid().trim() ? ` · gid ${fPrivGid().trim()}` : ""}`
           : "off";
+      case "user":
+        if (!fUserEnabled()) return "off";
+        return `${fUserName().trim() || "sandbox"} @ ${fUserHome().trim() || `/home/${fUserName().trim() || "sandbox"}`}`;
       case "isolation":
         return fIsolationBackend() === "microvm"
           ? `microvm · ${fVmCpus() || "2"} vCPU · ${fVmMemory() || "1024"} MB`
@@ -1592,8 +1731,10 @@ export function App() {
             ? `on · antiVm ${spoofGet("sp_antiVm_enabled" as SpoofFieldId, true) ? "on" : "off"} · MAC ${spoofGet("sp_network_enabled" as SpoofFieldId, true) ? "on" : "off"}`
             : "off";
         }
+        const osPreset = resolveSpoofingOsPreset(String(spoofGet("sp_os_preset" as SpoofFieldId, true)));
+        const hwPreset = resolveSpoofingHardwarePreset(eSpoofHardwarePreset());
         return eSpoofEnabled()
-          ? `${eSpoofProfile()} · ${eSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, true))).length}`
+          ? `${eSpoofProfile()} · ${eSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, true))).length}${hwPreset ? ` · hw:${hwPreset.id}` : ""}${eSpoofRandom() ? " · random" : ""}${osPreset ? ` · os:${osPreset.id}` : ""}`
           : "off";
       case "triggers": {
         const parts = [
@@ -1622,6 +1763,9 @@ export function App() {
         return ePrivileged()
           ? `on${ePrivUid().trim() ? ` · uid ${ePrivUid().trim()}` : ""}${ePrivGid().trim() ? ` · gid ${ePrivGid().trim()}` : ""}`
           : "off";
+      case "user":
+        if (!eUserEnabled()) return "off";
+        return `${eUserName().trim() || "sandbox"} @ ${eUserHome().trim() || `/home/${eUserName().trim() || "sandbox"}`}`;
       case "isolation":
         return eIsolationBackend() === "microvm"
           ? `microvm · ${eVmCpus() || "2"} vCPU · ${eVmMemory() || "1024"} MB`
@@ -1994,6 +2138,25 @@ Esc clears the selection.
     map.get(id)?.[1](value);
   }
 
+  function applyOsPresetSignals(presetId: string, isEdit: boolean): void {
+    const map = isEdit ? spoofEditSignals : spoofNewSignals;
+    const preset = resolveSpoofingOsPreset(presetId);
+    const set = (id: (typeof SPOOF_OS_IDENTITY_SIGNAL_IDS)[number], value: string) => {
+      map.get(id)?.[1](value);
+    };
+    if (!preset) {
+      for (const id of SPOOF_OS_IDENTITY_SIGNAL_IDS) set(id, "");
+      return;
+    }
+    set("sp_os_sysname", preset.sysname);
+    set("sp_os_release", preset.release);
+    set("sp_os_version", preset.version);
+    set("sp_os_osName", preset.osName);
+    set("sp_os_osVersion", preset.osVersion);
+    set("sp_os_osId", preset.osId);
+    set("sp_os_desktop", preset.desktop ?? "");
+  }
+
   function handleSpoofFieldKey(spec: SpoofFieldSpec, name: string, key: any, isEdit: boolean): boolean {
     const val = spoofGet(spec.id as SpoofFieldId, isEdit);
     if (spec.kind === "toggle") {
@@ -2020,6 +2183,7 @@ Esc clears the selection.
         const delta = name === "left" ? -1 : 1;
         const next = choices[(idx + delta + choices.length) % choices.length] ?? choices[0] ?? "";
         spoofSet(spec.id as SpoofFieldId, next, isEdit);
+        if (spec.id === "sp_os_preset") applyOsPresetSignals(next, isEdit);
         return true;
       }
       if (name === "return" || name === "enter") {
@@ -2055,6 +2219,14 @@ Esc clears the selection.
     const microvm = () => (isEdit ? eIsolationBackend() : fIsolationBackend()) === "microvm";
     const label = () => (microvm() && id === "sp_network_enabled" ? "Network MAC" : spec.label);
     const note = () => {
+      if (id === "sp_os_preset") {
+        const preset = resolveSpoofingOsPreset(String(val()));
+        return preset ? `${preset.label} · ${preset.release}` : "auto (seed-based OS)";
+      }
+      if (id === "sp_browser_profile") {
+        const p = resolveSpoofingBrowserProfile(String(val()));
+        return p ? `${p.label} · ${p.family} · ${p.platforms.join("/")}` : "auto (совместимый с OS preset профиль)";
+      }
       if (id === "sp_antiVm_enabled") return microvm() ? "disk serial + сетевой MAC" : "скрыть hypervisor bit в CPUID";
       if (id === "sp_network_enabled") return microvm() ? "MAC из seed для virtio-net (если Static MAC пуст)" : spec.note;
       return spec.note;
@@ -2284,6 +2456,8 @@ Esc clears the selection.
     setFFpIp(false);
     setFSpoofEnabled(false);
     setFSpoofProfile("generic-desktop");
+    setFSpoofHardwarePreset("auto");
+    setFSpoofRandom(false);
     setFSpoofConsistency("strict");
     setFSpoofGroups(SPOOF_ALL_GROUPS);
     setFSpoofSeed("");
@@ -2302,6 +2476,9 @@ Esc clears the selection.
     setFPrivileged(false);
     setFPrivUid("");
     setFPrivGid("");
+    setFUserEnabled(true);
+    setFUserName("sandbox");
+    setFUserHome("");
     setFIsolationBackend("namespace");
     setFVmCpus("2");
     setFVmMemory("1024");
@@ -2340,9 +2517,13 @@ Esc clears the selection.
     let connectPortsInput: number[];
     let bindPortsInput: number[];
     let triggerTimeout: number;
+    let userNameInput: string;
+    let userHomeInput: string | undefined;
     try {
       parseOptionalId(fPrivUid(), "Privileged UID");
       parseOptionalId(fPrivGid(), "Privileged GID");
+      userNameInput = parseUserNameField(fUserName());
+      userHomeInput = parseUserHomeField(fUserHome());
       parseVmInt(fVmCpus(), "VM vCPUs", 1, 64, 2);
       parseVmInt(fVmMemory(), "VM memory MB", 128, 262144, 1024);
       parseVmInt(fVmDisk(), "VM disk MB", 256, 1048576, 2048);
@@ -2364,7 +2545,16 @@ Esc clears the selection.
     let spoofingInput: SpoofingConfig | undefined;
     try {
       spoofingInput = fSpoofEnabled()
-        ? buildSpoofingFromSignals((id) => spoofGet(id, false), fSpoofEnabled(), fSpoofProfile(), fSpoofConsistency(), fSpoofSeed(), microvm ? "" : fSpoofJson())
+        ? buildSpoofingFromSignals(
+            (id) => spoofGet(id, false),
+            fSpoofEnabled(),
+            fSpoofProfile(),
+            fSpoofConsistency(),
+            fSpoofHardwarePreset(),
+            fSpoofRandom(),
+            fSpoofSeed(),
+            fSpoofJson(),
+          )
         : undefined;
     } catch (error) {
       showToast("error", error instanceof Error ? error.message : String(error));
@@ -2411,6 +2601,11 @@ Esc clears the selection.
             enabled: fPrivileged(),
             uid: fPrivUid().trim() ? Number(fPrivUid().trim()) : undefined,
             gid: fPrivGid().trim() ? Number(fPrivGid().trim()) : undefined,
+          },
+          user: {
+            enabled: fUserEnabled(),
+            name: userNameInput,
+            home: userHomeInput,
           },
           isolation: {
             backend: fIsolationBackend(),
@@ -2570,6 +2765,8 @@ Esc clears the selection.
     setEFpIp(Boolean(c.privacy.fingerprint?.ip));
     setESpoofEnabled(Boolean(c.spoofing?.enabled));
     setESpoofProfile(c.spoofing?.profile === "generic-laptop" ? "generic-laptop" : "generic-desktop");
+    setESpoofHardwarePreset(c.spoofing?.hardwarePreset ?? "auto");
+    setESpoofRandom(Boolean(c.spoofing?.random));
     setESpoofConsistency(c.spoofing?.consistency === "best-effort" ? "best-effort" : "strict");
     setESpoofSeed(c.spoofing?.seed ?? "");
     setESpoofJson("");
@@ -2588,6 +2785,9 @@ Esc clears the selection.
     setEPrivileged(Boolean(c.privileged?.enabled));
     setEPrivUid(c.privileged?.uid !== undefined ? String(c.privileged.uid) : "");
     setEPrivGid(c.privileged?.gid !== undefined ? String(c.privileged.gid) : "");
+    setEUserEnabled(Boolean(c.user?.enabled));
+    setEUserName(c.user?.name ?? "sandbox");
+    setEUserHome(c.user?.home ?? "");
     setEIsolationBackend(c.isolation?.backend === "microvm" ? "microvm" : "namespace");
     setEVmCpus(String(c.isolation?.microvm?.vcpus ?? 2));
     setEVmMemory(String(c.isolation?.microvm?.memoryMb ?? 1024));
@@ -2609,6 +2809,23 @@ Esc clears the selection.
     setEField("description");
     setEExpanded(new Set<GroupId>());
     setView("edit");
+  }
+
+  function parseUserNameField(value: string): string {
+    const v = value.trim() || "sandbox";
+    if (!/^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$/.test(v) || v === "root" || v === "nobody") {
+      throw new Error("Username: POSIX login (letters/digits/_/-), not root/nobody");
+    }
+    return v;
+  }
+
+  function parseUserHomeField(value: string): string | undefined {
+    const v = value.trim();
+    if (!v) return undefined;
+    if (!v.startsWith("/home/") || v === "/home/" || v.split("/").includes("..")) {
+      throw new Error("Home: path under /home/<dir> without ..");
+    }
+    return v;
   }
 
   function parseOptionalId(value: string, label: string): number | undefined {
@@ -2843,6 +3060,8 @@ Esc clears the selection.
     try {
       const privUid = parseOptionalId(ePrivUid(), "Privileged UID");
       const privGid = parseOptionalId(ePrivGid(), "Privileged GID");
+      const userNameInput = parseUserNameField(eUserName());
+      const userHomeInput = parseUserHomeField(eUserHome());
       const vmCpus = parseVmInt(eVmCpus(), "VM vCPUs", 1, 64, 2);
       const vmMemory = parseVmInt(eVmMemory(), "VM memory MB", 128, 262144, 1024);
       const vmDisk = parseVmInt(eVmDisk(), "VM disk MB", 256, 1048576, 2048);
@@ -2858,7 +3077,14 @@ Esc clears the selection.
       });
       const microvm = eIsolationBackend() === "microvm";
       const spoofingInput = buildSpoofingFromSignals(
-        (id) => spoofGet(id, true), eSpoofEnabled(), eSpoofProfile(), eSpoofConsistency(), eSpoofSeed(), microvm ? "" : eSpoofJson(),
+        (id) => spoofGet(id, true),
+        eSpoofEnabled(),
+        eSpoofProfile(),
+        eSpoofConsistency(),
+        eSpoofHardwarePreset(),
+        eSpoofRandom(),
+        eSpoofSeed(),
+        eSpoofJson(),
       );
       const gui: GuiConfig = {
         ...box.config.gui,
@@ -2960,6 +3186,7 @@ Esc clears the selection.
           commandLine: parseCmdlineRulesField(eCmdlineRules()),
         },
         privileged: { enabled: ePrivileged(), uid: privUid, gid: privGid },
+        user: { enabled: eUserEnabled(), name: userNameInput, home: userHomeInput },
         isolation: {
           backend: eIsolationBackend(),
           microvm: {
@@ -3026,6 +3253,45 @@ Esc clears the selection.
     } finally {
       setBusy(false);
     }
+  }
+
+  function recordRunHistory(command: string) {
+    const cmd = command.trim();
+    if (!cmd) return;
+    const next = [cmd, ...runHistory().filter((c) => c !== cmd)].slice(0, RUN_HISTORY_LIMIT);
+    setRunHistory(next);
+    saveRunHistory(next);
+  }
+
+  function openRunCommand() {
+    setRunCommand("");
+    setRunSelected(-1);
+    setRunDraft("");
+    setView("run");
+  }
+
+  function selectRunCandidate(index: number) {
+    const cands = runCandidates();
+    if (index < 0 || index >= cands.length) {
+      setRunSelected(-1);
+      setRunCommand(runDraft());
+      return;
+    }
+    if (runSelected() < 0) setRunDraft(runCommand());
+    setRunSelected(index);
+    setRunCommand(cands[index].cmd);
+  }
+
+  function completeRunCandidate() {
+    const cands = runCandidates();
+    if (cands.length === 0) return;
+    if (runSelected() < 0) {
+      selectRunCandidate(0);
+      return;
+    }
+    const next = (runSelected() + 1) % cands.length;
+    setRunSelected(next);
+    setRunCommand(cands[next].cmd);
   }
 
   async function runSelectedCommand(command: string) {
@@ -3583,6 +3849,10 @@ Esc clears the selection.
         return { get: fPrivUid, set: setFPrivUid };
       case "privGid":
         return { get: fPrivGid, set: setFPrivGid };
+      case "userName":
+        return { get: fUserName, set: setFUserName };
+      case "userHome":
+        return { get: fUserHome, set: setFUserHome };
       case "vmCpus":
         return { get: fVmCpus, set: setFVmCpus };
       case "vmMemory":
@@ -3704,6 +3974,10 @@ Esc clears the selection.
         return { get: ePrivUid, set: setEPrivUid };
       case "privGid":
         return { get: ePrivGid, set: setEPrivGid };
+      case "userName":
+        return { get: eUserName, set: setEUserName };
+      case "userHome":
+        return { get: eUserHome, set: setEUserHome };
       case "vmCpus":
         return { get: eVmCpus, set: setEVmCpus };
       case "vmMemory":
@@ -3800,6 +4074,8 @@ Esc clears the selection.
       const tf = currentEditTextField();
       if (tf) tf.set(tf.get() + text);
     } else if (view() === "run") {
+      setRunSelected(-1);
+      setRunDraft("");
       setRunCommand(runCommand() + text);
     }
   });
@@ -4145,6 +4421,9 @@ Esc clears the selection.
           case "privileged":
             setEPrivileged(!ePrivileged());
             return;
+          case "userEnabled":
+            setEUserEnabled(!eUserEnabled());
+            return;
           case "isolationBackend": {
             const idx = ISOLATION_BACKENDS.indexOf(eIsolationBackend());
             const delta = name === "left" ? -1 : 1;
@@ -4279,6 +4558,18 @@ Esc clears the selection.
             setESpoofProfile(SPOOF_PROFILES[(idx + delta + SPOOF_PROFILES.length) % SPOOF_PROFILES.length]);
             return;
           }
+          case "spoofHardwarePreset": {
+            const idx = (SPOOF_HARDWARE_PRESET_CHOICES as readonly string[]).indexOf(eSpoofHardwarePreset());
+            const delta = name === "left" ? -1 : 1;
+            const next = SPOOF_HARDWARE_PRESET_CHOICES[(idx + delta + SPOOF_HARDWARE_PRESET_CHOICES.length) % SPOOF_HARDWARE_PRESET_CHOICES.length];
+            setESpoofHardwarePreset(next);
+            const hp = resolveSpoofingHardwarePreset(next);
+            if (hp) setESpoofProfile(hp.profile);
+            return;
+          }
+          case "spoofRandom":
+            setESpoofRandom(!eSpoofRandom());
+            return;
           case "spoofConsistency": {
             const idx = SPOOF_CONSISTENCY.indexOf(eSpoofConsistency());
             const delta = name === "left" ? -1 : 1;
@@ -4449,6 +4740,9 @@ Esc clears the selection.
           case "privileged":
             setFPrivileged(!fPrivileged());
             return;
+          case "userEnabled":
+            setFUserEnabled(!fUserEnabled());
+            return;
           case "isolationBackend": {
             const idx = ISOLATION_BACKENDS.indexOf(fIsolationBackend());
             const delta = name === "left" ? -1 : 1;
@@ -4583,6 +4877,18 @@ Esc clears the selection.
             setFSpoofProfile(SPOOF_PROFILES[(idx + delta + SPOOF_PROFILES.length) % SPOOF_PROFILES.length]);
             return;
           }
+          case "spoofHardwarePreset": {
+            const idx = (SPOOF_HARDWARE_PRESET_CHOICES as readonly string[]).indexOf(fSpoofHardwarePreset());
+            const delta = name === "left" ? -1 : 1;
+            const next = SPOOF_HARDWARE_PRESET_CHOICES[(idx + delta + SPOOF_HARDWARE_PRESET_CHOICES.length) % SPOOF_HARDWARE_PRESET_CHOICES.length];
+            setFSpoofHardwarePreset(next);
+            const hp = resolveSpoofingHardwarePreset(next);
+            if (hp) setFSpoofProfile(hp.profile);
+            return;
+          }
+          case "spoofRandom":
+            setFSpoofRandom(!fSpoofRandom());
+            return;
           case "spoofConsistency": {
             const idx = SPOOF_CONSISTENCY.indexOf(fSpoofConsistency());
             const delta = name === "left" ? -1 : 1;
@@ -4680,16 +4986,43 @@ Esc clears the selection.
     }
 
     if (view() === "run") {
+      if (name === "up") {
+        const cands = runCandidates();
+        if (cands.length > 0) {
+          const cur = runSelected();
+          selectRunCandidate(cur < 0 ? 0 : Math.min(cands.length - 1, cur + 1));
+        }
+        return;
+      }
+      if (name === "down") {
+        const cur = runSelected();
+        if (cur > 0) selectRunCandidate(cur - 1);
+        else if (cur === 0) selectRunCandidate(-1);
+        return;
+      }
+      if (name === "tab") {
+        completeRunCandidate();
+        return;
+      }
       if (name === "backspace") {
+        setRunSelected(-1);
+        setRunDraft("");
         setRunCommand(runCommand().slice(0, -1));
         return;
       }
       if (name === "return" || name === "enter") {
         const cmd = runCommand().trim();
-        if (cmd) void runSelectedCommand(cmd);
+        if (cmd) {
+          recordRunHistory(cmd);
+          setRunSelected(-1);
+          setRunDraft("");
+          void runSelectedCommand(cmd);
+        }
         return;
       }
       if (!key.ctrl && !key.meta && (name === "space" || name === " " || key.sequence === " " || (key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32))) {
+        setRunSelected(-1);
+        setRunDraft("");
         setRunCommand(runCommand() + (name === "space" || name === " " || key.sequence === " " ? " " : key.sequence));
       }
       return;
@@ -4786,9 +5119,7 @@ Esc clears the selection.
       return;
     }
     if (name === "c") {
-      const box = selectedBox();
-      setRunCommand(box?.config.command ?? "");
-      setView("run");
+      openRunCommand();
       return;
     }
     if (name === "l") {
@@ -4836,6 +5167,21 @@ Esc clears the selection.
 
   const termWidth = () => dimensions().width;
   const termHeight = () => dimensions().height;
+  const runModalWidth = () => Math.max(56, Math.min(96, termWidth() - 4));
+  const runCandidates = createMemo<RunCommandHint[]>(() => {
+    const q = runCommand().trim().toLowerCase();
+    const history: RunCommandHint[] = runHistory().map((cmd) => ({ cmd, desc: "recent command", kind: "history" as const }));
+    const hints: RunCommandHint[] = RUN_COMMAND_HINTS.filter((h) => !history.some((x) => x.cmd === h.cmd)).map(
+      (h) => ({ cmd: h.cmd, desc: h.desc, kind: "hint" as const }),
+    );
+    const all = [...history, ...hints];
+    if (!q) return all;
+    return all.filter((c) => c.cmd.toLowerCase().includes(q) || c.desc.toLowerCase().includes(q));
+  });
+  const runVisibleCandidates = createMemo(() =>
+    runCandidates().slice(0, Math.max(3, Math.min(8, termHeight() - 15))),
+  );
+  const runModalTop = () => Math.max(2, Math.floor((termHeight() - (8 + runVisibleCandidates().length)) / 2));
   const formModalWidth = () => formModalWidthFor(termWidth());
   const formInnerWidth = () => formInnerWidthFor(termWidth());
   const presetComparisonLines = () => {
@@ -5096,6 +5442,8 @@ Esc clears the selection.
       case "fpIp": return b(pick(fFpIp, eFpIp));
       case "spoofEnabled": return b(pick(fSpoofEnabled, eSpoofEnabled));
       case "spoofProfile": return pick(fSpoofProfile, eSpoofProfile);
+      case "spoofHardwarePreset": return pick(fSpoofHardwarePreset, eSpoofHardwarePreset);
+      case "spoofRandom": return b(pick(fSpoofRandom, eSpoofRandom));
       case "spoofConsistency": return pick(fSpoofConsistency, eSpoofConsistency);
       case "spoofGroups": return pick(fSpoofGroups, eSpoofGroups);
       case "spoofSeed": return pick(fSpoofSeed, eSpoofSeed);
@@ -5112,6 +5460,9 @@ Esc clears the selection.
       case "privileged": return b(pick(fPrivileged, ePrivileged));
       case "privUid": return pick(fPrivUid, ePrivUid);
       case "privGid": return pick(fPrivGid, ePrivGid);
+      case "userEnabled": return b(pick(fUserEnabled, eUserEnabled));
+      case "userName": return pick(fUserName, eUserName);
+      case "userHome": return pick(fUserHome, eUserHome);
       case "isolationBackend": return pick(fIsolationBackend, eIsolationBackend);
       case "vmCpus": return pick(fVmCpus, eVmCpus);
       case "vmMemory": return pick(fVmMemory, eVmMemory);
@@ -5371,7 +5722,7 @@ Esc clears the selection.
       case "antiFingerprint":
         return <ToggleRow indent={indent} label="Anti-fingerprint" focused={field() === "antiFingerprint"} compat={newCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={fAntiFingerprint()} note={fIsolationBackend() === "microvm" ? "machine-id гостя (детерминирован)" : "machine-id · passwd · MAC/IP"} />;
       case "spoofEnabled":
-        return <ToggleRow indent={indent} label="Spoofing" focused={field() === "spoofEnabled"} compat={newCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={fSpoofEnabled()} note={fIsolationBackend() === "microvm" ? "microVM: anti-VM disk serial + MAC из seed" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
+        return <ToggleRow indent={indent} label="Spoofing" focused={field() === "spoofEnabled"} compat={newCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={fSpoofEnabled()} note={fIsolationBackend() === "microvm" ? "microVM: DMI/CPU/RAM/OS/antiVM в госте (без GUI)" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
       case "spoofProfile":
         return (
           <ChoiceRow
@@ -5380,6 +5731,29 @@ Esc clears the selection.
             value={fSpoofProfile()}
             focused={field() === "spoofProfile"} compat={newCompat("spoofProfile")} innerWidth={formInnerWidth()}
             note={fSpoofProfile() === "generic-laptop" ? "laptop + battery" : "desktop, no battery"}
+          />
+        );
+      case "spoofHardwarePreset":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Hardware preset"
+            value={fSpoofHardwarePreset()}
+            focused={field() === "spoofHardwarePreset"} compat={newCompat("spoofHardwarePreset")} innerWidth={formInnerWidth()}
+            note={(() => {
+              const hp = resolveSpoofingHardwarePreset(fSpoofHardwarePreset());
+              return hp ? truncate(`${hp.label} · ${hp.description}`, 44) : "auto (seed-based)";
+            })()}
+          />
+        );
+      case "spoofRandom":
+        return (
+          <ToggleRow
+            indent={indent}
+            label="Random per start"
+            focused={field() === "spoofRandom"} compat={newCompat("spoofRandom")} innerWidth={formInnerWidth()}
+            on={fSpoofRandom()}
+            note="new seed/hardware each restart"
           />
         );
       case "spoofConsistency":
@@ -5420,6 +5794,12 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="UID" value={fPrivUid()} focused={field() === "privUid"} compat={newCompat("privUid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox uid)" />;
       case "privGid":
         return <FormTextRow indent={indent} label="GID" value={fPrivGid()} focused={field() === "privGid"} compat={newCompat("privGid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox gid)" />;
+      case "userEnabled":
+        return <ToggleRow indent={indent} label="User isolation" focused={field() === "userEnabled"} compat={newCompat("userEnabled")} innerWidth={formInnerWidth()} on={fUserEnabled()} note="run as separate user + clean home (subuid host UID)" />;
+      case "userName":
+        return <FormTextRow indent={indent} label="Username" value={fUserName()} focused={field() === "userName"} compat={newCompat("userName")} innerWidth={formInnerWidth()} placeholder="sandbox" />;
+      case "userHome":
+        return <FormTextRow indent={indent} label="Home" value={fUserHome()} focused={field() === "userHome"} compat={newCompat("userHome")} innerWidth={formInnerWidth()} placeholder={`/home/${fUserName().trim() || "sandbox"}`} />;
       case "isolationBackend":
         return (
           <ChoiceRow
@@ -5721,7 +6101,7 @@ Esc clears the selection.
       case "antiFingerprint":
         return <ToggleRow indent={indent} label="Anti-fingerprint" focused={eField() === "antiFingerprint"} compat={editCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={eAntiFingerprint()} note={eIsolationBackend() === "microvm" ? "machine-id гостя (детерминирован)" : "machine-id · passwd · MAC/IP"} />;
       case "spoofEnabled":
-        return <ToggleRow indent={indent} label="Spoofing" focused={eField() === "spoofEnabled"} compat={editCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={eSpoofEnabled()} note={eIsolationBackend() === "microvm" ? "microVM: anti-VM disk serial + MAC из seed" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
+        return <ToggleRow indent={indent} label="Spoofing" focused={eField() === "spoofEnabled"} compat={editCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={eSpoofEnabled()} note={eIsolationBackend() === "microvm" ? "microVM: DMI/CPU/RAM/OS/antiVM в госте (без GUI)" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
       case "spoofProfile":
         return (
           <ChoiceRow
@@ -5730,6 +6110,29 @@ Esc clears the selection.
             value={eSpoofProfile()}
             focused={eField() === "spoofProfile"} compat={editCompat("spoofProfile")} innerWidth={formInnerWidth()}
             note={eSpoofProfile() === "generic-laptop" ? "laptop + battery" : "desktop, no battery"}
+          />
+        );
+      case "spoofHardwarePreset":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Hardware preset"
+            value={eSpoofHardwarePreset()}
+            focused={eField() === "spoofHardwarePreset"} compat={editCompat("spoofHardwarePreset")} innerWidth={formInnerWidth()}
+            note={(() => {
+              const hp = resolveSpoofingHardwarePreset(eSpoofHardwarePreset());
+              return hp ? truncate(`${hp.label} · ${hp.description}`, 44) : "auto (seed-based)";
+            })()}
+          />
+        );
+      case "spoofRandom":
+        return (
+          <ToggleRow
+            indent={indent}
+            label="Random per start"
+            focused={eField() === "spoofRandom"} compat={editCompat("spoofRandom")} innerWidth={formInnerWidth()}
+            on={eSpoofRandom()}
+            note="new seed/hardware each restart"
           />
         );
       case "spoofConsistency":
@@ -5770,6 +6173,12 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="UID" value={ePrivUid()} focused={eField() === "privUid"} compat={editCompat("privUid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox uid)" />;
       case "privGid":
         return <FormTextRow indent={indent} label="GID" value={ePrivGid()} focused={eField() === "privGid"} compat={editCompat("privGid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox gid)" />;
+      case "userEnabled":
+        return <ToggleRow indent={indent} label="User isolation" focused={eField() === "userEnabled"} compat={editCompat("userEnabled")} innerWidth={formInnerWidth()} on={eUserEnabled()} note="run as separate user + clean home (subuid host UID)" />;
+      case "userName":
+        return <FormTextRow indent={indent} label="Username" value={eUserName()} focused={eField() === "userName"} compat={editCompat("userName")} innerWidth={formInnerWidth()} placeholder="sandbox" />;
+      case "userHome":
+        return <FormTextRow indent={indent} label="Home" value={eUserHome()} focused={eField() === "userHome"} compat={editCompat("userHome")} innerWidth={formInnerWidth()} placeholder={`/home/${eUserName().trim() || "sandbox"}`} />;
       case "isolationBackend":
         return (
           <ChoiceRow
@@ -6203,6 +6612,14 @@ Esc clears the selection.
                       <text fg={theme.text}>{truncate(box().config.hostname ?? box().config.name, 28)}</text>
                     </box>
                     <box flexDirection="row" gap={2}>
+                      <text fg={theme.dim}>user</text>
+                      <text fg={box().config.user?.enabled ? theme.text : theme.dim}>
+                        {box().config.user?.enabled
+                          ? truncate(`${box().config.user.name} @ ${box().config.user.home ?? `/home/${box().config.user.name}`}`, 40)
+                          : "host user"}
+                      </text>
+                    </box>
+                    <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>proxy</text>
                       <text fg={box().config.network.proxy ? theme.text : theme.dim}>
                         {box().config.network.proxy
@@ -6212,7 +6629,14 @@ Esc clears the selection.
                     </box>
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>overlay</text>
-                      <text fg={theme.muted}>{truncate(box().config.filesystem.overlayPaths.join(", "), 52)}</text>
+                      <text fg={theme.muted}>
+                        {truncate(
+                          box().config.user?.enabled
+                            ? box().config.user.home ?? `/home/${box().config.user.name}`
+                            : box().config.filesystem.overlayPaths.join(", "),
+                          52,
+                        )}
+                      </text>
                     </box>
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.dim}>gui</text>
@@ -6758,9 +7182,9 @@ Esc clears the selection.
       <Show when={view() === "run"}>
         <box
           position="absolute"
-          left={Math.max(2, Math.floor((termWidth() - 72) / 2))}
-          top={Math.max(2, Math.floor(termHeight() / 2) - 4)}
-          width={72}
+          left={Math.max(2, Math.floor((termWidth() - runModalWidth()) / 2))}
+          top={runModalTop()}
+          width={runModalWidth()}
           flexDirection="column"
           border
           borderStyle="rounded"
@@ -6775,14 +7199,34 @@ Esc clears the selection.
           gap={1}
         >
           <text fg={theme.muted}>
-            {selectedBox() ? `Box: ${selectedBox()?.config.name ?? ""}` : "No sandbox selected"}
+            {truncate(
+              `${selectedBox() ? `Box: ${selectedBox()?.config.name ?? ""}` : "No sandbox selected"} · Enter run · Tab complete · ↑↓ history/hints · Esc cancel`,
+              Math.max(20, runModalWidth() - 6),
+            )}
           </text>
           <box flexDirection="row" gap={1}>
             <text fg={theme.accent}>$</text>
             <text fg={theme.text}>{runCommand()}</text>
             <text fg={theme.accent}>▌</text>
           </box>
-          <text fg={theme.dim}>Enter run · Esc cancel</text>
+          <Show
+            when={runVisibleCandidates().length > 0}
+            fallback={<text fg={theme.dim}>Нет совпадений · Enter — выполнить введённую команду</text>}
+          >
+            <box flexDirection="column" gap={0}>
+              <For each={runVisibleCandidates()}>
+                {(cand, i) => (
+                  <box flexDirection="row" gap={1}>
+                    <text fg={i() === runSelected() ? theme.accent : theme.dim}>{i() === runSelected() ? "▸" : " "}</text>
+                    <text fg={i() === runSelected() ? theme.accent : cand.kind === "history" ? theme.text : theme.muted}>
+                      {truncate(cand.cmd, Math.max(16, runModalWidth() - 38))}
+                    </text>
+                    <text fg={theme.dim}>{truncate(cand.desc, 28)}</text>
+                  </box>
+                )}
+              </For>
+            </box>
+          </Show>
         </box>
       </Show>
 

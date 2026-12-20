@@ -1,10 +1,11 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync, statSync, unlinkSync, chmodSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { AudioPolicy, BoxConfig, ClipboardPolicy } from "@sandbox/shared";
 import { boxPaths } from "./paths";
 import { RpcError } from "./store";
+import { resolveBoxUser } from "./user";
 import { spoofWaylandArgs, spoofingForcesNestedWayland, spoofingSuppressesX11 } from "./spoofing";
 
 export interface DesktopHost {
@@ -270,38 +271,61 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
         const insidePath = path.join(insideRuntimeDir, displayName);
         const logPath = path.join(dir, "wayland-comp.log");
         const wlSpoofArgs = spoofWaylandArgs(config);
-        const useProxy = Boolean(wlSpoofArgs && wlSpoofArgs.length > 0);
         const internalPath = path.join(dir, "wayland-internal.sock");
-        const compSocket = useProxy ? internalPath : sourcePath;
+        /* Always front the nested compositor with the stable wlproxy socket: the
+         * sandbox bind-mounts this socket file, and the compositor is restarted
+         * after its host window is closed (unlinking the upstream socket). */
+        const compSocket = internalPath;
         try {
           unlinkSync(internalPath);
         } catch {
           /* ignore */
         }
-        const logFd = openSync(logPath, "a");
-        let child: ChildProcess;
-        try {
-          child = spawn(
-            bin,
-            [
-              "--socket",
-              compSocket,
-              "--width",
-              String(config.spoofing?.enabled && config.spoofing.monitors.enabled ? config.spoofing.monitors.width ?? 1024 : 1024),
-              "--height",
-              String(config.spoofing?.enabled && config.spoofing.monitors.enabled ? config.spoofing.monitors.height ?? 720 : 720),
-              "--clipboard",
-              clipboard === "none" ? "none" : "private",
-              ...(wlSpoofArgs ?? []),
-            ],
-            {
-              env: { ...process.env, WLR_BACKENDS: "wayland" },
-              stdio: ["ignore", logFd, logFd],
-            },
-          );
-        } finally {
-          closeSync(logFd);
-        }
+        const compArgs = [
+          "--socket",
+          compSocket,
+          "--width",
+          String(config.spoofing?.enabled && config.spoofing.monitors.enabled ? config.spoofing.monitors.width ?? 1024 : 1024),
+          "--height",
+          String(config.spoofing?.enabled && config.spoofing.monitors.enabled ? config.spoofing.monitors.height ?? 720 : 720),
+          "--clipboard",
+          clipboard === "none" ? "none" : "private",
+          ...(wlSpoofArgs ?? []),
+        ];
+        const compEnv = {
+          // Create the host-visible nested output only when a GUI Wayland client connects,
+          // so CLI probes (fastfetch) and other CLI commands do not flash a blank window.
+          ...process.env,
+          WLR_BACKENDS: "wayland",
+          WLR_WL_OUTPUTS: "0",
+        };
+        const spawnCompositor = (): ChildProcess => {
+          const logFd = openSync(logPath, "a");
+          try {
+            return spawn(bin, compArgs, { env: compEnv, stdio: ["ignore", logFd, logFd] });
+          } finally {
+            closeSync(logFd);
+          }
+        };
+        const watchCompositor = (proc: ChildProcess) => {
+          proc.on("exit", () => {
+            if (activeHosts.get(name) !== desktop) return;
+            const timer = setTimeout(() => {
+              if (activeHosts.get(name) !== desktop) return;
+              const next = spawnCompositor();
+              if (!next.pid) return;
+              pids.push(next.pid);
+              if (desktop.wayland) desktop.wayland.pid = next.pid;
+              watchCompositor(next);
+            }, 150);
+            try {
+              (timer as unknown as { unref?: () => void }).unref?.();
+            } catch {
+              /* ignore */
+            }
+          });
+        };
+        const child = spawnCompositor();
         if (!child.pid) {
           throw new RpcError("DESKTOP_START_FAILED", "Failed to spawn nested Wayland compositor");
         }
@@ -314,7 +338,8 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
             `Nested Wayland compositor failed to start${tail ? `: ${tail}` : ""}`,
           );
         }
-        if (useProxy) {
+        watchCompositor(child);
+        {
           const proxyBin = ensureWlProxyBin();
           if (!proxyBin) {
             throw new RpcError("DESKTOP_START_FAILED", "Failed to build Wayland output proxy (gcc is required)");
@@ -356,6 +381,11 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
             );
           }
         }
+        try {
+          chmodSync(sourcePath, 0o666);
+        } catch {
+          /* ignore */
+        }
         desktop.wayland = {
           nested: true,
           displayName,
@@ -363,6 +393,56 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
           insidePath,
           pid: child.pid,
         };
+      } else if (resolveBoxUser(config).enabled) {
+        const proxyBin = ensureWlProxyBin();
+        if (proxyBin) {
+          const sourcePath = path.join(dir, "wayland.sock");
+          try {
+            unlinkSync(sourcePath);
+          } catch {
+            /* ignore */
+          }
+          const insideRuntimeDir = host.runtimeDir || `/tmp/sandbox-runtime-${process.getuid?.() ?? 0}`;
+          const insidePath = path.join(insideRuntimeDir, host.wayland.name);
+          const proxyLog = path.join(dir, "wlproxy.log");
+          const proxyFd = openSync(proxyLog, "a");
+          let proxy: ChildProcess;
+          try {
+            proxy = spawn(proxyBin, ["--listen", sourcePath, "--upstream", host.wayland.path], {
+              stdio: ["ignore", proxyFd, proxyFd],
+            });
+          } finally {
+            closeSync(proxyFd);
+          }
+          if (!proxy.pid) {
+            throw new RpcError("DESKTOP_START_FAILED", "Failed to spawn Wayland socket proxy");
+          }
+          pids.push(proxy.pid);
+          const proxyOk = await waitForSocket(sourcePath, 3000, proxy);
+          if (!proxyOk) {
+            const tail = tailFile(proxyLog);
+            throw new RpcError("DESKTOP_START_FAILED", `Wayland socket proxy failed to start${tail ? `: ${tail}` : ""}`);
+          }
+          try {
+            chmodSync(sourcePath, 0o666);
+          } catch {
+            /* ignore */
+          }
+          desktop.wayland = {
+            nested: true,
+            displayName: host.wayland.name,
+            sourcePath,
+            insidePath,
+            pid: proxy.pid,
+          };
+        } else {
+          desktop.wayland = {
+            nested: false,
+            displayName: host.wayland.name,
+            sourcePath: host.wayland.path,
+            insidePath: host.wayland.path,
+          };
+        }
       } else {
         desktop.wayland = {
           nested: false,
@@ -414,6 +494,11 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
         if (!ok) {
           const tail = tailFile(logPath);
           throw new RpcError("DESKTOP_START_FAILED", `D-Bus proxy failed to start${tail ? `: ${tail}` : ""}`);
+        }
+        try {
+          chmodSync(sourcePath, 0o666);
+        } catch {
+          /* ignore */
         }
         desktop.dbus = {
           filtered: true,

@@ -47,6 +47,7 @@ static char g_serial[128] = "";
 static int g_width = 0, g_height = 0, g_refresh_mhz = 0;
 static int g_scale = 1;
 static int g_phys_w = 0, g_phys_h = 0;
+static int g_spoof = 0;
 
 static void die(const char *m) { perror(m); exit(2); }
 
@@ -229,6 +230,9 @@ static int rewrite_server_message(ObjInfo *objs, int *n, const unsigned char *ms
   if (msize > size || msize < 8) return 0;
   ObjInfo *target = obj_find(objs, n, obj);
   if (!target || !target->is_output) return 0;
+  /* Without spoofing arguments the proxy is a transparent relay (used to keep
+   * the sandbox-facing Wayland socket stable across compositor restarts). */
+  if (!g_spoof) return 0;
   const unsigned char *p = msg + 8;
   size_t plen = msize - 8;
   if (opcode == 0 && plen >= 20) {
@@ -296,15 +300,27 @@ static int rewrite_server_message(ObjInfo *objs, int *n, const unsigned char *ms
   return 0;
 }
 
-static void relay(int client_fd, const char *upstream_path) {
-  int up = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (up < 0) _exit(1);
+static int connect_upstream(const char *upstream_path) {
   struct sockaddr_un sa;
   memset(&sa, 0, sizeof(sa));
   sa.sun_family = AF_UNIX;
-  if (strlen(upstream_path) >= sizeof(sa.sun_path)) _exit(1);
+  if (strlen(upstream_path) >= sizeof(sa.sun_path)) return -1;
   strcpy(sa.sun_path, upstream_path);
-  if (connect(up, (struct sockaddr *)&sa, sizeof(sa)) != 0) _exit(1);
+  for (int attempt = 0; attempt < 40; attempt++) {
+    int up = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (up >= 0) {
+      if (connect(up, (struct sockaddr *)&sa, sizeof(sa)) == 0) return up;
+      close(up);
+    }
+    /* The nested compositor may be restarting after its host window was closed. */
+    if (attempt < 39) usleep(50000);
+  }
+  return -1;
+}
+
+static void relay(int client_fd, const char *upstream_path) {
+  int up = connect_upstream(upstream_path);
+  if (up < 0) _exit(1);
 
   Buf c2s = {0}, s2c = {0};
   FdList c2s_fds = {0}, s2c_fds = {0};
@@ -398,6 +414,14 @@ int main(int argc, char **argv) {
   g_scale = parse_int(argc, argv, "--scale", 1);
   g_phys_w = parse_int(argc, argv, "--phys-width", 0);
   g_phys_h = parse_int(argc, argv, "--phys-height", 0);
+  for (int i = 1; i + 1 < argc; i++) {
+    if (!strcmp(argv[i], "--make") || !strcmp(argv[i], "--model") || !strcmp(argv[i], "--serial") ||
+        !strcmp(argv[i], "--width") || !strcmp(argv[i], "--height") || !strcmp(argv[i], "--refresh") ||
+        !strcmp(argv[i], "--scale") || !strcmp(argv[i], "--phys-width") || !strcmp(argv[i], "--phys-height")) {
+      g_spoof = 1;
+      break;
+    }
+  }
   if (!listen_path[0] || !upstream_path[0]) {
     fprintf(stderr, "usage: sandbox-wlproxy --listen PATH --upstream PATH [--make M --model M --serial S --width W --height H --refresh HZ --scale S --phys-width MM --phys-height MM]\n");
     return 2;

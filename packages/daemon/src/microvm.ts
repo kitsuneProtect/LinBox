@@ -31,7 +31,8 @@ import { killCgroup, removeCgroup, setupCgroup } from "./cgroup";
 import { runTriggers } from "./triggers";
 import { autoLockContainer } from "./container";
 import { cleanupDesktopHost } from "./desktop";
-import { buildSpoofModel } from "./spoofing";
+import { ensureAuditLib } from "./auditlib";
+import { buildSpoofModel, ensureSpoofingTree, spoofTcpSysctls, spoofingMaskPaths } from "./spoofing";
 
 const VM_AGENT_SRC = fileURLToPath(new URL("../native/sandbox-vm-init.c", import.meta.url));
 const VM_AGENT_BIN = fileURLToPath(new URL("../bin/sandbox-vm-init", import.meta.url));
@@ -381,9 +382,10 @@ function collectVmModules(modulesDir: string | null): Array<{ name: string; file
 
 function ensureInitramfs(kernel: string, modulesDir: string | null): string {
   const agent = ensureVmAgentBin();
+  const shim = ensureAuditLib();
   const modules = collectVmModules(modulesDir);
   const hash = createHash("sha256");
-  hash.update("sandbox-vm-initramfs-v1\0");
+  hash.update("sandbox-vm-initramfs-v2\0");
   hash.update(kernel);
   try {
     const st = statSync(kernel);
@@ -396,6 +398,14 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
     hash.update(`\0agent:${st.size}:${st.mtimeMs}`);
   } catch {
     /* ignore */
+  }
+  if (shim) {
+    try {
+      const st = statSync(shim);
+      hash.update(`\0shim:${st.size}:${st.mtimeMs}`);
+    } catch {
+      /* ignore */
+    }
   }
   for (const m of modules) {
     hash.update(`\0${m.file}`);
@@ -421,6 +431,9 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
     { name: "mods", mode: 0o040755, data: Buffer.alloc(0) },
     { name: "init", mode: 0o100755, data: readFileSync(agent) },
   ];
+  if (shim && existsSync(shim)) {
+    entries.push({ name: "libsandbox-audit.so", mode: 0o100755, data: readFileSync(shim) });
+  }
   const loadList: string[] = [];
   let idx = 0;
   for (const mod of modules) {
@@ -523,10 +536,16 @@ export function validateMicroVmConfig(config: BoxConfig): void {
       "Encrypted container (encryption.enabled) is not supported together with isolation.backend=microvm; disable encryption or use the namespace backend",
     );
   }
+  if (config.spoofing?.enabled && config.spoofing.browser?.enabled) {
+    throw new RpcError(
+      "MICROVM_UNSUPPORTED",
+      "spoofing.browser (TLS/HTTP2/User-Agent interception) is not supported in the microVM backend yet; use the namespace backend or disable Browser/TLS spoofing",
+    );
+  }
   if (config.spoofing?.enabled && config.spoofing.antiVm.enabled && (config.spoofing.antiVm.hideHypervisor || config.spoofing.antiVm.smbios)) {
     throw new RpcError(
       "MICROVM_UNSUPPORTED",
-      "spoofing.antiVm.hideHypervisor/smbios is not supported in microVM yet: hiding the hypervisor bit removes kvmclock (guest cannot boot) and QEMU microvm does not expose SMBIOS to a direct-boot guest; use diskSerial/MAC spoofing (deferred in PLAN)",
+      "spoofing.antiVm.hideHypervisor/smbios is not supported in microVM yet: hiding the hypervisor bit removes kvmclock (guest cannot boot) and QEMU microvm does not expose SMBIOS to a direct-boot guest; other spoofing groups are applied inside the guest, use diskSerial/MAC for anti-VM",
     );
   }
   const net = config.network;
@@ -586,6 +605,8 @@ interface VmLaunchPlan {
   rootImage: string | null;
   socketPath: string;
   args: string[];
+  spoofRoot: string | null;
+  spoofMounts: Array<{ rel: string; target: string }>;
 }
 
 function buildQemuArgs(
@@ -594,6 +615,7 @@ function buildQemuArgs(
   kernel: string,
   initrd: string,
   rootImage: string | null,
+  spoofRoot: string | null,
 ): string[] {
   const vm = config.isolation.microvm;
   const mode = config.filesystem.mode;
@@ -616,7 +638,7 @@ function buildQemuArgs(
     "-initrd",
     initrd,
     "-append",
-    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"}`,
+    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"} sandbox.spoof=${spoofRoot ? 1 : 0}`,
     "-display",
     "none",
     "-serial",
@@ -628,6 +650,14 @@ function buildQemuArgs(
     "local,id=hostfs,path=/,security_model=none,readonly=on",
     "-device",
     "virtio-9p-device,fsdev=hostfs,mount_tag=hostroot",
+    ...(spoofRoot
+      ? [
+          "-fsdev",
+          `local,id=spoofroot,path=${spoofRoot.replace(/,/g, ",,")},security_model=none,readonly=on`,
+          "-device",
+          "virtio-9p-device,fsdev=spoofroot,mount_tag=spoofroot",
+        ]
+      : []),
     "-chardev",
     `socket,id=ctrl,path=${socketPath},server=on,wait=off`,
     "-device",
@@ -671,8 +701,13 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string): VmLaunchPlan {
   if (!qemu) throw new RpcError("MICROVM_UNAVAILABLE", "QEMU not found");
   const initrd = ensureInitramfs(kernel, modulesDir);
   const rootImage = ensureRootDisk(config.name, config);
-  const args = buildQemuArgs(config, socketPath, kernel, initrd, rootImage);
-  return { qemu, kernel, initrd, rootImage, socketPath, args };
+  const spoof = config.spoofing?.enabled ? ensureSpoofingTree(config.name, config) : null;
+  const spoofRoot = spoof?.root ?? null;
+  const spoofMounts = spoof
+    ? spoof.mounts.map((m) => ({ rel: path.relative(spoof.root, m.source), target: m.realTarget }))
+    : [];
+  const args = buildQemuArgs(config, socketPath, kernel, initrd, rootImage, spoofRoot);
+  return { qemu, kernel, initrd, rootImage, socketPath, args, spoofRoot, spoofMounts };
 }
 
 /* ------------------------------------------------------------------ */
@@ -898,8 +933,12 @@ class VmConnection {
     maskPaths: string[];
     machineId: string;
     resolvConf: string;
+    spoofMounts?: Array<{ rel: string; target: string }>;
+    sysctls?: Array<{ path: string; value: string }>;
   }): Promise<void> {
     const id = this.nextId("setup");
+    const spoofPairs = (opts.spoofMounts ?? []).flatMap((m) => [m.rel, m.target]);
+    const sysctlPairs = (opts.sysctls ?? []).flatMap((s) => [s.path, s.value]);
     const line = [
       "SETUP",
       id,
@@ -908,6 +947,8 @@ class VmConnection {
       b64List(opts.maskPaths),
       b64(opts.machineId),
       b64(opts.resolvConf),
+      b64List(spoofPairs),
+      b64List(sysctlPairs),
     ].join("\t");
     const promise = this.waitFor({ kind: "setup", resolve: () => {}, reject: () => {} }, id, 10000);
     this.sendLine(line);
@@ -1226,6 +1267,7 @@ function vmMaskPaths(config: BoxConfig): string[] {
     const expanded = expandHome(p);
     if (expanded) out.add(path.resolve(expanded));
   }
+  for (const p of spoofingMaskPaths(config)) out.add(path.resolve(p));
   return [...out];
 }
 
@@ -1405,6 +1447,8 @@ export async function startMicroVm(
       maskPaths: vmMaskPaths(config),
       machineId: vmMachineId(config),
       resolvConf: vmResolvConf(config),
+      spoofMounts: plan.spoofMounts,
+      sysctls: spoofTcpSysctls(config),
     });
     await conn.startMain({
       command: opts.command,
@@ -1652,6 +1696,8 @@ export async function runMicroVmOneShot(
       maskPaths: vmMaskPaths(config),
       machineId: vmMachineId(config),
       resolvConf: vmResolvConf(config),
+      spoofMounts: plan.spoofMounts,
+      sysctls: spoofTcpSysctls(config),
     });
     const result = await conn.runForeground(
       command,

@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { BoxConfig, ConnectionEntry, FileActivity, FileGraphResult, TraceResult } from "@sandbox/shared";
 import { boxPaths } from "./paths";
+import { effectiveOverlayPaths } from "./user";
 import { readRuntime } from "./store";
 import { listChanges } from "./changes";
 
@@ -65,8 +66,7 @@ function readJsonLines(file: string, tail = 8000): RawEvent[] {
 }
 
 function overlayRoots(config: BoxConfig): string[] {
-  const roots = config.filesystem.overlayPaths.length > 0 ? config.filesystem.overlayPaths : [process.env.HOME ?? "/home"];
-  return roots.map((r) => path.resolve(r));
+  return effectiveOverlayPaths(config).map((r) => path.resolve(r));
 }
 
 function isUnderRoots(file: string, roots: string[]): boolean {

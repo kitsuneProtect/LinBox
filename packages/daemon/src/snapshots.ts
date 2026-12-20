@@ -20,6 +20,7 @@ import type { BoxConfig, SnapshotFileEntry, SnapshotInfo, SnapshotKind } from "@
 import { boxPaths } from "./paths";
 import { usesProtectedContainer } from "@sandbox/shared";
 import { readConfig, readRuntime, RpcError } from "./store";
+import { repairUpperPermissions } from "./user";
 import {
   getContainerMasterKey,
   deriveContainerMasterKey,
@@ -374,6 +375,7 @@ function snapshotKey(
 
 export function createSnapshot(name: string, opts: CreateSnapshotOptions = {}): SnapshotInfo {
   const { cfg, p, dir } = boxAndSnapshots(name);
+  repairUpperPermissions(cfg);
   const runtime = readRuntime(name);
   if (runtime.status === "running") {
     throw new RpcError("ALREADY_RUNNING", `Stop box "${name}" before taking a snapshot`);
@@ -665,6 +667,7 @@ export function restoreSnapshot(
   opts: { paths?: string[]; password?: string } = {},
 ): { restored: true; id: string; paths?: string[] } {
   const { cfg, p, dir } = boxAndSnapshots(name);
+  repairUpperPermissions(cfg);
   const runtime = readRuntime(name);
   if (runtime.status === "running") {
     throw new RpcError("ALREADY_RUNNING", `Stop box "${name}" before restoring a snapshot`);

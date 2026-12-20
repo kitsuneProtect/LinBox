@@ -367,6 +367,10 @@ export const SANDBOX_TRANS_TCP_PORT = 9040;
 
 export interface NftBuildOptions {
   transparentPort?: number;
+  /** Transparent TLS/HTTP interception listener (port 80/443 redirect) */
+  tlsPort?: number;
+  /** Drop outbound UDP/443 (QUIC) so clients fall back to TCP/TLS */
+  blockQuic?: boolean;
   /** Queue outbound UDP to NFQUEUE 0 for SOCKS5 UDP ASSOCIATE */
   udpQueue?: boolean;
   ipv6?: boolean;
@@ -391,18 +395,24 @@ function buildNatTable(
   lines.push(`    tcp dport 53 meta mark set 0x2 redirect to :${SANDBOX_DNS_PORT}`);
   const loopback = family === 4 ? "127.0.0.0/8" : "::1/128";
   const addrKw = family === 4 ? "ip" : "ip6";
-  if (transparentPort && proxy) {
+  const tlsPort = opts.tlsPort;
+  if ((transparentPort && proxy) || tlsPort) {
     lines.push(`    ${addrKw} daddr ${loopback} return`);
-    if (proxyFamily === family) {
+    if (transparentPort && proxy && proxyFamily === family) {
       lines.push(`    ${addrKw} daddr ${proxy.connectHost} tcp dport ${proxy.port} return`);
     }
-    for (const rule of network.rules) {
-      if (rule.action !== "allow") continue;
-      const match = nftNatMatch(rule, family, "tcp");
-      if (!match) continue;
-      lines.push(`    ${match.length > 0 ? `${match.join(" ")} ` : ""}return`);
+    if (tlsPort) {
+      lines.push(`    tcp dport { 80, 443 } meta mark set 0x1 redirect to :${tlsPort}`);
     }
-    lines.push(`    meta mark set 0x1 meta l4proto tcp redirect to :${transparentPort}`);
+    if (transparentPort && proxy) {
+      for (const rule of network.rules) {
+        if (rule.action !== "allow") continue;
+        const match = nftNatMatch(rule, family, "tcp");
+        if (!match) continue;
+        lines.push(`    ${match.length > 0 ? `${match.join(" ")} ` : ""}return`);
+      }
+      lines.push(`    meta mark set 0x1 meta l4proto tcp redirect to :${transparentPort}`);
+    }
   }
   lines.push("  }");
   lines.push("}");
@@ -474,6 +484,9 @@ export function buildNftRuleset(
   lines.push(`    meta mark 0x1 counter accept${nftComment("transparent proxy")}`);
   lines.push(`    meta mark 0x2 counter accept${nftComment("dns relay")}`);
   lines.push(`    meta mark 0x3 counter accept${nftComment("proxy helper upstream")}`);
+  if (opts.blockQuic) {
+    lines.push(`    meta l4proto udp th dport 443 counter drop${nftComment("block QUIC for TLS interception")}`);
+  }
   for (const rule of network.rules) {
     const match = nftFilterMatch(rule);
     const verdict = rule.action === "allow" ? "accept" : "drop";
@@ -487,9 +500,9 @@ export function buildNftRuleset(
   lines.push("    counter drop");
   lines.push("  }");
   lines.push("}");
-  lines.push(...buildNatTable(4, network, proxy, { transparentPort }));
+  lines.push(...buildNatTable(4, network, proxy, { transparentPort, tlsPort: opts.tlsPort }));
   if (ipv6) {
-    lines.push(...buildNatTable(6, network, proxy, { transparentPort }));
+    lines.push(...buildNatTable(6, network, proxy, { transparentPort, tlsPort: opts.tlsPort }));
   }
   if (udpQueue) {
     lines.push(...buildUdpQueueTable(4, network));

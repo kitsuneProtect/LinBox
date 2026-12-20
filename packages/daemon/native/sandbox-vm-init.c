@@ -7,7 +7,7 @@
  * protocol over a virtio-serial port named "sandbox.ctrl".
  *
  * Protocol (tab-separated, newline-delimited, all variable strings base64):
- *   host -> guest: SETUP id hostname hide mask machineid resolv
+ *   host -> guest: SETUP id hostname hide mask machineid resolv [spoof_mounts sysctls]
  *                  RUN id command cwd env uid gid flags [cols rows]
  *                  INPUT id data | RESIZE id cols rows | CLOSE id
  *                  PROCS id | POWEROFF id | PING id
@@ -385,9 +385,12 @@ static void configure_net(void) {
   close(s);
 }
 
+static void copy_file(const char *src, const char *dst, mode_t mode);
+
 static int mount_rootfs(void) {
   char root_mode[32];
   char net_mode[32];
+  char spoof_mode[16];
 
   ensure_dir("/proc", 0755);
   ensure_dir("/sys", 0755);
@@ -409,6 +412,8 @@ static int mount_rootfs(void) {
   cmdline_param("sandbox.root", root_mode, sizeof(root_mode));
   if (root_mode[0] == '\0') strcpy(root_mode, "overlay");
   cmdline_param("sandbox.net", net_mode, sizeof(net_mode));
+  cmdline_param("sandbox.spoof", spoof_mode, sizeof(spoof_mode));
+  if (spoof_mode[0] == '\0') strcpy(spoof_mode, "0");
 
   load_modules();
 
@@ -463,6 +468,7 @@ static int mount_rootfs(void) {
   mount("devtmpfs", "/newroot/dev", "devtmpfs", 0, "mode=0755");
   mount("tmpfs", "/newroot/tmp", "tmpfs", 0, "mode=1777");
   mount("tmpfs", "/newroot/run", "tmpfs", 0, "mode=0755");
+  copy_file("/libsandbox-audit.so", "/newroot/run/.sandbox-audit.so", 0755);
   ensure_dir("/newroot/dev/pts", 0755);
   ensure_dir("/newroot/dev/shm", 01777);
   mount("devpts", "/newroot/dev/pts", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620");
@@ -476,6 +482,13 @@ static int mount_rootfs(void) {
   }
   if (chdir("/") != 0) {
     /* ignore */
+  }
+  if (strcmp(spoof_mode, "1") == 0) {
+    ensure_dir("/run/.sandbox-spoof", 0755);
+    if (mount("spoofroot", "/run/.sandbox-spoof", "9p", 0,
+              "trans=virtio,version=9p2000.L,ro,msize=104857600") != 0) {
+      msg("vm-init: mount 9p spoofroot failed: %s\n", strerror(errno));
+    }
   }
   return 0;
 }
@@ -574,8 +587,113 @@ static void write_file_or_bind(const char *target, const char *data, size_t len,
   }
 }
 
+static void mkdir_p(const char *path, mode_t mode) {
+  char tmp[1024];
+  snprintf(tmp, sizeof(tmp), "%s", path);
+  size_t len = strlen(tmp);
+  if (len == 0) return;
+  if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
+  for (char *p = tmp + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      mkdir(tmp, mode);
+      *p = '/';
+    }
+  }
+  mkdir(tmp, mode);
+}
+
+static void copy_file(const char *src, const char *dst, mode_t mode) {
+  int in = open(src, O_RDONLY | O_CLOEXEC);
+  if (in < 0) return;
+  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  if (out < 0) {
+    close(in);
+    return;
+  }
+  char buf[65536];
+  ssize_t n;
+  while ((n = read(in, buf, sizeof(buf))) > 0) {
+    if (write_all(out, buf, (size_t)n) != 0) break;
+  }
+  fchmod(out, mode);
+  close(in);
+  close(out);
+}
+
+static void apply_spoof_mounts(const char *b64) {
+  if (!b64 || !*b64) return;
+  char **pairs = NULL;
+  int count = 0;
+  decode_path_list(b64, &pairs, &count);
+  for (int i = 0; i + 1 < count; i += 2) {
+    const char *rel = pairs[i];
+    const char *target = pairs[i + 1];
+    if (!rel || !*rel || !target || !*target) continue;
+    char source[1024];
+    snprintf(source, sizeof(source), "/run/.sandbox-spoof/%s", rel);
+    struct stat sst, tst;
+    if (lstat(source, &sst) != 0) {
+      msg("vm-init: spoof source %s missing\n", source);
+      continue;
+    }
+    if (lstat(target, &tst) != 0) {
+      if (strncmp(target, "/sys/", 5) == 0 || strncmp(target, "/proc/", 6) == 0) {
+        msg("vm-init: spoof target %s missing (read-only fs)\n", target);
+        continue;
+      }
+      if (S_ISDIR(sst.st_mode)) {
+        mkdir_p(target, 0755);
+      } else {
+        char parent[1024];
+        snprintf(parent, sizeof(parent), "%s", target);
+        char *slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+          *slash = '\0';
+          mkdir_p(parent, 0755);
+        }
+        int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd);
+      }
+      if (lstat(target, &tst) != 0) {
+        msg("vm-init: spoof target %s unavailable\n", target);
+        continue;
+      }
+    }
+    if (mount(source, target, NULL, MS_BIND, NULL) != 0) {
+      msg("vm-init: bind spoof %s -> %s failed: %s\n", source, target, strerror(errno));
+    }
+  }
+  free_path_list(pairs, count);
+}
+
+static void apply_sysctls(const char *b64) {
+  if (!b64 || !*b64) return;
+  char **pairs = NULL;
+  int count = 0;
+  decode_path_list(b64, &pairs, &count);
+  for (int i = 0; i + 1 < count; i += 2) {
+    const char *rel = pairs[i];
+    const char *val = pairs[i + 1];
+    if (!rel || !*rel || !val) continue;
+    char path[512];
+    snprintf(path, sizeof(path), "/proc/sys/%s", rel);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+      msg("vm-init: sysctl %s open failed: %s\n", path, strerror(errno));
+      continue;
+    }
+    char line[128];
+    int n = snprintf(line, sizeof(line), "%s\n", val);
+    if (n > 0) write_all(fd, line, (size_t)n);
+    close(fd);
+  }
+  free_path_list(pairs, count);
+}
+
 static void apply_setup(const char *hostname_b64, const char *hide_b64, const char *mask_b64,
-                        const char *machineid_b64, const char *resolv_b64) {
+                        const char *machineid_b64, const char *resolv_b64,
+                        const char *spoof_mounts_b64, const char *sysctls_b64) {
   char *hostname = b64_decode_str(hostname_b64);
   if (hostname && *hostname) {
     if (sethostname(hostname, strlen(hostname)) != 0) {
@@ -632,6 +750,9 @@ static void apply_setup(const char *hostname_b64, const char *hide_b64, const ch
   decode_path_list(mask_b64, &mask, &mask_n);
   for (int i = 0; i < mask_n; i++) apply_mask_path(mask[i], 0);
   free_path_list(mask, mask_n);
+
+  apply_spoof_mounts(spoof_mounts_b64);
+  apply_sysctls(sysctls_b64);
 }
 
 /* ---------- jobs ---------- */
@@ -1007,7 +1128,8 @@ static void process_line(int *ctrl_fd_ptr, char *line) {
   const char *op = tokens[0];
   if (strcmp(op, "SETUP") == 0 && nt >= 7) {
     const char *id = tokens[1];
-    apply_setup(tokens[2], tokens[3], tokens[4], tokens[5], tokens[6]);
+    apply_setup(tokens[2], tokens[3], tokens[4], tokens[5], tokens[6],
+                nt >= 8 ? tokens[7] : NULL, nt >= 9 ? tokens[8] : NULL);
     send_line(ctrl_fd, "OK\t%s\n", id);
   } else if ((strcmp(op, "RUN") == 0 || strcmp(op, "EXEC") == 0) && nt >= 8) {
     const char *id = tokens[1];

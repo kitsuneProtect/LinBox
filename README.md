@@ -99,7 +99,7 @@ sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-privhelper /usr
 | `n` / `e` / `d` | создать / редактировать / удалить |
 | `Shift+D` | перезапустить демон `sandboxd` (с подтверждением; запущенные песочницы останавливаются, TUI переподключается) |
 | `r` / `s` | запустить / остановить (пароль спрашивается, если контейнер заблокирован) |
-| `c` | команда в песочнице: в запущенной — через `nsenter`, в остановленной — запустит её; вывод в `log.txt` |
+| `c` | команда в песочнице: пустое поле ввода, история (`<config>/tui-run-history.json`), подсказки (`↑↓` выбор, `Tab` автодополнение, `Enter` запуск); в запущенной — через `nsenter`, в остановленной — запустит её; вывод в `log.txt` |
 | `t` | встроенный PTY-терминал (`F10` / `Ctrl+]` — отсоединиться) |
 | `S` | снапшоты и контейнер: create/restore/files/unlock/lock/backup key |
 | `l` | полные логи |
@@ -111,6 +111,8 @@ sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-privhelper /usr
 | `?` | справка |
 | `q` | выход |
 
+В окне `c` показываются история ранее введённых команд и подсказки (Helium, fastfetch, shell, ls, id, ip, df, ps, python3, git, curl и др.). CLI-команды в GUI-боксе не открывают окно Wayland-композитора: окно появляется только при подключении GUI-клиента.
+
 TUI получает обновления через event stream (`events.subscribe`), без polling-таймера. Формы создания и редактирования — иерархическое меню с поиском; пресет применяет значения к полям формы (имя пресета в конфиг не записывается).
 
 Верхний переключатель `Mode` задаёт тип исполнения: **Namespace (seccomp)** или **MicroVM (KVM)**. Для microVM форма показывает только совместимые настройки:
@@ -118,12 +120,12 @@ TUI получает обновления через event stream (`events.subsc
 - `MicroVM`: vCPU, RAM, диск (только `filesystem=overlay`; размер фиксируется при создании `root.img`), ядро;
 - `Network`: `isolated|host`, env-proxy (URL должен быть доступен из гостя, хост — `10.0.2.2`), проброс портов `>=1024` (в `host`), static MAC; DNS/nftables/rules/static IP/incoming скрыты;
 - `Privacy`: маскирование секретов/путей и `machine-id`;
-- `Spoofing`: `enabled/seed`, `AntiVM` (`diskSerial`) и `Network MAC` (MAC из seed для virtio-net, если не задан static MAC); остальные группы и JSON-overrides скрыты;
+- `Spoofing`: полное дерево групп (`enabled/profile/Hardware preset/Random per start/seed/JSON`, CPU/RAM/DMI/диски/GPU/Network/Input/Audio/USB/PCI/OS/Sensors/TCP/AntiVm; `monitors` форсится off как headless, `Browser/TLS` форсится off — TLS/UA-перехват в microVM не поддерживается); `AntiVm` показывает `diskSerial`, `Network` — MAC (из seed для virtio-net, если не задан static MAC); остальные spoof-группы применяются внутри гостя;
 - `Triggers`, `Programs` (force/start), `Privileged` (UID/GID), `Limits` (cgroup на QEMU: memory/pids/cpu/io/cpuset; без `processMemoryMb`; `memory.max` должен быть больше RAM гостя + overhead QEMU).
 
 Namespace-специфичные Desktop/Protect/Hardening/Encryption/Audit, cmdline rules и остальные группы скрываются; для namespace показывается полный набор настроек. Поиск `Ctrl+F` индексирует только видимые для выбранного режима поля.
 
-Формы поддерживают вложенные подменю (третий и далее уровни): `Network → Mode & proxy / DNS / Rules & ports`, `Hardening → Strict / Seccomp / Landlock`, `Privacy → Masking / Fingerprint`, `Spoofing → CPU / Memory / DMI / Disks / GPU / Network / Monitors / Input / Audio / USB / PCI / OS / Sensors / TCP / AntiVM`.
+Формы поддерживают вложенные подменю (третий и далее уровни): `Network → Mode & proxy / DNS / Rules & ports`, `Hardening → Strict / Seccomp / Landlock`, `Privacy → Masking / Fingerprint`, `Spoofing → CPU / Memory / DMI / Disks / GPU / Network / Monitors / Input / Audio / USB / PCI / OS / Browser/TLS / Sensors / TCP / AntiVM`.
 
 **Совместимость настроек:** в формах `n`/`e` поля подсвечиваются и блокируются по правилам (`packages/tui/src/compat.ts`): `⚠` жёлтый — предупреждение/зависимость, `⊘` серый — недоступно при текущих настройках, `↳` синий — значение автоматически приведено к совместимому приоритетной настройкой (например, `microVM` отключает GUI/шифрование/nftables, `spoofing.monitors` включает nested Wayland и выключает X11, `spoofing.gpu` отключает `/dev/dri`, `rootProtection` требует `Encrypt` и фиксируется после инициализации контейнера, `Network=isolated` блокирует сетевые поля, `Landlock` — свои подполя). Заблокированное поле нельзя изменить с клавиатуры — показывается причина; ошибки (`✗`, например пустой Landlock allowlist) не дают сохранить форму.
 
@@ -190,6 +192,15 @@ $CLI spoofing spoofed            # сгенерированная модель (
 
 $CLI network web
 $CLI connections web
+```
+
+### Отдельный пользователь и профиль
+
+```bash
+$CLI create work --user-name sandbox --command "sh -c 'id; echo $HOME; exec sleep 3600'"
+# внутри: uid=1000(sandbox), HOME=/home/sandbox; файлы upper/ принадлежат subordinate UID 100000
+$CLI update work --user-name alice --user-home /home/alice
+$CLI update work --no-user   # вернуть host-пользователя и host $HOME
 ```
 
 ### Триггеры, программы, аддоны
@@ -348,6 +359,22 @@ namespaces (user, pid, ipc, uts, net, mount, cgroup)
 
 `storagePath` (`--data-dir`) и `ramDisk` (`--ram-disk`) меняют место хранения; каталоги Sandbox (`~/.local/share/sandbox`, runtime) внутри песочницы скрыты.
 
+### Пользователь и отдельный профиль `/home/<name>`
+
+Новые боксы (CLI/TUI) по умолчанию запускают задачи от отдельного пользователя внутри песочницы (`user.enabled=true`, имя `sandbox`, home `/home/<name>`) и с чистым per-box home:
+
+```
+хост:  ~/.local/share/sandbox/boxes/<box>/upper/0  (изменения; владелец — subordinate host UID)
+в боксе: HOME=/home/sandbox, USER=sandbox, /etc/passwd = root + sandbox + nobody
+         /home — tmpfs, виден только /home/sandbox (хостовый /home/rr скрыт)
+```
+
+- **Реальный отдельный host UID:** если в `/etc/subuid` и `/etc/subgid` есть диапазон для текущего пользователя (например, `rr:100000:65536`) и доступен `setfacl`, daemon создаёт user namespace с отображением `inside 0 → host UID`, `inside 1000 → host subordinate UID` (через `unshare --map-users/--map-groups` + `newuidmap/newgidmap`) и запускает процесс от subordinate UID. Файлы в `upper/` принадлежат этому UID, а daemon сохраняет доступ через POSIX ACL. Отдельная учётная запись в `/etc/passwd` хоста не создаётся, поэтому войти под этим пользователем нельзя — он существует только для песочницы.
+- **Имя и home задаются настройками:** `sandbox create <name> --user-name alice --user-home /home/alice`, `sandbox update <name> --user-name ...`, `--no-user` (старый режим — host-пользователь и host `$HOME`), TUI `n`/`e` → группа `User` (`User isolation`, `Username`, `Home`), JSON `user { enabled, name, home? }`.
+- **Fallback:** если subuid/setfacl недоступны или включён `network.mode=managed` (pasta/slirp4netns создают собственный userns), профиль и имя пользователя внутри песочницы сохраняются, но файлы на хосте остаются за host UID. В microVM `user` пока не применяется (гость работает как root).
+- **Desktop:** сокеты nested Wayland/D-Bus-прокси доступны sandbox-UID, `XDG_RUNTIME_DIR` принадлежит ему, PulseAudio cookie копируется в бокс; для прямого Wayland используется `sandbox-wlproxy`, Xauthority копируется. `/tmp` внутри бокса — `1777`; daemon автоматически восстанавливает ACL на приватных каталогах (0700) в `upper/` перед `changes`/снапшотами/`lock`/удалением.
+- **Совместимость:** существующие боксы без поля `user` остаются в старом режиме (`user.enabled=false`); включить для них можно через `sandbox update <name> --user-name sandbox` или TUI. `Confidential Box` и спуфинг работают вместе с отдельным пользователем.
+
 ### Сеть
 
 | Режим | Описание |
@@ -386,7 +413,7 @@ Backend'ы: `pasta` (по умолчанию, IPv4/IPv6, rootless), `slirp4netns
 
 ### Спуффинг и anti-fingerprinting
 
-Выключен по умолчанию (`spoofing.enabled=false`); пресеты его не включают. Значения выводятся детерминированно из `spoofing.seed` (per-box) и согласуются между слоями; `--spoof-json` задаёт явные overrides.
+Выключен по умолчанию (`spoofing.enabled=false`); пресеты его не включают. Значения выводятся детерминированно из `spoofing.seed` (per-box) и согласуются между слоями; `--spoof-json` задаёт явные overrides. `spoofing.hardwarePreset` (`office`, `gaming`, `workstation`, `laptop`, `ultrabook`, `minimal`) задаёт класс железа (CPU/RAM/диск/GPU/монитор/DMI), а `spoofing.random=true` генерирует новый seed и характеристики при каждом старте.
 
 | Группа | Что подменяется |
 |---|---|
@@ -396,12 +423,14 @@ Backend'ы: `pasta` (по умолчанию, IPv4/IPv6, rootless), `slirp4netns
 | `network`, `tcp` | `/sys/class/net` (MAC/IP/speed/duplex/MTU), переименование iface и MTU в managed netns, TCP-профили `linux|windows|macos` через sysctl + nft MSS clamp |
 | `monitors` | nested Wayland + `sandbox-wlproxy`: `wl_output` make/model/description(serial), разрешение/частота/scale/физический размер; X11 отключается |
 | `audio`, `sensors` | `/proc/asound`, `/sys/class/sound`, `/sys/class/hwmon|thermal|power_supply`; UPower/UDisks2 блокируются в D-Bus filter |
-| `os` | `/proc/version`, `/proc/sys/kernel/osrelease`, `/proc/uptime`, `boot_id`, `/proc/modules`, `/etc/os-release`, `/etc/issue`, `uname`, timezone/locale/DE env |
-| `antiVm` | microVM: серийник диска (`virtio-blk serial`) и MAC; `hideHypervisor`/`smbios` пока отклоняются (см. PLAN) |
+| `os` | `/proc/version`, `/proc/sys/kernel/osrelease`, `/proc/uptime`, `boot_id`, `/proc/modules`, `/proc/swaps`, `/etc/os-release`, `/etc/issue`, `uname`, timezone/locale/DE env; пресеты `ubuntu`, `debian`, `fedora`, `arch`, `android`, `windows`, `linuxmint`, `kali`, `opensuse`, `alpine` (`spoofing.os.preset`); Windows-пресет дополнительно маскирует package DB (`pacman/dpkg/rpm/apk/flatpak/snapd`), отдаёт NTFS в `statfs`/`/proc/mounts`, пустой swap и Windows-подобные env (`XCURSOR_THEME`, `LANG`) |
+| `browser` | **Browser/TLS profile**: `chrome-131`, `edge-131`, `firefox-133`, `chrome-android-131` (auto выбирает совместимый с OS-пресетом); один Go-движок `sandbox-tlsproxy` + декларативные профили: TLS-терминация с per-box CA, upstream uTLS ClientHello (JA3/JA4, ALPN, cipher suites, расширения, GREASE), HTTP/2 SETTINGS/WINDOW_UPDATE/PRIORITY и порядок pseudo/обычных заголовков, перезапись `User-Agent`/`Sec-CH-UA*`/`Accept-Language`; JS-патч `navigator.*`/`screen`/WebGL (Chromium/Helium extension, Firefox XPI/policy); `bypass`, `failMode fail-closed|fail-open`, `blockQuic`, `jsPatch` |
+| `antiVm` | microVM: серийник диска (`virtio-blk serial`) и MAC; `hideHypervisor`/`smbios` пока отклоняются (см. PLAN); остальные spoof-группы в microVM применяются внутри гостя (fake-монтирования через 9p + LD_PRELOAD shim), кроме `monitors`/GUI (headless) и `browser` (TLS/UA-перехват в microVM не поддерживается) |
 
-- CLI: `--spoof` / `--no-spoof`, `--spoof-profile generic-desktop|generic-laptop`, `--spoof-consistency strict|best-effort`, `--spoof-<group>` / `--no-spoof-<group>`, `--spoof-json`, `--spoof-seed`, `--spoof-reseed`, `--spoof-battery`, `--spoof-tcp-profile`, точечные `--spoof-cpu-brand/cores/threads/mhz`, `--spoof-memory-mb/type/speed/modules/vendor/part/serial/form`, `--spoof-dmi-sys-vendor/product/serial/uuid/board-vendor/board-name/board-serial/chassis-type/bios-vendor/bios-version/bios-date`, `--spoof-disk-model/serial`, `--spoof-gpu-model`, `--spoof-monitor-model`, `--spoof-os-release`, `--spoof-tcp-ttl/mss`.
-- TUI: форма `n`/`e` → группа `Spoofing`: в namespace — `enabled`, `profile`, `consistency`, `seed`, отдельные тумблеры/поля/выборы для всех групп и параметров (CPU, RAM type/speed/modules, DMI board/UUID/BIOS/chassis, диски, GPU/PCI/USB, сеть, мониторы, input, audio, ОС, датчики, TCP, antiVm) + JSON `overrides`; в microVM — только `enabled`, `seed`, `AntiVM` (`diskSerial`) и `Network MAC`. RPC: `boxes.spoofing` возвращает сгенерированную модель.
-- Ограничения и отложенные подзадачи (TLS/HTTP2, RDTSC, точный TCP-стек, GPU ioctl, UPower/audio/X RandR, microVM SMBIOS/hypervisor/TSC, статические бинарники) — в [`docs/PLAN.md`](docs/PLAN.md).
+- CLI: `--spoof` / `--no-spoof`, `--spoof-profile generic-desktop|generic-laptop`, `--spoof-consistency strict|best-effort`, `--spoof-<group>` / `--no-spoof-<group>`, `--spoof-json`, `--spoof-seed`, `--spoof-reseed`, `--spoof-battery`, `--spoof-tcp-profile`, точечные `--spoof-cpu-brand/cores/threads/mhz`, `--spoof-memory-mb/type/speed/modules/vendor/part/serial/form`, `--spoof-dmi-sys-vendor/product/serial/uuid/board-vendor/board-name/board-serial/chassis-type/bios-vendor/bios-version/bios-date`, `--spoof-disk-model/serial`, `--spoof-gpu-model`, `--spoof-monitor-model`, `--spoof-os-release`, `--spoof-os-preset auto|ubuntu|debian|fedora|arch|android|windows|linuxmint|kali|opensuse|alpine` (заполняет поля ОС и `/etc/os-release`/`/proc/version`; `auto` сбрасывает к seed), `--spoof-hardware-preset auto|office|gaming|workstation|laptop|ultrabook|minimal`, `--spoof-random`/`--no-spoof-random`, `--spoof-browser`/`--no-spoof-browser`, `--spoof-browser-profile auto|chrome-131|edge-131|firefox-133|chrome-android-131`, `--spoof-browser-bypass HOSTS`, `--spoof-browser-fail-mode fail-closed|fail-open`, `--spoof-browser-block-quic`/`--no-spoof-browser-block-quic`, `--spoof-browser-js`/`--no-spoof-browser-js`, `--spoof-tcp-ttl/mss`.
+- TUI: форма `n`/`e` → группа `Spoofing`: в namespace — `enabled`, `profile`, `Hardware preset`, `Random per start`, `consistency`, `seed`, отдельные тумблеры/поля/выборы для всех групп и параметров (CPU, RAM type/speed/modules, DMI board/UUID/BIOS/chassis, диски, GPU/PCI/USB, сеть, мониторы, input, audio, ОС, датчики, TCP, antiVm) + JSON `overrides`; в `Spoofing → OS` поле `OS preset` (`auto`/Ubuntu/Debian/Fedora/Arch/Android/Windows/…) переключает пресет и заполняет поля ОС; в `Spoofing → Browser/TLS` — `Browser/TLS enabled`, `Browser/TLS profile`, `TLS bypass hosts`, `TLS fail mode`, `Block QUIC`, `JS patch` (совместимость профиля с OS проверяется, в microVM группа форсится off); `spoofJson` применяется. RPC: `boxes.spoofing` возвращает сгенерированную модель.
+- TLS/UA-перехват работает в namespace-бэкенде: `host` — через env proxy (`HTTP(S)_PROXY` + Chromium `--proxy-server`, proxy-auth extension), `managed` — прозрачный redirect TCP 80/443 в netns + env proxy, QUIC блокируется nftables; в `isolated` перехвата нет. Go-хелпер `sandbox-tlsproxy` собирается из `packages/daemon/native/tlsproxy` (нужен Go 1.24+ или `SANDBOX_GO`; готовый бинарь в `packages/daemon/bin` используется, если есть). В microVM `browser` пока не поддерживается (`MICROVM_UNSUPPORTED`). Ограничения: реальный ECH/pinning/mTLS требуют `bypass`/`fail-open` (ECH GREASE Chromium игнорируется); QUIC в host-режиме блокируется флагом Chromium; JS-слой применяется к Chromium/Helium (extension) и Firefox (XPI/policy), произвольные ELF JS не исполняют.
+- Ограничения и отложенные подзадачи (RDTSC, точный TCP-стек, GPU ioctl, UPower/audio/X RandR, microVM SMBIOS/hypervisor/TSC, статические бинарники) — в [`docs/PLAN.md`](docs/PLAN.md).
 
 ### MicroVM (пресет `virtual`)
 
@@ -415,7 +444,7 @@ guest: своё ядро → sandbox-vm-init (PID 1) → процесс песо
 - Включается `isolation.backend = "microvm"` или пресетом `virtual`.
 - Работают start/stop, `exec`/spawn/PTY, `programs.start`, триггеры, логи, export/import; изменения сохраняются в `root.img` (или tmpfs для `ephemeral`, ro-bind для `readonly`). В `readonly` hostname/machine-id применяются через bind-mount из `/run` (tmpfs), как и `resolv.conf`.
 - Сеть: `isolated` (без NIC) или QEMU user-net (`host`: `10.0.2.15/24`, gateway/DNS `10.0.2.2`/`10.0.2.3`), проброс портов `>=1024` (hostfwd), env-proxy (URL должен быть доступен из гостя), static MAC; nftables/DNS-политика/transparent proxy/static IP/incoming=allow/порты `<1024` недоступны.
-- Лимиты cgroup применяются к процессу QEMU (`memoryMb`, `memoryHighMb`, `memorySwapMaxMb`, `pidsMax`, `cpuPercent`, `cpuWeight`, `ioWeight`, `ioMax`, `cpusetCpus/Mems`); `processMemoryMb` (RLIMIT launcher) — только namespace. Anti-VM: `diskSerial` (`virtio-blk serial`) и MAC (`spoofing.network`/`staticMac`); `hideHypervisor`/`smbios` отклоняются.
+- Лимиты cgroup применяются к процессу QEMU (`memoryMb`, `memoryHighMb`, `memorySwapMaxMb`, `pidsMax`, `cpuPercent`, `cpuWeight`, `ioWeight`, `ioMax`, `cpusetCpus/Mems`); `processMemoryMb` (RLIMIT launcher) — только namespace. Anti-VM: `diskSerial` (`virtio-blk serial`) и MAC (`spoofing.network`/`staticMac`); `hideHypervisor`/`smbios` отклоняются. Spoofing в microVM: fake-дерево (`<box>/spoof`) пробрасывается вторым 9p-share `spoofroot`, init гостя монтирует fake `/proc`/`/sys`/`/etc/os-release`/`/proc/swaps`, копирует `libsandbox-audit.so` в `/run/.sandbox-audit.so` и запускает процессы с `LD_PRELOAD` (uname/statfs/CPU/RAM/OS/DMI/Windows-cleanup работают; TCP sysctl применяются в госте); `monitors`/GUI недоступны (headless), CPUID остаётся host/KVM.
 - Ограничения: headless (Wayland/X11/GPU/D-Bus/audio не пробрасываются), шифрование контейнера отклоняется, `changes`/`commit` и tar-снапшоты не покрывают `root.img`; `seccomp`/Landlock/audit/trace/cmdline rules/`overlayPaths` — только namespace-бэкенд.
 - Требования: QEMU >= 5.1, `/dev/kvm`, гостевое ядро и модули, `zstd`, `mkfs.ext4`. Диагностика: `sandbox microvm`.
 
@@ -438,14 +467,17 @@ BoxConfig
 │             landlock { enabled, mode: denylist|allowlist, allow[], deny[],
 │                        access: read|write|full, network { enabled, connectPorts[], bindPorts[] } } }
 ├─ privacy { maskSecrets, maskPaths[], antiFingerprint, fingerprint { machineId, passwd, mac, ip } }
-├─ spoofing { enabled, seed, consistency, profile: generic-desktop|generic-laptop,
+├─ spoofing { enabled, seed, random, consistency, profile: generic-desktop|generic-laptop,
+│             hardwarePreset?: office|gaming|workstation|laptop|ultrabook|minimal,
 │             cpu, memory, dmi, disks, gpu, network, monitors, input, audio, usb, pci,
-│             os, sensors, tcp { profile: linux|windows|macos, ttl, mss, ... },
+│             os { enabled, preset?: ubuntu|debian|fedora|arch|android|windows|..., osName, ... },
+│             sensors, tcp { profile: linux|windows|macos, ttl, mss, ... },
 │             antiVm { enabled, hideHypervisor, smbios, diskSerial } }
 ├─ isolation { backend: namespace|microvm, microvm { vcpus, memoryMb, diskMb, kernel? } }
 ├─ limits { memoryMb, memoryHighMb, memorySwapMaxMb, processMemoryMb, pidsMax,
 │           cpuPercent, cpuWeight, ioWeight, ioMax, cpusetCpus, cpusetMems }
 ├─ privileged { enabled, uid?, gid? }
+├─ user { enabled, name: sandbox, home?: /home/<name> }
 ├─ encryption { enabled, autoLock, encryptSnapshots, rootProtection }
 ├─ triggers { init[], start[], stop[], exit[], recovery[], timeoutMs }
 ├─ programs { force[], start[], commandLine[] { exe, action, args?, match?, at?,
@@ -608,8 +640,9 @@ $CLI import portable-secret.box --name portable-secret-copy --password 'img-pw'
 - **Шифрованный контейнер:** пароль не хранится; после рестарта демона ключ нужно ввести снова.
 - **Root protection:** требует `fuse3`/`libfuse3`, `libcrypto` и `gcc`; plaintext `upper/` живёт только в private tmpfs; при аварийном завершении демона незафиксированные изменения теряются (`data.enc` остаётся от последнего lock); `rootProtection` нельзя изменить после создания контейнера; экспорт защищённого бокса возможен только в locked-состоянии; native-снапшоты недоступны; при lock временный tar на диске удаляется после шифрования.
 - **Confidential Box:** `PR_SET_DUMPABLE=0` ставится шимом только динамическим бинарникам (статические/musl не защищены); host-процесс того же UID всё ещё видит записи `/proc` и может слать сигналы; полный паритет — отдельный UID/root-хелпер или LSM (`hidepid` требует root); в microVM не применяется.
+- **Пользователь песочницы:** реальный отдельный host UID берётся из subordinate-диапазона `/etc/subuid`/`/etc/subgid` (нужны `newuidmap`/`newgidmap` с file caps и `setfacl`); системный пользователь в `/etc/passwd` хоста не создаётся (вход невозможен). Для `network.mode=managed` и при отсутствии subuid/ACL используется fallback: отдельные имя/home внутри userns, но файлы на хосте принадлежат host UID. В microVM настройка `user` пока игнорируется; `privileged.uid/gid` переопределяет UID/GID внутри песочницы.
 - **CustomProcessCommandLine:** только динамические бинарники через LD_PRELOAD; статические обходят; не средство безопасности; в microVM не применяется.
-- **Спуффинг:** opt-in (`spoofing.enabled=false` по умолчанию); fake sysfs/procfs и bind-mount работают для любых бинарников, но shim-подмена (`uname`, `sysinfo`, `df`/`statfs`, `/proc/mounts`, `ethtool`-ioctl) — только для динамических (статические обходят); CPUID-shim — только динамические и Intel (AMD без CPUID faulting); TCP-профиль — только `network.mode=managed`; сеть в `isolated` показывает только `lo`, в `host` не подменяется; в microVM применяются только `antiVm.diskSerial`/MAC (остальные группы — namespace-only); при `monitors.enabled` X11 отключается и используется один spoofed output nested Wayland (serial передаётся через `wl_output.description`, т.к. core-протокол его не содержит; дробный scale/мультимониторность/HDR отложены); при `gpu.enabled` `/dev/dri` не пробрасывается; UPower/UDisks2 блокируются только при `dbusFilter`; TLS/HTTP2, RDTSC, точный TCP-стек, GPU ioctl, UPower/audio/X RandR, microVM SMBIOS/hypervisor/TSC и др. отложены в [`docs/PLAN.md`](docs/PLAN.md).
+- **Спуффинг:** opt-in (`spoofing.enabled=false` по умолчанию); fake sysfs/procfs и bind-mount работают для любых бинарников, но shim-подмена (`uname`, `sysinfo`, `df`/`statfs`, `/proc/mounts`, `ethtool`-ioctl) — только для динамических (статические обходят); CPUID-shim — только динамические и Intel (AMD без CPUID faulting); TCP-профиль — только `network.mode=managed`; сеть в `isolated` показывает только `lo`, в `host` не подменяется; в microVM spoof-группы применяются внутри гостя через fake-монтирования + LD_PRELOAD shim, но `monitors`/GUI, `antiVm.hideHypervisor/smbios` и CPUID-spoofing недоступны; при `monitors.enabled` X11 отключается и используется один spoofed output nested Wayland (serial передаётся через `wl_output.description`, т.к. core-протокол его не содержит; дробный scale/мультимониторность/HDR отложены); при `gpu.enabled` `/dev/dri` не пробрасывается; UPower/UDisks2 блокируются только при `dbusFilter`; Windows-пресет — косметика OS-слоя (fastfetch: package DB/swap/NTFS/locale/cursor), но не настоящая Windows; TLS/HTTP2/UA/JS-спуффинг работает в namespace (host — env proxy, managed — прозрачный 80/443 + env proxy; per-box CA, uTLS ClientHello, HTTP/2 SETTINGS/приоритеты, User-Agent/Sec-CH-UA*, JS-патч), в microVM отключён; реальный ECH/pinning/mTLS — через `bypass`/`fail-open`, QUIC блокируется в managed nftables и флагом Chromium в host; RDTSC, точный TCP-стек, GPU ioctl, UPower/audio/X RandR, microVM SMBIOS/hypervisor/TSC и др. отложены в [`docs/PLAN.md`](docs/PLAN.md).
 - **Порты `<1024` и privileged mode** требуют setuid `sandbox-privhelper`; veth — `sandbox-nethelper`.
 - **Native snapshots btrfs/zfs** требуют подходящей ФС и прав; иначе используйте incremental.
 

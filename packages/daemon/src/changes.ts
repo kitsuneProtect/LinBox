@@ -4,6 +4,7 @@ import type { BoxConfig, ChangeEntry, ChangesResult, CommitResult } from "@sandb
 import { boxPaths } from "./paths";
 import { usesProtectedContainer } from "@sandbox/shared";
 import { requireContainerUnlocked } from "./container";
+import { effectiveOverlaySpecs, repairUpperPermissions } from "./user";
 
 function ensureDir(dir: string) {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -34,8 +35,9 @@ function forceRemoveTree(root: string): void {
 }
 
 function overlayRoots(config: BoxConfig): string[] {
-  const paths = config.filesystem.overlayPaths.length > 0 ? config.filesystem.overlayPaths : [process.env.HOME ?? "/home"];
-  return paths.filter((p) => existsSync(p));
+  return effectiveOverlaySpecs(config)
+    .filter((spec) => spec.clean || existsSync(spec.source))
+    .map((spec) => spec.path);
 }
 
 function isWhiteout(st: NonNullable<ReturnType<typeof lstatSync>>): boolean {
@@ -47,6 +49,7 @@ export function listChanges(config: BoxConfig): ChangesResult {
   let totalSize = 0;
   if (config.filesystem.mode !== "overlay") return { changes, totalSize };
   requireContainerUnlocked(config.name, config, "listing changes");
+  repairUpperPermissions(config);
   const p = boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   const roots = overlayRoots(config);
   roots.forEach((lower, index) => {
@@ -124,14 +127,17 @@ export function commitChanges(
     return result;
   }
   requireContainerUnlocked(config.name, config, "committing changes");
+  repairUpperPermissions(config);
   const p = boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
-  const roots = overlayRoots(config);
+  const specs = effectiveOverlaySpecs(config).filter((spec) => spec.clean || existsSync(spec.source));
+  const roots = specs.map((spec) => spec.path);
   const wanted = selectedPaths ? new Set(selectedPaths) : undefined;
   const { changes } = listChanges(config);
   for (const change of changes) {
     if (wanted && !wanted.has(change.path)) continue;
+    const spec = specs[change.index];
     const lower = roots[change.index];
-    if (!lower) {
+    if (!lower || !spec || spec.clean) {
       result.skipped++;
       continue;
     }
