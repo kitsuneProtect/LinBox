@@ -21,6 +21,7 @@ import type {
   BoxImportResult,
   BoxInfo,
   ChangesResult,
+  CommandLineRule,
   CommitResult,
   ConnectionsResult,
   ContainerStatus,
@@ -73,7 +74,8 @@ Usage:
                  [--anti-fingerprint|--no-anti-fingerprint]
                  [--fp-machine-id|--no-fp-machine-id] [--fp-passwd|--no-fp-passwd]
                  [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip]
-                 [--encrypt] [--password <pw>] [--encrypt-snapshots] [--no-auto-lock] [--ram-disk]
+                 [--encrypt] [--password <pw>] [--encrypt-snapshots] [--no-auto-lock] [--root-protection] [--no-root-protection] [--ram-disk]
+                 [--confidential|--no-confidential] [--cmdline-rule "exe=...;action=add;args=..."]... [--no-cmdline-rules]
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
@@ -103,7 +105,8 @@ Usage:
                  [--fp-machine-id|--no-fp-machine-id] [--fp-passwd|--no-fp-passwd]
                  [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip] [--no-gui] [--wayland-only]
                  [--encrypt|--no-encrypt] [--password <pw>] [--encrypt-snapshots|--no-encrypt-snapshots]
-                 [--auto-lock|--no-auto-lock] [--ram-disk|--no-ram-disk]
+                 [--auto-lock|--no-auto-lock] [--root-protection|--no-root-protection] [--ram-disk|--no-ram-disk]
+                 [--confidential|--no-confidential] [--cmdline-rule "..."|--no-cmdline-rules]
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow ...] [--dbus-deny ...]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
@@ -165,7 +168,7 @@ function parseFlags(args: string[]) {
       const next = args[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
         flags[a] = next;
-        if (/^--trigger-(init|start|stop|exit|recovery)$/.test(a)) {
+        if (/^--(trigger-(init|start|stop|exit|recovery)|cmdline-rule)$/.test(a)) {
           (repeated[a] ??= []).push(next);
         }
         i++;
@@ -352,6 +355,8 @@ function applySecurityFlags(sec: SecurityConfig, flags: Record<string, string | 
   }
   if (flags["--seccomp-allowlist"] === true) next.seccompMode = "allowlist";
   if (flags["--seccomp-deny"] === true) next.seccompMode = "deny";
+  if (flags["--confidential"] === true) next.confidential = true;
+  if (flags["--no-confidential"] === true) next.confidential = false;
   if (flags["--landlock"] === true) next.landlock.enabled = true;
   if (flags["--no-landlock"] === true) next.landlock.enabled = false;
   if (typeof flags["--landlock-mode"] === "string") {
@@ -474,12 +479,91 @@ function applyTriggerFlags(
   return touched ? next : current;
 }
 
-function applyProgramFlags(current: ProgramsConfig, flags: Record<string, string | boolean>): ProgramsConfig {
+function parseCmdlineRuleSpec(spec: string): CommandLineRule[] {
+  const t = spec.trim();
+  if (!t) throw new Error("Empty --cmdline-rule");
+  if (t.startsWith("{") || t.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(t);
+      return (Array.isArray(parsed) ? parsed : [parsed]) as CommandLineRule[];
+    } catch (error) {
+      throw new Error(`Invalid --cmdline-rule JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const rule: Record<string, unknown> = { action: "add" };
+  for (const part of t.split(";")) {
+    if (!part.trim()) continue;
+    const eq = part.indexOf("=");
+    if (eq < 0) throw new Error(`Invalid --cmdline-rule field (expected key=value): ${part}`);
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1);
+    const bool = /^(1|true|yes|y|on)$/i.test(val);
+    switch (key) {
+      case "exe":
+        rule.exe = val;
+        break;
+      case "action":
+        if (!["add", "remove", "replace", "set", "clear"].includes(val)) {
+          throw new Error(`Invalid --cmdline-rule action: ${val}`);
+        }
+        rule.action = val;
+        break;
+      case "args":
+        rule.args = val;
+        break;
+      case "match":
+        rule.match = val;
+        break;
+      case "at":
+        if (val !== "start" && val !== "end") throw new Error(`Invalid --cmdline-rule at: ${val}`);
+        rule.at = val;
+        break;
+      case "ifArg":
+        rule.ifArg = val;
+        break;
+      case "skipArg":
+        rule.skipArg = val;
+        break;
+      case "ifParent":
+        rule.ifParent = val;
+        break;
+      case "skipParent":
+        rule.skipParent = val;
+        break;
+      case "ifEmpty":
+        rule.ifEmpty = bool;
+        break;
+      case "ifNotEmpty":
+        rule.ifNotEmpty = bool;
+        break;
+      case "order":
+        rule.order = Number(val);
+        break;
+      case "id":
+        rule.id = val;
+        break;
+      case "disabled":
+        rule.disabled = bool;
+        break;
+      default:
+        throw new Error(`Unknown --cmdline-rule field: ${key}`);
+    }
+  }
+  if (!rule.exe) throw new Error("--cmdline-rule requires exe=...");
+  return [rule as unknown as CommandLineRule];
+}
+
+function applyProgramFlags(
+  current: ProgramsConfig,
+  flags: Record<string, string | boolean>,
+  repeated?: Record<string, string[]>,
+): ProgramsConfig {
   const next = normalizeProgramsConfig(current);
   let touched = false;
   if (flags["--no-programs"] === true) {
     next.force = [];
     next.start = [];
+    next.commandLine = [];
     touched = true;
   }
   for (const [flag, key] of [
@@ -492,7 +576,16 @@ function applyProgramFlags(current: ProgramsConfig, flags: Record<string, string
       touched = true;
     }
   }
-  return touched ? next : current;
+  if (flags["--no-cmdline-rules"] === true) {
+    next.commandLine = [];
+    touched = true;
+  }
+  const specs = repeated?.["--cmdline-rule"] ?? (typeof flags["--cmdline-rule"] === "string" ? [flags["--cmdline-rule"]] : []);
+  if (specs.length > 0) {
+    next.commandLine = [...next.commandLine, ...specs.flatMap(parseCmdlineRuleSpec)];
+    touched = true;
+  }
+  return touched ? normalizeProgramsConfig(next) : current;
 }
 
 function applyPrivilegedFlags(current: PrivilegedConfig, flags: Record<string, string | boolean>): PrivilegedConfig {
@@ -641,6 +734,8 @@ function applyEncryptionFlags(current: EncryptionInput, flags: Record<string, st
   if (flags["--no-encrypt-snapshots"] === true) next.encryptSnapshots = false;
   if (flags["--auto-lock"] === true) next.autoLock = true;
   if (flags["--no-auto-lock"] === true) next.autoLock = false;
+  if (flags["--root-protection"] === true) next.rootProtection = true;
+  if (flags["--no-root-protection"] === true) next.rootProtection = false;
   return next;
 }
 
@@ -732,7 +827,7 @@ async function main() {
         throw new Error(`--preset ${presetDef.name} requires --password or SANDBOX_CONTAINER_PASSWORD`);
       }
       const triggers = applyTriggerFlags(normalizeTriggersConfig({}), flags, repeated);
-      const programs = applyProgramFlags(normalizeProgramsConfig({}), flags);
+      const programs = applyProgramFlags(normalizeProgramsConfig({}), flags, repeated);
       const privileged = applyPrivilegedFlags(normalizePrivilegedConfig({}), flags);
       const isolation = applyIsolationFlags(normalizeIsolationConfig({}), flags);
       const limits: Record<string, unknown> = {};
@@ -855,7 +950,7 @@ async function main() {
       if (JSON.stringify(limits) !== JSON.stringify(box.config.limits)) patch.limits = limits;
       const triggers = applyTriggerFlags(box.config.triggers, flags, repeated);
       if (JSON.stringify(triggers) !== JSON.stringify(box.config.triggers)) patch.triggers = triggers;
-      const programs = applyProgramFlags(box.config.programs, flags);
+      const programs = applyProgramFlags(box.config.programs, flags, repeated);
       if (JSON.stringify(programs) !== JSON.stringify(box.config.programs)) patch.programs = programs;
       const privileged = applyPrivilegedFlags(box.config.privileged, flags);
       if (JSON.stringify(privileged) !== JSON.stringify(box.config.privileged)) patch.privileged = privileged;

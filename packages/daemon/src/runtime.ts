@@ -28,7 +28,7 @@ import type {
   NetworkConfig,
   NetworkStatus,
 } from "@sandbox/shared";
-import { DEFAULT_SECRET_MASK_PATHS } from "@sandbox/shared";
+import { DEFAULT_SECRET_MASK_PATHS, usesProtectedContainer } from "@sandbox/shared";
 import { boxPaths, dataDir } from "./paths";
 import { readConfig, readRuntime, writeRuntime, RpcError } from "./store";
 import { buildSeccompFilter } from "./seccomp";
@@ -94,7 +94,7 @@ function shellQuote(value: string): string {
 }
 
 function overlayIndexDirs(name: string, config: BoxConfig, index: number) {
-  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   const upper = path.join(p.upper, String(index));
   const work = path.join(p.work, String(index));
   ensureDir(upper);
@@ -206,6 +206,23 @@ export function ensureTransProxyBin(): string | null {
 export function ensureLauncherBin(): string | null {
   const src = fileURLToPath(new URL("../native/sandbox-launcher.c", import.meta.url));
   const bin = fileURLToPath(new URL("../bin/sandbox-launcher", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+export function ensureConfidentialInitBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-init.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-init", import.meta.url));
   try {
     if (!existsSync(src)) return null;
     if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
@@ -527,12 +544,59 @@ function traceLogPath(name: string, config: BoxConfig): string {
   return file;
 }
 
+function needsShim(config: BoxConfig): boolean {
+  return Boolean(
+    config.audit ||
+      config.trace ||
+      config.security?.confidential ||
+      (config.programs?.commandLine?.length ?? 0) > 0,
+  );
+}
+
+function hexField(value?: string): string {
+  return Buffer.from(value ?? "", "utf8").toString("hex");
+}
+
+function ensureCmdlineRulesFile(name: string, config: BoxConfig): string {
+  const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
+  ensureDir(p.root);
+  const file = path.join(p.root, "cmdline.rules");
+  const rules = [...(config.programs?.commandLine ?? [])]
+    .filter((r) => !r.disabled && r.exe)
+    .sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+  const lines = rules.map((r) => {
+    const flags = (r.ifEmpty ? 1 : 0) | (r.ifNotEmpty ? 2 : 0);
+    return [
+      hexField(r.exe),
+      r.action,
+      r.at === "start" ? "start" : "end",
+      String(flags),
+      hexField(r.match),
+      hexField(r.args),
+      hexField(r.ifParent),
+      hexField(r.skipParent),
+      hexField(r.ifArg),
+      hexField(r.skipArg),
+      String(r.order ?? 100),
+    ].join("\t");
+  });
+  writeFileSync(file, lines.join("\n") + (lines.length ? "\n" : ""), { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return file;
+}
+
 function auditPrefix(config: BoxConfig): string[] {
-  if ((!config.audit && !config.trace) || !ensureAuditLib()) return [];
+  if (!needsShim(config) || !ensureAuditLib()) return [];
   const envCmd = existsSync("/usr/bin/env") ? "/usr/bin/env" : "env";
   const out = [envCmd, "LD_PRELOAD=/tmp/.sandbox-audit.so"];
   if (config.audit) out.push("SANDBOX_AUDIT_LOG=/tmp/.sandbox-audit.log");
   if (config.trace) out.push("SANDBOX_TRACE=1", "SANDBOX_TRACE_LOG=/tmp/.sandbox-trace.log");
+  if (config.security?.confidential) out.push("SANDBOX_CONFIDENTIAL=1");
+  if ((config.programs?.commandLine?.length ?? 0) > 0) out.push("SANDBOX_CMDLINE_RULES=/tmp/.sandbox-cmdline.rules");
   return out;
 }
 
@@ -806,7 +870,7 @@ function buildBwrapArgs(
   opts?: { proxyEnvUrl?: string },
 ): string[] {
   const name = config.name;
-  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   ensureDir(p.root);
   ensureDir(p.upper);
   ensureDir(p.work);
@@ -935,7 +999,7 @@ function buildBwrapArgs(
     args.push("--tmpfs", p.root);
   }
 
-  const shimLib = config.audit || config.trace ? ensureAuditLib() : null;
+  const shimLib = needsShim(config) ? ensureAuditLib() : null;
   if (shimLib) {
     args.push("--ro-bind", shimLib, "/tmp/.sandbox-audit.so");
     if (config.audit) {
@@ -946,6 +1010,18 @@ function buildBwrapArgs(
       const traceFile = traceLogPath(name, config);
       args.push("--bind", traceFile, "/tmp/.sandbox-trace.log");
     }
+    if ((config.programs?.commandLine?.length ?? 0) > 0) {
+      const rulesFile = ensureCmdlineRulesFile(name, config);
+      args.push("--ro-bind", rulesFile, "/tmp/.sandbox-cmdline.rules");
+    }
+  }
+  let confidentialInit: string | null = null;
+  if (config.security?.confidential) {
+    confidentialInit = ensureConfidentialInitBin();
+    if (!confidentialInit) {
+      throw new RpcError("CONFIDENTIAL_INIT_FAILED", "Failed to build sandbox-init helper (gcc is required)");
+    }
+    args.push("--ro-bind", confidentialInit, "/tmp/.sandbox-init");
   }
 
   if (config.security.seccomp) {
@@ -982,12 +1058,17 @@ function buildBwrapArgs(
         "/tmp/.sandbox-trace.log",
       );
     }
+    if (config.security?.confidential) args.push("--setenv", "SANDBOX_CONFIDENTIAL", "1");
+    if ((config.programs?.commandLine?.length ?? 0) > 0) {
+      args.push("--setenv", "SANDBOX_CMDLINE_RULES", "/tmp/.sandbox-cmdline.rules");
+    }
   }
 
   args.push("--chdir", config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath());
 
   const command = commandOverride ?? config.command;
-  args.push("--", ...launcherArgs(config), "/bin/sh", "-c", command);
+  const initWrap = confidentialInit ? ["/tmp/.sandbox-init", "--"] : [];
+  args.push("--", ...launcherArgs(config), ...initWrap, "/bin/sh", "-c", command);
   return args;
 }
 
@@ -1599,7 +1680,7 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
   }
   const encBefore = config.encryption.enabled ? containerStatus(name, config) : null;
   const wasLocked = encBefore ? encBefore.locked || !encBefore.keyLoaded : false;
-  prepareContainerForStart(name, config, password);
+  await prepareContainerForStart(name, config, password);
   try {
     await prepareDesktopHost(name, config);
     const started = await startBoxInner(name, config, commandOverride);
@@ -2124,6 +2205,45 @@ export function findDescendantPid(rootPid: number): number | null {
   return fallback;
 }
 
+/**
+ * Confidential boxes run a dumpable sandbox-init supervisor (comm "sandbox-init")
+ * as the namespace entry point for nsenter; fall back to the leaf PID otherwise.
+ */
+export function findNamespaceEntryPid(rootPid: number): number | null {
+  try {
+    process.kill(rootPid, 0);
+  } catch {
+    return null;
+  }
+  const queue = [rootPid];
+  const seen = new Set<number>();
+  while (queue.length > 0) {
+    const pid = queue.shift()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    if (pid !== rootPid) {
+      try {
+        const comm = readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+        if (comm === "sandbox-init") return pid;
+      } catch {
+        /* exited */
+      }
+    }
+    try {
+      const raw = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim();
+      if (raw) {
+        for (const child of raw.split(/\s+/)) {
+          const n = Number(child);
+          if (Number.isFinite(n) && n > 0) queue.push(n);
+        }
+      }
+    } catch {
+      /* exited */
+    }
+  }
+  return findDescendantPid(rootPid);
+}
+
 function sandboxInnerCommand(config: BoxConfig, command: string): string[] {
   const commandPart = [...launcherArgs(config), ...auditPrefix(config), "/bin/sh", "-c", command];
   if (!config.security.seccomp) return commandPart;
@@ -2142,7 +2262,7 @@ export function buildRunningBoxCommand(
   rootPid: number,
   command: string,
 ): { target: number; args: string[]; env: Record<string, string> } | null {
-  const target = findDescendantPid(rootPid);
+  const target = findNamespaceEntryPid(rootPid);
   if (!target) return null;
   const cwd = config.workingDir && existsSync(config.workingDir) ? config.workingDir : homePath();
   const inner = sandboxInnerCommand(config, command);
@@ -2178,7 +2298,7 @@ export async function execInRunningBox(
   if (activeIsMicroVm(config)) {
     return execInMicroVm(config.name, config, command, timeoutMs, microVmEnv(config));
   }
-  const target = findDescendantPid(rootPid);
+  const target = findNamespaceEntryPid(rootPid);
   if (!target) {
     return {
       exitCode: null,
@@ -2228,7 +2348,7 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
     const res = await spawnInMicroVm(name, config, command, microVmEnv(config));
     return { mode: "spawned", pid: res.pid, startedAt: res.startedAt };
   }
-  const target = findDescendantPid(runtime.pid);
+  const target = findNamespaceEntryPid(runtime.pid);
   if (!target) throw new RpcError("NOT_RUNNING", `Box "${name}" has no live sandbox process`);
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
@@ -2413,7 +2533,10 @@ export function networkStatus(config: BoxConfig): NetworkStatus {
 }
 
 export function upperSize(name: string): number {
-  const upper = (() => { const c = readConfig(name); return boxPaths(name, c?.storagePath, c?.ramDisk); })().upper;
+  const upper = (() => {
+    const c = readConfig(name);
+    return boxPaths(name, c?.storagePath, c?.ramDisk, usesProtectedContainer(c?.encryption));
+  })().upper;
   if (!existsSync(upper)) return 0;
   let total = 0;
   const walk = (dir: string) => {

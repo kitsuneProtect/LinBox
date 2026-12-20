@@ -7,6 +7,7 @@ import type {
   ChangeEntry,
   ClipboardPolicy,
   ChangesResult,
+  CommandLineRule,
   CommitResult,
   ConnectionEntry,
   ConnectionsResult,
@@ -70,18 +71,18 @@ const LANDLOCK_ACCESS_LEVELS: LandlockAccess[] = ["read", "write", "full"];
 const INCOMING_MODES = ["deny", "allow"] as const;
 const FORM_FIELDS = [
   "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
-  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
   "network", "netMode", "netBackend", "proxy", "proxyMode",
   "dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers",
   "rules", "ports", "staticIp", "staticMac", "incoming",
   "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "dbusAllow", "dbusDeny",
   "nestedWayland", "clipboard", "pulseOnly", "protect",
-  "security", "seccomp", "seccompMode", "dropCaps",
+  "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
-  "programForce", "programStart", "privileged", "privUid", "privGid",
+  "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
@@ -90,18 +91,18 @@ const FORM_FIELDS = [
 type FormField = (typeof FORM_FIELDS)[number];
 const EDIT_FIELDS = [
   "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
-  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
   "network", "netMode", "netBackend", "proxy", "proxyMode",
   "dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers",
   "rules", "ports", "staticIp", "staticMac", "incoming",
   "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "dbusAllow", "dbusDeny",
   "nestedWayland", "clipboard", "pulseOnly", "protect",
-  "security", "seccomp", "seccompMode", "dropCaps",
+  "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
-  "programForce", "programStart", "privileged", "privUid", "privGid",
+  "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
@@ -156,19 +157,19 @@ function truncate(s: string, max: number): string {
 }
 
 const EDIT_TOGGLES = [
-  "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
   "network", "netMode", "netBackend", "proxyMode", "dnsEnabled", "dnsMode", "incoming",
   "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect",
-  "security", "seccomp", "seccompMode", "dropCaps",
+  "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "privileged", "isolationBackend", "audit", "trace",
 ] as const;
 const NEW_TOGGLES = [
-  "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
   "network", "netMode", "netBackend", "proxyMode", "dnsEnabled", "dnsMode", "incoming",
   "wayland", "x11", "audio", "gpu", "dbus", "dbusFilter", "nestedWayland", "clipboard", "pulseOnly", "protect",
-  "security", "seccomp", "seccompMode", "dropCaps",
+  "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "privileged", "isolationBackend", "audit", "trace",
@@ -207,13 +208,13 @@ const GROUP_CHILDREN: Record<GroupId, FormNode[]> = {
   gui: ["wayland", "x11", "audio", "gpu", "dbus"],
   protect: ["protect", "dbusFilter", "dbusAllow", "dbusDeny", "nestedWayland", "clipboard", "pulseOnly"],
   hardening: [
-    "security", "seccomp", "seccompMode", "dropCaps",
+    "security", "seccomp", "seccompMode", "dropCaps", "confidential",
     "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
     "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   ],
   privacy: ["maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp"],
   triggers: ["triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout"],
-  programs: ["programForce", "programStart"],
+  programs: ["programForce", "programStart", "cmdlineRules"],
   privileged: ["privileged", "privUid", "privGid"],
   isolation: ["isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel"],
   audit: ["audit", "trace"],
@@ -225,14 +226,14 @@ const GROUP_CHILDREN: Record<GroupId, FormNode[]> = {
 
 const NEW_TREE: FormNode[] = [
   "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
-  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
   "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy",
   "group:triggers", "group:programs", "group:privileged", "group:isolation", "group:limits", "group:audit",
 ];
 
 const EDIT_TREE: FormNode[] = [
   "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
-  "encrypt", "autoLock", "encryptSnapshots", "filesystem", "preset",
+  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
   "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy",
   "group:triggers", "group:programs", "group:privileged", "group:isolation", "group:limits", "group:audit",
 ];
@@ -293,6 +294,75 @@ function joinCmdList(values: string[] | undefined): string {
   return (values ?? []).join(" ;; ");
 }
 
+function formatCmdlineRules(rules: CommandLineRule[] | undefined): string {
+  return (rules ?? [])
+    .map((r) => {
+      const parts = [`exe=${r.exe}`, `action=${r.action}`];
+      if (r.args) parts.push(`args=${r.args}`);
+      if (r.match) parts.push(`match=${r.match}`);
+      if (r.at === "start") parts.push("at=start");
+      if (r.ifArg) parts.push(`ifArg=${r.ifArg}`);
+      if (r.skipArg) parts.push(`skipArg=${r.skipArg}`);
+      if (r.ifParent) parts.push(`ifParent=${r.ifParent}`);
+      if (r.skipParent) parts.push(`skipParent=${r.skipParent}`);
+      if (r.ifEmpty) parts.push("ifEmpty=1");
+      if (r.ifNotEmpty) parts.push("ifNotEmpty=1");
+      if (r.order !== undefined && r.order !== 100) parts.push(`order=${r.order}`);
+      return parts.join(";");
+    })
+    .join("\n");
+}
+
+function parseCmdlineRulesField(value: string): CommandLineRule[] {
+  const out: CommandLineRule[] = [];
+  const lines = value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (line.startsWith("{") || line.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(line);
+        out.push(...(Array.isArray(parsed) ? parsed : [parsed]));
+        continue;
+      } catch (error) {
+        throw new Error(`Command-line rules line ${li + 1}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const rule: Record<string, unknown> = { action: "add" };
+    for (const part of line.split(";")) {
+      if (!part.trim()) continue;
+      const eq = part.indexOf("=");
+      if (eq < 0) throw new Error(`Command-line rules line ${li + 1}: expected key=value`);
+      const key = part.slice(0, eq).trim();
+      const val = part.slice(eq + 1);
+      const bool = /^(1|true|yes|y|on)$/i.test(val);
+      switch (key) {
+        case "exe": rule.exe = val; break;
+        case "action":
+          if (!["add", "remove", "replace", "set", "clear"].includes(val)) throw new Error(`Command-line rules line ${li + 1}: invalid action ${val}`);
+          rule.action = val; break;
+        case "args": rule.args = val; break;
+        case "match": rule.match = val; break;
+        case "at":
+          if (val !== "start" && val !== "end") throw new Error(`Command-line rules line ${li + 1}: invalid at ${val}`);
+          rule.at = val; break;
+        case "ifArg": rule.ifArg = val; break;
+        case "skipArg": rule.skipArg = val; break;
+        case "ifParent": rule.ifParent = val; break;
+        case "skipParent": rule.skipParent = val; break;
+        case "ifEmpty": rule.ifEmpty = bool; break;
+        case "ifNotEmpty": rule.ifNotEmpty = bool; break;
+        case "order": rule.order = Number(val); break;
+        case "id": rule.id = val; break;
+        case "disabled": rule.disabled = bool; break;
+        default: throw new Error(`Command-line rules line ${li + 1}: unknown field ${key}`);
+      }
+    }
+    if (!rule.exe) throw new Error(`Command-line rules line ${li + 1}: exe=... is required`);
+    out.push(rule as unknown as CommandLineRule);
+  }
+  return out;
+}
+
 const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   name: "Name",
   description: "Description",
@@ -304,6 +374,7 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   encrypt: "Encrypt",
   autoLock: "Auto-lock",
   encryptSnapshots: "Encrypt snapshots",
+  rootProtection: "Root protection",
   filesystem: "Filesystem",
   preset: "Preset",
   network: "Network",
@@ -337,6 +408,7 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   seccomp: "Seccomp",
   seccompMode: "Seccomp mode",
   dropCaps: "Drop caps",
+  confidential: "Confidential",
   landlock: "Landlock",
   landlockMode: "Landlock mode",
   landlockAllow: "Landlock allow",
@@ -360,6 +432,7 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   triggerTimeout: "Trigger timeout ms",
   programForce: "Force programs",
   programStart: "Start programs",
+  cmdlineRules: "Command-line rules",
   privileged: "Privileged mode",
   privUid: "Privileged UID",
   privGid: "Privileged GID",
@@ -614,6 +687,7 @@ export function App() {
   const [fEncrypt, setFEncrypt] = createSignal(false);
   const [fAutoLock, setFAutoLock] = createSignal(true);
   const [fEncryptSnapshots, setFEncryptSnapshots] = createSignal(false);
+  const [fRootProtection, setFRootProtection] = createSignal(false);
   const [fMode, setFMode] = createSignal<FilesystemMode>("overlay");
   const [fNet, setFNet] = createSignal(false);
   const [fNetMode, setFNetMode] = createSignal<NetworkMode>("isolated");
@@ -646,6 +720,7 @@ export function App() {
   const [fSeccomp, setFSeccomp] = createSignal(true);
   const [fSeccompMode, setFSeccompMode] = createSignal<SeccompMode>("deny");
   const [fDropCaps, setFDropCaps] = createSignal(true);
+  const [fConfidential, setFConfidential] = createSignal(false);
   const [fLandlock, setFLandlock] = createSignal(false);
   const [fLandlockMode, setFLandlockMode] = createSignal<(typeof LANDLOCK_MODES)[number]>("denylist");
   const [fLandlockAllow, setFLandlockAllow] = createSignal("");
@@ -670,6 +745,7 @@ export function App() {
   const [fTrigTimeout, setFTrigTimeout] = createSignal("10000");
   const [fProgramForce, setFProgramForce] = createSignal("");
   const [fProgramStart, setFProgramStart] = createSignal("");
+  const [fCmdlineRules, setFCmdlineRules] = createSignal("");
   const [fPrivileged, setFPrivileged] = createSignal(false);
   const [fPrivUid, setFPrivUid] = createSignal("");
   const [fPrivGid, setFPrivGid] = createSignal("");
@@ -704,6 +780,7 @@ export function App() {
   const [eEncrypt, setEEncrypt] = createSignal(false);
   const [eAutoLock, setEAutoLock] = createSignal(true);
   const [eEncryptSnapshots, setEEncryptSnapshots] = createSignal(false);
+  const [eRootProtection, setERootProtection] = createSignal(false);
   const [eMode, setEMode] = createSignal<FilesystemMode>("overlay");
   const [eNet, setENet] = createSignal(false);
   const [eNetMode, setENetMode] = createSignal<NetworkMode>("isolated");
@@ -736,6 +813,7 @@ export function App() {
   const [eSeccomp, setESeccomp] = createSignal(true);
   const [eSeccompMode, setESeccompMode] = createSignal<SeccompMode>("deny");
   const [eDropCaps, setEDropCaps] = createSignal(true);
+  const [eConfidential, setEConfidential] = createSignal(false);
   const [eLandlock, setELandlock] = createSignal(false);
   const [eLandlockMode, setELandlockMode] = createSignal<(typeof LANDLOCK_MODES)[number]>("denylist");
   const [eLandlockAllow, setELandlockAllow] = createSignal("");
@@ -760,6 +838,7 @@ export function App() {
   const [eTrigTimeout, setETrigTimeout] = createSignal("10000");
   const [eProgramForce, setEProgramForce] = createSignal("");
   const [eProgramStart, setEProgramStart] = createSignal("");
+  const [eCmdlineRules, setECmdlineRules] = createSignal("");
   const [ePrivileged, setEPrivileged] = createSignal(false);
   const [ePrivUid, setEPrivUid] = createSignal("");
   const [ePrivGid, setEPrivGid] = createSignal("");
@@ -903,7 +982,7 @@ export function App() {
       case "protect":
         return `portal:${fProtect() ? "on" : "off"} nested:${fNestedWayland() ? "on" : "off"} clip:${fClipboard()} ${fPulseOnly() ? "pulse" : "full"} dbus:${fDbusFilter() ? "filter" : "full"}${fDbusAllow().trim() ? " +allow" : ""}${fDbusDeny().trim() ? " +deny" : ""}`;
       case "hardening":
-        return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fDropCaps() ? "" : " · caps:keep"} · landlock:${fLandlock() ? `${fLandlockMode()}${fLandlockNet() ? "+net" : ""}` : "off"} · ${fStrict() ? "strict" : "compat"}`;
+        return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fDropCaps() ? "" : " · caps:keep"}${fConfidential() ? " · conf" : ""} · landlock:${fLandlock() ? `${fLandlockMode()}${fLandlockNet() ? "+net" : ""}` : "off"} · ${fStrict() ? "strict" : "compat"}`;
       case "privacy": {
         const fp = [fFpMachineId() ? "id" : null, fFpPasswd() ? "passwd" : null, fFpMac() ? "mac" : null, fFpIp() ? "ip" : null].filter(Boolean);
         return [fMaskSecrets() ? "secrets" : null, fMaskPaths().trim() ? `paths:${splitCsvList(fMaskPaths()).length}` : null, fAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
@@ -923,6 +1002,7 @@ export function App() {
         const parts = [
           splitCmdList(fProgramForce()).length ? `force:${splitCmdList(fProgramForce()).length}` : null,
           splitCmdList(fProgramStart()).length ? `start:${splitCmdList(fProgramStart()).length}` : null,
+          fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
         ].filter(Boolean);
         return parts.length ? parts.join(" · ") : "off";
       }
@@ -974,7 +1054,7 @@ export function App() {
       case "protect":
         return `portal:${eProtect() ? "on" : "off"} nested:${eNestedWayland() ? "on" : "off"} clip:${eClipboard()} ${ePulseOnly() ? "pulse" : "full"} dbus:${eDbusFilter() ? "filter" : "full"}${eDbusAllow().trim() ? " +allow" : ""}${eDbusDeny().trim() ? " +deny" : ""}`;
       case "hardening":
-        return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eDropCaps() ? "" : " · caps:keep"} · landlock:${eLandlock() ? `${eLandlockMode()}${eLandlockNet() ? "+net" : ""}` : "off"} · ${eStrict() ? "strict" : "compat"}`;
+        return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eDropCaps() ? "" : " · caps:keep"}${eConfidential() ? " · conf" : ""} · landlock:${eLandlock() ? `${eLandlockMode()}${eLandlockNet() ? "+net" : ""}` : "off"} · ${eStrict() ? "strict" : "compat"}`;
       case "privacy": {
         const fp = [eFpMachineId() ? "id" : null, eFpPasswd() ? "passwd" : null, eFpMac() ? "mac" : null, eFpIp() ? "ip" : null].filter(Boolean);
         return [eMaskSecrets() ? "secrets" : null, eMaskPaths().trim() ? `paths:${splitCsvList(eMaskPaths()).length}` : null, eAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
@@ -994,6 +1074,7 @@ export function App() {
         const parts = [
           splitCmdList(eProgramForce()).length ? `force:${splitCmdList(eProgramForce()).length}` : null,
           splitCmdList(eProgramStart()).length ? `start:${splitCmdList(eProgramStart()).length}` : null,
+          eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
         ].filter(Boolean);
         return parts.length ? parts.join(" · ") : "off";
       }
@@ -1370,6 +1451,7 @@ Esc clears the selection.
     setFEncrypt(false);
     setFAutoLock(true);
     setFEncryptSnapshots(false);
+    setFRootProtection(false);
     setFMode("overlay");
     setFNet(false);
     setFNetMode("isolated");
@@ -1402,6 +1484,7 @@ Esc clears the selection.
     setFSeccomp(true);
     setFSeccompMode("deny");
     setFDropCaps(true);
+    setFConfidential(false);
     setFLandlock(false);
     setFLandlockMode("denylist");
     setFLandlockAllow("");
@@ -1426,6 +1509,7 @@ Esc clears the selection.
     setFTrigTimeout("10000");
     setFProgramForce("");
     setFProgramStart("");
+    setFCmdlineRules("");
     setFPrivileged(false);
     setFPrivUid("");
     setFPrivGid("");
@@ -1502,6 +1586,7 @@ Esc clears the selection.
             enabled: fEncrypt(),
             autoLock: fAutoLock(),
             encryptSnapshots: fEncryptSnapshots(),
+            rootProtection: fRootProtection(),
           },
           containerPassword,
           triggers: {
@@ -1515,6 +1600,7 @@ Esc clears the selection.
           programs: {
             force: splitCmdList(fProgramForce()),
             start: splitCmdList(fProgramStart()),
+            commandLine: parseCmdlineRulesField(fCmdlineRules()),
           },
           privileged: {
             enabled: fPrivileged(),
@@ -1568,6 +1654,7 @@ Esc clears the selection.
             seccompMode: fSeccompMode(),
             disableUserns: fStrict(),
             dropCaps: fDropCaps(),
+            confidential: fConfidential(),
             landlock: {
               enabled: fLandlock(),
               mode: fLandlockMode(),
@@ -1626,6 +1713,7 @@ Esc clears the selection.
     setEEncrypt(Boolean(c.encryption?.enabled));
     setEAutoLock(c.encryption?.autoLock ?? true);
     setEEncryptSnapshots(Boolean(c.encryption?.encryptSnapshots));
+    setERootProtection(Boolean(c.encryption?.rootProtection));
     setEMode(c.filesystem.mode);
     setENet(c.network.enabled);
     setENetMode(c.network.mode);
@@ -1658,6 +1746,7 @@ Esc clears the selection.
     setESeccomp(c.security.seccomp);
     setESeccompMode(c.security.seccompMode);
     setEDropCaps(c.security.dropCaps ?? true);
+    setEConfidential(Boolean(c.security.confidential));
     setELandlock(c.security.landlock.enabled);
     setELandlockMode(c.security.landlock.mode === "allowlist" ? "allowlist" : "denylist");
     setELandlockAllow(formatCsvList(c.security.landlock.allow));
@@ -1683,6 +1772,7 @@ Esc clears the selection.
     setETrigTimeout(String(c.triggers?.timeoutMs ?? 10000));
     setEProgramForce(joinCmdList(c.programs?.force));
     setEProgramStart(joinCmdList(c.programs?.start));
+    setECmdlineRules(formatCmdlineRules(c.programs?.commandLine));
     setEPrivileged(Boolean(c.privileged?.enabled));
     setEPrivUid(c.privileged?.uid !== undefined ? String(c.privileged.uid) : "");
     setEPrivGid(c.privileged?.gid !== undefined ? String(c.privileged.gid) : "");
@@ -1754,6 +1844,7 @@ Esc clears the selection.
       if (patch.security.seccomp !== undefined) setFSeccomp(patch.security.seccomp);
       if (patch.security.seccompMode !== undefined) setFSeccompMode(patch.security.seccompMode);
       if (patch.security.disableUserns !== undefined) setFStrict(patch.security.disableUserns);
+      if (patch.security.confidential !== undefined) setFConfidential(patch.security.confidential);
       const ll = patch.security.landlock;
       if (ll) {
         if (ll.enabled !== undefined) setFLandlock(ll.enabled);
@@ -1814,6 +1905,7 @@ Esc clears the selection.
       if (patch.encryption.enabled !== undefined) setFEncrypt(patch.encryption.enabled);
       if (patch.encryption.autoLock !== undefined) setFAutoLock(patch.encryption.autoLock);
       if (patch.encryption.encryptSnapshots !== undefined) setFEncryptSnapshots(patch.encryption.encryptSnapshots);
+      if (patch.encryption.rootProtection !== undefined) setFRootProtection(patch.encryption.rootProtection);
     }
     if (patch.audit !== undefined) setFAudit(patch.audit);
     if (patch.trace !== undefined) setFTrace(patch.trace);
@@ -1846,6 +1938,7 @@ Esc clears the selection.
       if (patch.security.seccomp !== undefined) setESeccomp(patch.security.seccomp);
       if (patch.security.seccompMode !== undefined) setESeccompMode(patch.security.seccompMode);
       if (patch.security.disableUserns !== undefined) setEStrict(patch.security.disableUserns);
+      if (patch.security.confidential !== undefined) setEConfidential(patch.security.confidential);
       const ll = patch.security.landlock;
       if (ll) {
         if (ll.enabled !== undefined) setELandlock(ll.enabled);
@@ -1906,6 +1999,7 @@ Esc clears the selection.
       if (patch.encryption.enabled !== undefined) setEEncrypt(patch.encryption.enabled);
       if (patch.encryption.autoLock !== undefined) setEAutoLock(patch.encryption.autoLock);
       if (patch.encryption.encryptSnapshots !== undefined) setEEncryptSnapshots(patch.encryption.encryptSnapshots);
+      if (patch.encryption.rootProtection !== undefined) setERootProtection(patch.encryption.rootProtection);
     }
     if (patch.audit !== undefined) setEAudit(patch.audit);
     if (patch.trace !== undefined) setETrace(patch.trace);
@@ -1973,6 +2067,7 @@ Esc clears the selection.
           enabled: eEncrypt(),
           autoLock: eAutoLock(),
           encryptSnapshots: eEncryptSnapshots(),
+          rootProtection: eRootProtection(),
         },
         filesystem: { ...box.config.filesystem, mode: eMode() },
         network: {
@@ -2002,6 +2097,7 @@ Esc clears the selection.
           seccompMode: eSeccompMode(),
           disableUserns: eStrict(),
           dropCaps: eDropCaps(),
+          confidential: eConfidential(),
           landlock: {
             enabled: eLandlock(),
             mode: eLandlockMode(),
@@ -2038,6 +2134,7 @@ Esc clears the selection.
         programs: {
           force: splitCmdList(eProgramForce()),
           start: splitCmdList(eProgramStart()),
+          commandLine: parseCmdlineRulesField(eCmdlineRules()),
         },
         privileged: { enabled: ePrivileged(), uid: privUid, gid: privGid },
         isolation: {
@@ -2573,6 +2670,8 @@ Esc clears the selection.
         return { get: fProgramForce, set: setFProgramForce };
       case "programStart":
         return { get: fProgramStart, set: setFProgramStart };
+      case "cmdlineRules":
+        return { get: fCmdlineRules, set: setFCmdlineRules };
       case "privUid":
         return { get: fPrivUid, set: setFPrivUid };
       case "privGid":
@@ -2686,6 +2785,8 @@ Esc clears the selection.
         return { get: eProgramForce, set: setEProgramForce };
       case "programStart":
         return { get: eProgramStart, set: setEProgramStart };
+      case "cmdlineRules":
+        return { get: eCmdlineRules, set: setECmdlineRules };
       case "privUid":
         return { get: ePrivUid, set: setEPrivUid };
       case "privGid":
@@ -3088,6 +3189,9 @@ Esc clears the selection.
           case "encryptSnapshots":
             setEEncryptSnapshots(!eEncryptSnapshots());
             return;
+          case "rootProtection":
+            setERootProtection(!eRootProtection());
+            return;
           case "preset": {
             const idx = (PRESET_NAMES as readonly string[]).indexOf(ePreset());
             const delta = name === "left" ? -1 : 1;
@@ -3211,6 +3315,9 @@ Esc clears the selection.
           }
           case "dropCaps":
             setEDropCaps(!eDropCaps());
+            return;
+          case "confidential":
+            setEConfidential(!eConfidential());
             return;
           case "landlock":
             setELandlock(!eLandlock());
@@ -3345,6 +3452,9 @@ Esc clears the selection.
           case "encryptSnapshots":
             setFEncryptSnapshots(!fEncryptSnapshots());
             return;
+          case "rootProtection":
+            setFRootProtection(!fRootProtection());
+            return;
           case "preset": {
             const idx = (PRESET_NAMES as readonly string[]).indexOf(fPreset());
             const delta = name === "left" ? -1 : 1;
@@ -3468,6 +3578,9 @@ Esc clears the selection.
           }
           case "dropCaps":
             setFDropCaps(!fDropCaps());
+            return;
+          case "confidential":
+            setFConfidential(!fConfidential());
             return;
           case "landlock":
             setFLandlock(!fLandlock());
@@ -3916,6 +4029,7 @@ Esc clears the selection.
       case "encrypt": return b(pick(fEncrypt, eEncrypt));
       case "autoLock": return b(pick(fAutoLock, eAutoLock));
       case "encryptSnapshots": return b(pick(fEncryptSnapshots, eEncryptSnapshots));
+      case "rootProtection": return b(pick(fRootProtection, eRootProtection));
       case "filesystem": return pick(fMode, eMode);
       case "preset": return pick(fPreset, ePreset);
       case "network": return b(pick(fNet, eNet));
@@ -3949,6 +4063,7 @@ Esc clears the selection.
       case "seccomp": return b(pick(fSeccomp, eSeccomp));
       case "seccompMode": return pick(fSeccompMode, eSeccompMode);
       case "dropCaps": return b(pick(fDropCaps, eDropCaps));
+      case "confidential": return b(pick(fConfidential, eConfidential));
       case "landlock": return b(pick(fLandlock, eLandlock));
       case "landlockMode": return pick(fLandlockMode, eLandlockMode);
       case "landlockAllow": return pick(fLandlockAllow, eLandlockAllow);
@@ -3972,6 +4087,7 @@ Esc clears the selection.
       case "triggerTimeout": return pick(fTrigTimeout, eTrigTimeout);
       case "programForce": return pick(fProgramForce, eProgramForce);
       case "programStart": return pick(fProgramStart, eProgramStart);
+      case "cmdlineRules": return pick(fCmdlineRules, eCmdlineRules);
       case "privileged": return b(pick(fPrivileged, ePrivileged));
       case "privUid": return pick(fPrivUid, ePrivUid);
       case "privGid": return pick(fPrivGid, ePrivGid);
@@ -4096,6 +4212,8 @@ Esc clears the selection.
         return <ToggleRow indent={indent} label="RAM disk" focused={field() === "ramDisk"} on={fRamDisk()} note="tmpfs data path (/dev/shm)" />;
       case "encrypt":
         return <ToggleRow indent={indent} label="Encrypt" focused={field() === "encrypt"} on={fEncrypt()} note="encrypted container (asks password)" />;
+      case "rootProtection":
+        return <ToggleRow indent={indent} label="Root protect" focused={field() === "rootProtection"} on={fRootProtection()} note="FUSE upper; plaintext only in private tmpfs" />;
       case "preset":
         return (
           <ChoiceRow
@@ -4200,6 +4318,8 @@ Esc clears the selection.
         );
       case "seccomp":
         return <ToggleRow indent={indent} label="Seccomp" focused={field() === "seccomp"} on={fSeccomp()} note="syscall filter" />;
+      case "confidential":
+        return <ToggleRow indent={indent} label="Confidential" focused={field() === "confidential"} on={fConfidential()} note="dumpable=0 + private supervisor (same-UID host)" />;
       case "seccompMode":
         return (
           <ChoiceRow
@@ -4230,6 +4350,8 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="Force cmds" value={fProgramForce()} focused={field() === "programForce"} placeholder="firefox ;; code (patterns)" />;
       case "programStart":
         return <FormTextRow indent={indent} label="Start cmds" value={fProgramStart()} focused={field() === "programStart"} placeholder="firefox ;; xterm (in box)" />;
+      case "cmdlineRules":
+        return <FormTextRow indent={indent} label="Cmdline rules" value={fCmdlineRules()} focused={field() === "cmdlineRules"} placeholder="exe=echo;action=add;args=--x (one per line)" />;
       case "privileged":
         return <ToggleRow indent={indent} label="Enabled" focused={field() === "privileged"} on={fPrivileged()} note="helper relays for ports <1024 / privileged mode" />;
       case "privUid":
@@ -4514,6 +4636,8 @@ Esc clears the selection.
         );
       case "seccomp":
         return <ToggleRow indent={indent} label="Seccomp" focused={eField() === "seccomp"} on={eSeccomp()} note="syscall filter" />;
+      case "confidential":
+        return <ToggleRow indent={indent} label="Confidential" focused={eField() === "confidential"} on={eConfidential()} note="dumpable=0 + private supervisor (same-UID host)" />;
       case "seccompMode":
         return (
           <ChoiceRow
@@ -4544,6 +4668,8 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="Force cmds" value={eProgramForce()} focused={eField() === "programForce"} placeholder="firefox ;; code (patterns)" />;
       case "programStart":
         return <FormTextRow indent={indent} label="Start cmds" value={eProgramStart()} focused={eField() === "programStart"} placeholder="firefox ;; xterm (in box)" />;
+      case "cmdlineRules":
+        return <FormTextRow indent={indent} label="Cmdline rules" value={eCmdlineRules()} focused={eField() === "cmdlineRules"} placeholder="exe=echo;action=add;args=--x (one per line)" />;
       case "privileged":
         return <ToggleRow indent={indent} label="Enabled" focused={eField() === "privileged"} on={ePrivileged()} note="helper relays for ports <1024 / privileged mode" />;
       case "privUid":
@@ -4586,6 +4712,8 @@ Esc clears the selection.
         return <ToggleRow indent={indent} label="Auto-lock" focused={eField() === "autoLock"} on={eAutoLock()} note="lock encrypted container on stop/exit" />;
       case "encryptSnapshots":
         return <ToggleRow indent={indent} label="Encrypt snaps" focused={eField() === "encryptSnapshots"} on={eEncryptSnapshots()} note="encrypt snapshots by default" />;
+      case "rootProtection":
+        return <ToggleRow indent={indent} label="Root protect" focused={eField() === "rootProtection"} on={eRootProtection()} note="FUSE upper; plaintext only in private tmpfs (immutable after init)" />;
       case "dnsEnabled":
         return <ToggleRow indent={indent} label="DNS enabled" focused={eField() === "dnsEnabled"} on={eDnsEnabled()} note="per-box DNS resolver in managed netns" />;
       case "dnsMode":

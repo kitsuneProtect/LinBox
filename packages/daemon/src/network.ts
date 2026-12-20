@@ -139,6 +139,7 @@ function parseProcNet(
   protocol: ConnectionEntry["protocol"],
   inodes: Map<string, ProcInfo>,
   out: ConnectionEntry[],
+  includeUnknown: boolean,
 ): void {
   const path = `/proc/${pid}/net/${file}`;
   if (!existsSync(path)) return;
@@ -158,8 +159,11 @@ function parseProcNet(
     const remote = parseAddress(cols[2], v6);
     const stateCode = cols[3].toUpperCase();
     const inode = cols[9];
-    const proc = inodes.get(inode);
-    if (!proc) continue;
+    let proc = inodes.get(inode);
+    if (!proc) {
+      if (!includeUnknown) continue;
+      proc = { pid: 0, comm: "?" };
+    }
     let state = TCP_STATES[stateCode] ?? stateCode;
     if (isUdp && stateCode === "07") state = "UNCONN";
     out.push({
@@ -185,13 +189,28 @@ export async function listConnections(config: BoxConfig): Promise<ConnectionsRes
   if (pids.length === 0) return { connections: [], running: true };
   const inodes = collectSocketInodes(pids);
   const connections: ConnectionEntry[] = [];
-  if (inodes.size > 0) {
-    // All processes of a box share one network namespace; pick the first PID to read its /proc/net.
-    const netPid = pids[0];
-    parseProcNet(netPid, "tcp", "tcp", inodes, connections);
-    parseProcNet(netPid, "tcp6", "tcp6", inodes, connections);
-    parseProcNet(netPid, "udp", "udp", inodes, connections);
-    parseProcNet(netPid, "udp6", "udp6", inodes, connections);
+  // Confidential boxes make /proc/<pid>/fd unreadable for non-ancestors (dumpable=0).
+  // In isolated/managed netns every socket in /proc/<pid>/net belongs to the box, so
+  // still show endpoints with an unknown process instead of dropping the list.
+  const includeUnknown = Boolean(config.security?.confidential) && config.network.mode !== "host";
+  const insidePid = (pid: number): boolean => {
+    try {
+      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      const raw = /^NSpid:\s+(.+)$/m.exec(status)?.[1] ?? "";
+      return raw.trim().split(/\s+/).length > 1;
+    } catch {
+      return false;
+    }
+  };
+  const netPid =
+    pids.find((pid) => insidePid(pid) && existsSync(`/proc/${pid}/net/tcp`)) ??
+    pids.find((pid) => existsSync(`/proc/${pid}/net/tcp`)) ??
+    pids[0];
+  if (netPid) {
+    parseProcNet(netPid, "tcp", "tcp", inodes, connections, includeUnknown);
+    parseProcNet(netPid, "tcp6", "tcp6", inodes, connections, includeUnknown);
+    parseProcNet(netPid, "udp", "udp", inodes, connections, includeUnknown);
+    parseProcNet(netPid, "udp6", "udp6", inodes, connections, includeUnknown);
   }
   // Resolve reverse DNS for remote IPs (deduplicated, cached, short timeout).
   const ips = [...new Set(connections.map((c) => c.remoteAddress).filter((ip) => !isUnspecified(ip)))];

@@ -18,6 +18,7 @@ import {
 import path from "node:path";
 import type { BoxConfig, SnapshotFileEntry, SnapshotInfo, SnapshotKind } from "@sandbox/shared";
 import { boxPaths } from "./paths";
+import { usesProtectedContainer } from "@sandbox/shared";
 import { readConfig, readRuntime, RpcError } from "./store";
 import {
   getContainerMasterKey,
@@ -120,7 +121,7 @@ function requireConfig(name: string): BoxConfig {
 }
 
 function boxAndSnapshots(name: string, cfg = requireConfig(name)) {
-  const p = boxPaths(name, cfg.storagePath, cfg.ramDisk);
+  const p = boxPaths(name, cfg.storagePath, cfg.ramDisk, usesProtectedContainer(cfg.encryption));
   const dir = path.join(p.root, "snapshots");
   return { cfg, p, dir };
 }
@@ -394,6 +395,9 @@ export function createSnapshot(name: string, opts: CreateSnapshotOptions = {}): 
   while (idTaken(id)) id = `${baseId}-${n++}`;
   const wantsEncrypt = opts.encrypt ?? cfg.encryption.encryptSnapshots;
   if (opts.native) {
+    if (usesProtectedContainer(cfg.encryption)) {
+      throw new RpcError("UNSUPPORTED", "Native snapshots are not supported with encryption.rootProtection; use incremental/full snapshots");
+    }
     if (wantsEncrypt) {
       throw new RpcError("INVALID_ARGUMENT", "Native btrfs/zfs snapshots cannot be encrypted; use an incremental or full snapshot");
     }
@@ -409,6 +413,7 @@ export function createSnapshot(name: string, opts: CreateSnapshotOptions = {}): 
     note: opts.note,
   };
   let tmpTar: string;
+  const snapRoot = usesProtectedContainer(cfg.encryption) ? p.overlay : p.root;
   const snarPath = path.join(dir, ".incremental.snar");
   const tempSnar = path.join(dir, `.tmp-${id}.snar`);
   if (opts.incremental) {
@@ -419,7 +424,7 @@ export function createSnapshot(name: string, opts: CreateSnapshotOptions = {}): 
     meta.parent = hasChain ? prev!.id : undefined;
     if (hasChain) copyFileSync(snarPath, tempSnar);
     tmpTar = path.join(dir, `.tmp-${id}.tar.gz`);
-    const args = [`--listed-incremental=${tempSnar}`, "-czf", tmpTar, "-C", p.root, "upper"];
+    const args = [`--listed-incremental=${tempSnar}`, "-czf", tmpTar, "-C", snapRoot, "upper"];
     const res = spawnSync("tar", args, { encoding: "utf8" });
     if (res.status !== 0) {
       try {
@@ -434,7 +439,7 @@ export function createSnapshot(name: string, opts: CreateSnapshotOptions = {}): 
     // A full snapshot also resets the incremental chain: capture the tar state so the
     // next incremental snapshot is relative to this full snapshot.
     tmpTar = path.join(dir, `.tmp-${id}.tar.gz`);
-    const res = spawnSync("tar", [`--listed-incremental=${tempSnar}`, "-czf", tmpTar, "-C", p.root, "upper"], {
+    const res = spawnSync("tar", [`--listed-incremental=${tempSnar}`, "-czf", tmpTar, "-C", snapRoot, "upper"], {
       encoding: "utf8",
     });
     if (res.status !== 0) {

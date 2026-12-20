@@ -21,6 +21,8 @@ import os from "node:os";
 import path from "node:path";
 import { isValidBoxName, normalizeBoxConfig, type BoxConfig, type BoxExportResult, type BoxImportResult } from "@sandbox/shared";
 import { boxPaths, dataDir } from "./paths";
+import { usesProtectedContainer } from "@sandbox/shared";
+import { isProtectedMountActive } from "./protected-mount";
 import { readConfig, readRuntime, writeConfig, RpcError } from "./store";
 import { decryptFileTo, keyFromPasswordHeader, passwordKdf, readEncryptedHeader, writeEncryptedFile } from "./crypto";
 
@@ -240,7 +242,11 @@ export function exportBox(name: string, opts: ExportBoxOptions = {}): BoxExportR
   if (runtime.status === "running") {
     throw new RpcError("ALREADY_RUNNING", `Stop box "${name}" before exporting it`);
   }
-  const p = boxPaths(name, cfg.storagePath, cfg.ramDisk);
+  const protectedMode = usesProtectedContainer(cfg.encryption);
+  if (protectedMode && isProtectedMountActive(name, cfg)) {
+    throw new RpcError("ALREADY_UNLOCKED", `Lock the container for "${name}" before exporting a root-protected box`);
+  }
+  const p = boxPaths(name, cfg.storagePath, cfg.ramDisk, protectedMode);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
   const requestedFormat = normalizeArchiveFormat(opts.format);
   let outPath: string;
@@ -469,7 +475,8 @@ export function importBox(opts: ImportBoxOptions): BoxImportResult {
       throw new RpcError("ALREADY_EXISTS", `Box "${targetName}" already exists`);
     }
     const normalized = normalizeBoxConfig({ ...(rawConfig as BoxConfig), name: targetName, storagePath: undefined });
-    const target = boxPaths(targetName, undefined, normalized.ramDisk);
+    const protectedMode = usesProtectedContainer(normalized.encryption);
+    const target = boxPaths(targetName, undefined, normalized.ramDisk, protectedMode);
     if (existsSync(target.root) && readdirSync(target.root).length > 0) {
       throw new RpcError("ALREADY_EXISTS", `Data path already exists and is not empty: ${target.root}`);
     }
@@ -481,7 +488,14 @@ export function importBox(opts: ImportBoxOptions): BoxImportResult {
       const res = spawnSync("cp", ["-a", src, dst], { encoding: "utf8" });
       if (res.status !== 0) throw new RpcError("IMPORT_FAILED", (res.stderr || res.stdout || "cp failed").trim());
     };
-    copyData("upper", target.upper);
+    const hasUpperData = existsSync(path.join(dataDirStaging, "upper"));
+    if (protectedMode && hasUpperData) {
+      throw new RpcError(
+        "INVALID_IMAGE",
+        "Root-protected container image contains plaintext upper; export the box while its container is locked",
+      );
+    }
+    if (!protectedMode) copyData("upper", target.upper);
     copyData("container", path.join(target.root, "container"));
     copyData("microvm", path.join(target.root, "microvm"));
     copyData("snapshots", path.join(target.root, "snapshots"));
@@ -511,7 +525,7 @@ export function importBox(opts: ImportBoxOptions): BoxImportResult {
     const dataFile = path.join(containerDir, "data.enc");
     if (existsSync(headerFile)) {
       const hasUpper = existsSync(target.upper);
-      const locked = existsSync(dataFile) || !hasUpper;
+      const locked = protectedMode ? true : existsSync(dataFile) || !hasUpper;
       let size: number | undefined;
       if (locked && existsSync(dataFile)) {
         try {

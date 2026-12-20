@@ -111,6 +111,7 @@ export function listProcesses(config: BoxConfig): ProcessesResult {
     if (!info) continue;
     if (info.nspid.length === 1) continue;
     if (info.name === "bwrap" && info.nspid.length > 1 && info.nspid[info.nspid.length - 1] === 1) continue;
+    if (info.name === "sandbox-init") continue;
     procs.set(pid, info);
   }
 

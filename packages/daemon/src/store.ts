@@ -15,12 +15,14 @@ import {
   normalizeProgramsConfig,
   normalizeSecurityConfig,
   normalizeTriggersConfig,
+  usesProtectedContainer,
   type BoxConfig,
   type BoxInfo,
   type BoxRuntime,
   type CreateBoxInput,
 } from "@sandbox/shared";
 import { boxConfigPath, boxPaths, boxesConfigDir, boxesDataDir, resolveStoragePath } from "./paths";
+import { isProtectedMountActive } from "./protected-mount";
 import { validateNetworkConfig } from "./netns";
 
 function ensureDir(dir: string) {
@@ -181,6 +183,9 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     if (runtime.status === "running") {
       throw new RpcError("ALREADY_RUNNING", "Stop the box before changing its data path");
     }
+    if (current.encryption.enabled && current.encryption.rootProtection && isProtectedMountActive(name, current)) {
+      throw new RpcError("ALREADY_RUNNING", "Lock the protected container before changing its data path");
+    }
     if (existsSync(oldRoot)) {
       if (existsSync(newRoot)) {
         if (readdirSync(newRoot).length > 0) {
@@ -212,6 +217,12 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     ...current.encryption,
     ...(patch.encryption ?? {}),
   });
+  if (current.encryption.enabled && nextEncryption.rootProtection !== current.encryption.rootProtection) {
+    throw new RpcError(
+      "INVALID_ARGUMENT",
+      "encryption.rootProtection cannot be changed after the container is enabled; create a new box instead",
+    );
+  }
   if (current.encryption.enabled && !nextEncryption.enabled) {
     const containerDir = `${newRoot}/container`;
     const headerFile = `${containerDir}/header.json`;
@@ -333,7 +344,7 @@ export function getBox(name: string): BoxInfo {
   const config = readConfig(name);
   if (!config) throw new RpcError("NOT_FOUND", `Box "${name}" not found`);
   const runtime = readRuntime(name);
-  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   return {
     config,
     runtime,

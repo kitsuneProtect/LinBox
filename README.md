@@ -60,6 +60,7 @@ bun run cli -- list         # CLI
 | GNU tar | снапшоты, `.box`, архивы |
 | gcc + libc-заголовки | сборка helper'ов при первом использовании |
 | libdbus-1 | фильтрующий D-Bus proxy |
+| fuse3 (`libfuse3`, `fusermount3`) + OpenSSL `libcrypto` | `sandbox-fuse` для `encryption.rootProtection` |
 | cgroup v2 (опционально) | лимиты памяти/CPU/PID/IO |
 
 Опционально: `slirp4netns` (fallback сети), `wlroots 0.20` + Wayland (вложенный Wayland), `btrfs-progs`/ZFS (native-снапшоты), `7z` (архивы), setuid `sandbox-privhelper` (порты `<1024`), `sandbox-nethelper` (veth), QEMU/KVM + гостевое ядро + `zstd` + `e2fsprogs` (microVM).
@@ -255,7 +256,7 @@ $CLI exec vmbox -- 'uname -r; cat /proc/cmdline'
 | **Compatibility** | compat seccomp и полный GUI (Wayland/X11/audio/GPU/D-Bus), host clipboard, full audio |
 | **Virtualization** | `isolation.backend = "microvm"` — KVM microVM (QEMU `-M microvm`) со своим гостевым ядром и ext4-диском; пресет `virtual` |
 | **Encrypted** | шифрованный контейнер AES-256-GCM/scrypt; требует пароль |
-| **Confidential** | шифрованный контейнер + `autoLock` + шифрованные снапшоты |
+| **Confidential** | шифрованный контейнер + `autoLock` + шифрованные снапшоты + `rootProtection` (FUSE) + `confidential` (dumpable=0, `sandbox-init`) |
 
 Кратко о профилях:
 
@@ -266,7 +267,7 @@ $CLI exec vmbox -- 'uname -r; cat /proc/cmdline'
 - **`private-compat`** — маскировка секретов и anti-fingerprint + полный GUI (Wayland/X11/audio/GPU, host clipboard, full audio), D-Bus filter.
 - **`compat`** — compat seccomp + полный GUI, D-Bus filter; для Chromium/Electron и desktop-приложений.
 - **`virtual`** — microVM-бэкенд (QEMU `-M microvm`, KVM): отдельное гостевое ядро, ext4-диск `root.img`, headless, сеть isolated. Требует `/dev/kvm`, QEMU и гостевое ядро; подробности — в разделе [Ограничения](#ограничения) и `sandbox microvm`.
-- **`vault`** — compat GUI + шифрованный контейнер, `autoLock` и шифрованные снапшоты; требует `--password` / `SANDBOX_CONTAINER_PASSWORD` (в TUI — запрос пароля).
+- **`vault`** — compat GUI + шифрованный контейнер, `autoLock`, шифрованные снапшоты, `rootProtection` (FUSE) и `confidential` (dumpable=0 + `sandbox-init`); требует `--password` / `SANDBOX_CONTAINER_PASSWORD` (в TUI — запрос пароля).
 
 ```sh
 $CLI presets
@@ -276,6 +277,8 @@ $CLI create private --preset private
 $CLI create compat --preset compat
 $CLI create virtual --preset virtual
 $CLI create vault --preset vault --password 's3cret'
+$CLI create prot --encrypt --root-protection --password 's3cret'
+$CLI create conf --confidential --cmdline-rule 'exe=echo;action=add;args=--x;at=start'
 $CLI update compat --preset hardened --no-gpu    # update: явные флаги переопределяют поля пресета
 $CLI update private --preset privacy             # deprecated-алиас → private (warning)
 ```
@@ -355,9 +358,12 @@ Backend'ы: `pasta` (по умолчанию, IPv4/IPv6, rootless), `slirp4netns
 
 - **Триггеры** (`triggers.{init,start,stop,exit,recovery}`, `timeoutMs`): host-команды `/bin/sh -c` с окружением `SANDBOX_BOX`, `SANDBOX_EVENT`, `SANDBOX_BOX_ROOT`; вывод и код возврата пишутся в `log.txt`.
 - **Programs / force rules**: `programs.force` сопоставляются с `sandbox launch -- <cmd>` (точная команда, basename или glob), `programs.start` запускаются внутри песочницы после старта.
+- **CustomProcessCommandLine** (`programs.commandLine`): правила `exe` (glob по basename), `action: add|remove|replace|set|clear`, `args`, `match`, `at: start|end`, условия `ifArg/skipArg/ifParent/skipParent/ifEmpty/ifNotEmpty`, `order`; применяются LD_PRELOAD-шимом к динамическим бинарникам (`execve/execvp/execvpe/execveat/execl*/posix_spawn*`). CLI: `--cmdline-rule 'exe=echo;action=add;args=--x;at=start'` (повторяемый) или JSON; `--no-cmdline-rules`; TUI: `Programs → Cmdline rules`.
 - **Приватность**: `--mask-secrets` маскирует `~/.ssh`, `~/.gnupg`, keyrings; `--mask-paths` — свои пути; `--anti-fingerprint` подменяет machine-id, passwd/group, hostname, MAC/IP (MAC/IP — только в managed-сети).
 - **Лимиты cgroup v2**: `--memory`, `--memory-high`, `--swap-max`, `--pids`, `--cpu`, `--cpu-weight`, `--io-weight`, `--io-max`, `--cpuset-cpus`, `--cpuset-mems`; `--process-memory` — `RLIMIT_AS` через `sandbox-launcher`.
 - **Privileged helper**: setuid `sandbox-privhelper` для портов `<1024` и `--privileged`; `--priv-uid/--priv-gid` задают UID/GID внутри userns.
+- **Confidential Box**: `--confidential` / `--no-confidential`, TUI `Hardening → Confidential`; включается в пресете `vault`.
+- **Root protection**: `--root-protection` / `--no-root-protection`, TUI `Root protect`; включается в пресете `vault`.
 
 ### MicroVM (пресет `virtual`)
 
@@ -388,7 +394,7 @@ BoxConfig
 │            staticIp, staticMac, incoming: deny|allow }
 ├─ gui { enabled, wayland, x11, audio, gpu, dbus, dbusFilter, dbusAllow[], dbusDeny[],
 │        audioPolicy: full|pulse, clipboard: host|private|none, nestedWayland, protect }
-├─ security { seccomp, seccompMode: deny|allowlist, disableUserns, dropCaps,
+├─ security { seccomp, seccompMode: deny|allowlist, disableUserns, dropCaps, confidential,
 │             landlock { enabled, mode: denylist|allowlist, allow[], deny[],
 │                        access: read|write|full, network { enabled, connectPorts[], bindPorts[] } } }
 ├─ privacy { maskSecrets, maskPaths[], antiFingerprint, fingerprint { machineId, passwd, mac, ip } }
@@ -396,9 +402,10 @@ BoxConfig
 ├─ limits { memoryMb, memoryHighMb, memorySwapMaxMb, processMemoryMb, pidsMax,
 │           cpuPercent, cpuWeight, ioWeight, ioMax, cpusetCpus, cpusetMems }
 ├─ privileged { enabled, uid?, gid? }
-├─ encryption { enabled, autoLock, encryptSnapshots }
+├─ encryption { enabled, autoLock, encryptSnapshots, rootProtection }
 ├─ triggers { init[], start[], stop[], exit[], recovery[], timeoutMs }
-├─ programs { force[], start[] }
+├─ programs { force[], start[], commandLine[] { exe, action, args?, match?, at?,
+│             ifArg?, skipArg?, ifParent?, skipParent?, ifEmpty?, ifNotEmpty?, order? } }
 ├─ audit, trace, env{}, ramDisk, storagePath?
 └─ createdAt, updatedAt
 ```
@@ -414,8 +421,9 @@ BoxConfig
 ├─ daemon.log
 ├─ microvm/initramfs-*.cpio.gz
 └─ boxes/<name>/
-   ├─ upper/0/...  work/0/...        # overlayfs
-   ├─ log.txt  audit.log  trace.log
+   ├─ upper/0/...  work/0/...        # overlayfs (без rootProtection)
+   ├─ overlay/                       # FUSE-монт upper/ + work/ при rootProtection
+   ├─ log.txt  audit.log  trace.log  cmdline.rules  protected-mount.log
    ├─ runtime.json  dns-stats.json  seccomp.bpf  landlock.conf
    ├─ machine-id  passwd  group  hostname  mask-empty
    ├─ snapshots/                     # *.tar.gz, *.tar.gz.enc, *.json
@@ -437,6 +445,8 @@ $XDG_RUNTIME_DIR/sandbox/sandboxd.sock
 | Возможность | Поведение |
 |---|---|
 | **Шифрованный контейнер** | `encryption.enabled`; пароль → scrypt → ключ, оборачивающий случайный 256-битный master key (AES-256-GCM). При lock `upper/` → `container/data.enc`; `autoLock` блокирует при stop/exit; `backup-key` сохраняет recovery-файл (0600). Пароль не хранится; после рестарта демона ключ нужно ввести снова |
+| **Root protection while mounted** | `encryption.rootProtection`: `sandbox-fuse` (FUSE/fuse3) держит plaintext `upper/` и `work/` в private tmpfs и отдаёт их через mount `<box>/overlay` только daemon и его потомкам (box, tar/cp); host-процессы получают EACCES; `container/data.enc` остаётся на диске. `unlock` монтирует, `lock`/`autoLock` снимает mount. Требует `fuse3`, `libcrypto`, `gcc`; значение фиксируется при создании контейнера |
+| **Confidential Box** | `security.confidential`: LD_PRELOAD shim ставит `PR_SET_DUMPABLE=0` процессам бокса; dumpable `sandbox-init` остаётся точкой входа для `nsenter`/exec/PTY. Host-процессы того же UID не читают `/proc/<pid>/fd`, `mem`, `environ`; Yama `ptrace_scope=1` усиливает защиту |
 | **Снапшоты** | только для остановленной песочницы: `full`, `incremental`, `native` (btrfs/zfs), `encrypted`; selective recovery через `--path 0/home/user/file`; удаление родителя incremental-цепочки запрещено |
 | **`.box` образ** | один файл: `SBXBOX0\n` + tar.gz (plain) или `SBXENC1` (scrypt+AES-256-GCM); manifest + config + upper/container + snapshots; импорт умеет `--name`, сохраняет locked-состояние |
 | **Архивы** | `tar`, `tar.gz`, `tar.xz`, `7z`; шифрование только для `.box` |
@@ -551,6 +561,9 @@ $CLI import portable-secret.box --name portable-secret-copy --password 'img-pw'
 - **X11** небезопасен (скриншоты/кейлоггинг/общий clipboard); для защиты отключайте `--no-x11` и используйте nested Wayland + `--protect`.
 - **Secure erase** — best effort (CoW-ФС, SSD wear-leveling, снапшоты).
 - **Шифрованный контейнер:** пароль не хранится; после рестарта демона ключ нужно ввести снова.
+- **Root protection:** требует `fuse3`/`libfuse3`, `libcrypto` и `gcc`; plaintext `upper/` живёт только в private tmpfs; при аварийном завершении демона незафиксированные изменения теряются (`data.enc` остаётся от последнего lock); `rootProtection` нельзя изменить после создания контейнера; экспорт защищённого бокса возможен только в locked-состоянии; native-снапшоты недоступны; при lock временный tar на диске удаляется после шифрования.
+- **Confidential Box:** `PR_SET_DUMPABLE=0` ставится шимом только динамическим бинарникам (статические/musl не защищены); host-процесс того же UID всё ещё видит записи `/proc` и может слать сигналы; полный паритет — отдельный UID/root-хелпер или LSM (`hidepid` требует root); в microVM не применяется.
+- **CustomProcessCommandLine:** только динамические бинарники через LD_PRELOAD; статические обходят; не средство безопасности; в microVM не применяется.
 - **Порты `<1024` и privileged mode** требуют setuid `sandbox-privhelper`; veth — `sandbox-nethelper`.
 - **Native snapshots btrfs/zfs** требуют подходящей ФС и прав; иначе используйте incremental.
 

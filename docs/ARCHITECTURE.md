@@ -34,10 +34,10 @@ Long-running per-user daemon listening on a Unix socket
 | `boxes.clearTrace` | `{name}` | `{cleared}` — очистить trace.log |
 | `boxes.changes` | `{name}` | `{changes: ChangeEntry[], totalSize}` — diff of upperdir against host overlay roots |
 | `boxes.commit` | `{name, paths?, deleteOnHost?}` | `{committed, deleted, skipped, errors}` — copy selected/all changes to host |
-| `boxes.container` | `{name}` | `ContainerStatus` — enabled/initialized/locked/keyLoaded/autoLock/encryptSnapshots/size/backup |
-| `boxes.containerInit` | `{name, password}` | `ContainerStatus` — generate master key, wrap with scrypt+AES-GCM, cache key |
-| `boxes.containerUnlock` | `{name, password}` | `ContainerStatus` — decrypt `data.enc`, restore `upper/`, cache key |
-| `boxes.containerLock` | `{name, password?}` | `ContainerStatus` — encrypt `upper/` to `data.enc`, remove plaintext (password only if key not cached) |
+| `boxes.container` | `{name}` | `ContainerStatus` — enabled/initialized/locked/keyLoaded/autoLock/encryptSnapshots/rootProtection/mounted/size/backup |
+| `boxes.containerInit` | `{name, password}` | `ContainerStatus` — generate master key, wrap with scrypt+AES-GCM, cache key; rootProtection mounts FUSE with private tmpfs |
+| `boxes.containerUnlock` | `{name, password}` | `ContainerStatus` — decrypt `data.enc` into `upper/` (or into private tmpfs via `sandbox-fuse` for rootProtection), cache key |
+| `boxes.containerLock` | `{name, password?}` | `ContainerStatus` — encrypt `upper/` to `data.enc`, remove plaintext (or unmount FUSE for rootProtection; password only if key not cached) |
 | `boxes.containerBackup` | `{name, password?, out?}` | `{path, masterKey, createdAt}` — write 0600 recovery file |
 | `boxes.secureErase` | `{name, snapshots?, logs?, passes?}` | `{wiped, bytes, snapshots, logs}` — overwrite upper/work/container data, optional snapshots/logs |
 | `boxes.export` | `{name, path?, format?, encrypt?, password?, snapshots?}` | `{path, size, encrypted}` — `.box` image or `tar`/`tar.gz`/`tar.xz`/`7z` archive (box stopped) |
@@ -146,6 +146,20 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   modules/kexec, clock/time/reboot/syslog, open_by_handle_at, memfd_secret, etc.; strict mode
   adds ptrace/chroot/unshare; compat allows them for Chromium). `seccompMode = "allowlist"`
   allows only the generated safe syscall set and returns EPERM for everything else.
+- Confidential Box (`security.confidential`): `sandbox-init.c` (bound as `/tmp/.sandbox-init`)
+  wraps `/bin/sh -c <command>` as a dumpable supervisor (`PR_SET_DUMPABLE=1`, comm
+  `sandbox-init`); the LD_PRELOAD shim (`SANDBOX_CONFIDENTIAL=1`) sets `PR_SET_DUMPABLE=0` in
+  dynamic box processes. `findNamespaceEntryPid()` targets the supervisor for nsenter
+  (`exec`/spawn/PTY); `boxes.processes` hides it. Static binaries bypass the shim; host
+  same-UID processes still see `/proc` entries and can send signals; Yama `ptrace_scope=1`
+  strengthens the partial protection.
+- CustomProcessCommandLine (`programs.commandLine`): `ensureCmdlineRulesFile()` writes
+  `<box>/cmdline.rules` (hex-encoded tab-separated rules), bind-mounted read-only as
+  `/tmp/.sandbox-cmdline.rules` and passed via `SANDBOX_CMDLINE_RULES`. The LD_PRELOAD shim
+  applies rules to dynamic binaries in `execve/execv/execvp/execvpe/execveat/execl*/execle/
+  posix_spawn/posix_spawnp` (exe glob, add/remove/replace/set/clear, placement, argument/parent
+  conditions, order); static binaries bypass it. Shim is injected when audit, trace,
+  confidential or commandLine rules are enabled.
 - Launcher (`packages/daemon/native/sandbox-launcher.c`): bound into the box as
   `/tmp/.sandbox-launcher` when Landlock or per-process memory limit is enabled. Applies
   `RLIMIT_AS` (`limits.processMemoryMb`), then Landlock rules from `landlock.conf`
@@ -326,13 +340,26 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   - `crypto.ts`: SBXENC1 streaming file format (`magic | 4-byte header length | JSON header | iv(12) |
     ciphertext | tag(16)`, AES-256-GCM with header as AAD); scrypt KDF (N=32768, r=8, p=1,
     maxmem 128 MiB); random-overwrite `wipeFile`.
-  - `container.ts`: encrypted upper container (gocryptfs-like, no FUSE). `header.json` stores
-    scrypt KDF params + AES-GCM-wrapped random master key (`CONTAINER_AAD`); `state.json` tracks
-    `locked`/`size`; locked upper is a gzip tar encrypted to `container/data.enc` (raw master key).
+  - `container.ts`: encrypted upper container. `header.json` stores scrypt KDF params +
+    AES-GCM-wrapped random master key (`CONTAINER_AAD`); `state.json` tracks `locked`/`size`;
+    locked upper is a gzip tar encrypted to `container/data.enc` (raw master key).
     `prepareContainerForStart` requires initialized container, unlocks with password when locked,
     or re-loads the key when the daemon restarted (key cache is in-memory only). `stopBox`,
     managed `finalize` and non-managed child exit call `autoLockContainer` when
     `encryption.autoLock` is true. `containerBackupKey` exports a 0600 recovery JSON.
+  - Root protection (`encryption.rootProtection`): `protected-mount.ts` starts `sandbox-fuse`
+    (`native/sandbox-fuse.c`, libfuse3 + OpenSSL `libcrypto`). It mounts FUSE at `<box>/overlay`
+    in the host mount namespace, then forks a child that unshares user+mount namespaces, mounts
+    a private tmpfs, decrypts `container/data.enc` (opened before the namespace switch) and
+    extracts `upper/` + `work/` there; FUSE serves `overlay/upper` and `overlay/work` only to the
+    daemon and its descendants (PID ancestry check) — other same-UID host processes get EACCES.
+    `boxPaths(..., protectedOverlay=true)` maps `upper`/`work` to `<box>/overlay/{upper,work}`;
+    bwrap uses those as overlay upper/work (same FUSE filesystem), `changes`/`snapshots`/`export`
+    go through the mount. `data.enc` stays on disk until `lock` (tar of FUSE upper → encrypt →
+    stop helper → unmount). Helper parent is a supervisor with `PR_SET_DUMPABLE=0`; key is passed
+    over stdin pipe and zeroed after extraction. `rootProtection` cannot be changed after the
+    container is enabled; protected exports require a locked container; native snapshots are
+    rejected; crash before lock keeps the previous `data.enc` (changes since last lock lost).
   - `snapshots.ts`: `SnapshotMeta` sidecar JSON per snapshot (`kind: full|incremental|btrfs|zfs`,
     `parent`, `file`, `encrypted`, `keyMode`, native paths). Full snapshots tar `upper/` with
     `--listed-incremental` into a temp snar that replaces `.incremental.snar` on success, so the
@@ -346,7 +373,8 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
     Native btrfs snapshots run `btrfs subvolume snapshot -r <upper> snapshots/<id>.btrfs`
     (requires upper to be a subvolume + CAP_SYS_ADMIN); ZFS snapshots run
     `zfs snapshot <dataset>@sandbox-<name>-<id>` and read `upper/` from `.zfs/snapshot/...`.
-    Native snapshots cannot be encrypted.
+    Native snapshots cannot be encrypted and are rejected for root-protected containers
+    (FUSE mount is not a btrfs/zfs subvolume).
   - `maintenance.ts`: secure erase wipes regular files in `upper/`, `work/`, `container/data.enc`
     (and `.tmp`) with random bytes, removes trees, recreates empty dirs (or keeps locked container
     empty), optionally wipes snapshot files/logs.
@@ -419,7 +447,9 @@ returns `write`/`resize`/`close` methods while delivering snapshot/data/exit eve
 `create`/`update` accept `--net-backend auto|pasta|slirp4netns|veth`, `--mask-secrets`,
 `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` (and `--no-*`),
 `--encrypt/--no-encrypt`, `--password`, `--encrypt-snapshots/--no-encrypt-snapshots`,
-`--auto-lock/--no-auto-lock`, `--ram-disk/--no-ram-disk`, `--protect/--no-protect`,
+`--auto-lock/--no-auto-lock`, `--root-protection/--no-root-protection`,
+`--confidential/--no-confidential`, repeated `--cmdline-rule 'exe=...;action=...'` (or JSON) /
+`--no-cmdline-rules`, `--ram-disk/--no-ram-disk`, `--protect/--no-protect`,
 `--nested-wayland/--no-nested-wayland`, `--dbus-filter/--no-dbus-filter`,
 `--dbus-allow a,b`, `--dbus-deny a,b`, `--audio-policy full|pulse`, `--clipboard host|private|none`;
 `start` accepts `--password` (or `SANDBOX_CONTAINER_PASSWORD`); `snapshot create` accepts
@@ -444,8 +474,8 @@ Screens:
   the active tab, `Shift+C` commits files, `y` copies active tab
 - `p`: preset comparison modal (comparison matrix: Security Hardened / Data Protection /
   Compatibility / Virtualization / Encrypted / Confidential; Esc/q close, `y` copies the table). `?` help also lists it.
-- `n`: new sandbox form — compact hierarchical menu with row window scrolling: basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, filesystem, `Preset`) plus collapsed groups with summaries: `Network` (mode/backend/proxy/DNS enabled+mode+lists/servers/rules/ports/static IP+MAC/incoming), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter + allow/deny lists, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, drop caps, Landlock + mode/allow/deny/access/net/connect/bind ports), `Privacy` (mask secrets, mask paths, anti-fingerprint master + per-part machine-id/passwd/MAC/IP), `Triggers` (init/start/stop/exit/recovery host commands separated by ` ;; ` + timeout ms), `Programs` (force/start rules), `Privileged` (enabled/UID/GID), `Isolation` (backend namespace/microvm, vCPUs, memory MB, disk MB, kernel), `Limits` (memory, PIDs, CPU, process memory, memory high, swap max, CPU/IO weight, IO max, cpuset CPUs/mems), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
-- `e`: edit sandbox settings — same groups plus hostname/work dir and encrypted-container toggles (encrypt enable/disable with password prompt + container init, auto-lock, encrypt snapshots); all groups start collapsed with live summaries.
+- `n`: new sandbox form — compact hierarchical menu with row window scrolling: basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, root protection, filesystem, `Preset`) plus collapsed groups with summaries: `Network` (mode/backend/proxy/DNS enabled+mode+lists/servers/rules/ports/static IP+MAC/incoming), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter + allow/deny lists, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, drop caps, confidential, Landlock + mode/allow/deny/access/net/connect/bind ports), `Privacy` (mask secrets, mask paths, anti-fingerprint master + per-part machine-id/passwd/MAC/IP), `Triggers` (init/start/stop/exit/recovery host commands separated by ` ;; ` + timeout ms), `Programs` (force/start rules + command-line rules), `Privileged` (enabled/UID/GID), `Isolation` (backend namespace/microvm, vCPUs, memory MB, disk MB, kernel), `Limits` (memory, PIDs, CPU, process memory, memory high, swap max, CPU/IO weight, IO max, cpuset CPUs/mems), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
+- `e`: edit sandbox settings — same groups plus hostname/work dir and encrypted-container toggles (encrypt enable/disable with password prompt + container init, auto-lock, encrypt snapshots, root protection); all groups start collapsed with live summaries.
 - `Ctrl+F` (main/new/edit): search modal. In main it filters boxes by name/description/status/config and Enter selects the box; in new/edit it searches all setting labels/groups/current values across collapsed groups, Enter expands ancestor groups and focuses the matching field.
 - `t`: built-in PTY terminal (`terminal` view) for the selected running box. Uses `TerminalScreen`
   (`packages/tui/src/terminal.ts`): VT parser (CSI cursor/erase/insert/delete/scroll region/SGR

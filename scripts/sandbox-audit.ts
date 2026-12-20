@@ -313,6 +313,21 @@ function remediationFor(name: string): Remediation {
     return r("ramDisk", `${upd} --ram-disk`, `${upd} --no-ram-disk`, "RAM disk");
   if (n.includes("Auto-lock"))
     return r("encryption.autoLock", `${upd} --auto-lock`, `${upd} --no-auto-lock`, "S (Snapshots/Container)");
+  if (n.includes("Root protection") || n.includes("rootProtection"))
+    return none(
+      "encryption.rootProtection",
+      "создать бокс: sandbox create <name> --encrypt --root-protection --password '<pw>' (после создания не меняется)",
+      "Encrypt / S (Container)",
+    );
+  if (n.includes("Confidential Box") || n.includes("confidential"))
+    return r("security.confidential", `${upd} --confidential`, `${upd} --no-confidential`, "e → Hardening (CLI)");
+  if (n.includes("CustomProcessCommandLine") || n.includes("commandLine"))
+    return r(
+      "programs.commandLine",
+      `${upd} --cmdline-rule 'exe=...;action=add;args=...'`,
+      `${upd} --no-cmdline-rules`,
+      "e → Programs → Command-line rules",
+    );
   if (n.includes("Шифрование контейнера"))
     return r("encryption.enabled", `${upd} --encrypt --password '<pw>'`, `${upd} --no-encrypt`, "Encrypt / S (Container)");
   if (
@@ -2784,6 +2799,70 @@ async function main(): Promise<void> {
     bad("Шифрованный контейнер", "box audit_enc", `ошибка: ${clean(e)}`);
   }
 
+  // --- root-protected encrypted container (FUSE) ---
+  try {
+    const ovDir = path.join(HOME_AUDIT, "ov");
+    const protFile = path.join(ovDir, "prot.txt");
+    await mkBox(
+      "audit_prot",
+      baseBox("audit_prot", {
+        overlayPaths: [ovDir],
+        encryption: { enabled: true, autoLock: true, encryptSnapshots: false, rootProtection: true },
+        security: { confidential: true },
+        containerPassword: "audit-pw",
+      }),
+    );
+    const cs0 = await rpc<any>("boxes.container", { name: "audit_prot" });
+    const hostOverlay = path.join(boxRoot("audit_prot"), "overlay");
+    let hostDenied = false;
+    try {
+      readdirSync(hostOverlay);
+    } catch {
+      hostDenied = true;
+    }
+    await startBox("audit_prot");
+    const wr = await execBox("audit_prot", `echo PROT_DATA > ${protFile}; cat ${protFile}`);
+    const ch = await rpc<any>("boxes.changes", { name: "audit_prot" });
+    await stopBox("audit_prot");
+    await sleep(250);
+    const cs1 = await rpc<any>("boxes.container", { name: "audit_prot" });
+    const dataEnc = path.join(boxRoot("audit_prot"), "container", "data.enc");
+    const noHostUpper = !existsSync(path.join(boxRoot("audit_prot"), "upper"));
+    const unlocked = await rpc<any>("boxes.containerUnlock", { name: "audit_prot", password: "audit-pw" });
+    const chAfter = await rpc<any>("boxes.changes", { name: "audit_prot" });
+    const cs2 = await rpc<any>("boxes.container", { name: "audit_prot" });
+    await rpc("boxes.containerLock", { name: "audit_prot", password: "audit-pw" });
+    const cs3 = await rpc<any>("boxes.container", { name: "audit_prot" });
+    check(
+      "Root protection while mounted (FUSE, PID-filtered)",
+      cs0.rootProtection === true &&
+        cs0.mounted === true &&
+        hostDenied &&
+        wr.out.includes("PROT_DATA") &&
+        ch.changes.some((c: any) => String(c.path).endsWith("prot.txt")) &&
+        cs1.locked === true &&
+        cs1.mounted === false &&
+        existsSync(dataEnc) &&
+        noHostUpper &&
+        !unlocked.locked &&
+        unlocked.mounted === true &&
+        chAfter.changes.some((c: any) => String(c.path).endsWith("prot.txt")) &&
+        cs2.mounted === true &&
+        cs3.locked === true &&
+        cs3.mounted === false,
+      "encryption.rootProtection + sandbox-fuse (fuse3); upper в private tmpfs, data.enc на диске",
+      `FUSE mount виден только daemon/box (audit-процесс получил EACCES); data.enc остаётся зашифрованным; unlock вернул файл через RPC; lock снял mount; plaintext upper на хосте отсутствует`,
+      `root protection не подтверждён: rootProt=${cs0.rootProtection} mounted0=${cs0.mounted} hostDenied=${hostDenied} read=${wr.out.includes("PROT_DATA")} changes=${ch.changes?.length} locked1=${cs1.locked} mounted1=${cs1.mounted} dataEnc=${existsSync(dataEnc)} noHostUpper=${noHostUpper} unlocked=${!unlocked.locked} mounted2=${cs2.mounted} changes2=${chAfter.changes?.length} locked3=${cs3.locked}`,
+    );
+    try {
+      rmSync(protFile, { force: true });
+    } catch {
+      /* ignore */
+    }
+  } catch (e) {
+    bad("Root protection while mounted (FUSE, PID-filtered)", "box audit_prot", `ошибка: ${clean(e)}`);
+  }
+
   // --- snapshots ---
   try {
     const ovDir = path.join(HOME_AUDIT, "ov");
@@ -3470,6 +3549,75 @@ PY`;
     bad("Programs/Force rules", "box audit_prog", `ошибка: ${clean(e)}`);
   }
 
+  // --- Confidential Box (partial same-UID host protection) ---
+  try {
+    await mkBox("audit_conf", baseBox("audit_conf", { security: { confidential: true }, command: "sleep 45" }));
+    await startBox("audit_conf");
+    const dump = await execBox(
+      "audit_conf",
+      `python3 -c "import ctypes; l=ctypes.CDLL(None); print('DUMP', l.prctl(3,0,0,0,0))"`,
+    );
+    const procs = await rpc<any>("boxes.processes", { name: "audit_conf" });
+    const flat: any[] = [];
+    const walk = (nodes: any[]) => {
+      for (const n of nodes ?? []) {
+        flat.push(n);
+        walk(n.children ?? []);
+      }
+    };
+    walk(procs.processes ?? []);
+    const sleepPid = flat.find((p) => p.name === "sleep")?.pid as number | undefined;
+    let hostFdDenied = false;
+    if (sleepPid) {
+      try {
+        readdirSync(`/proc/${sleepPid}/fd`);
+      } catch {
+        hostFdDenied = true;
+      }
+    }
+    let yama = "?";
+    try {
+      yama = readFileSync("/proc/sys/kernel/yama/ptrace_scope", "utf8").trim();
+    } catch {
+      /* ignore */
+    }
+    await stopBox("audit_conf");
+    check(
+      "Confidential Box (same-UID host protection)",
+      dump.out.includes("DUMP 0") && hostFdDenied && !JSON.stringify(procs).includes("sandbox-init") && flat.some((p) => p.name === "sleep"),
+      `security.confidential + sandbox-init + LD_PRELOAD PR_SET_DUMPABLE=0; Yama ptrace_scope=${yama}`,
+      `процессы бокса dumpable=0; host-процесс того же UID не читает /proc/<pid>/fd; nsenter/exec работают через dumpable sandbox-init; дерево процессов не показывает supervisor`,
+      `confidential не подтверждён: dump=${clean(dump.out)} hostFdDenied=${hostFdDenied} sleepPid=${sleepPid ?? "none"} procs=${clean(JSON.stringify(procs.processes ?? []))}`,
+    );
+  } catch (e) {
+    bad("Confidential Box (same-UID host protection)", "box audit_conf", `ошибка: ${clean(e)}`);
+  }
+
+  // --- CustomProcessCommandLine ---
+  try {
+    await mkBox(
+      "audit_cmd",
+      baseBox("audit_cmd", {
+        command: "/bin/sh -c '/bin/echo BASE'",
+        programs: { force: [], start: [], commandLine: [{ exe: "echo", action: "add", args: "CMDLINE_OK", at: "end" }] },
+      }),
+    );
+    await startBox("audit_cmd");
+    await sleep(400);
+    const logs = await rpc<any>("boxes.logs", { name: "audit_cmd", lines: 60 });
+    await stopBox("audit_cmd");
+    const content = String(logs.content ?? "");
+    check(
+      "CustomProcessCommandLine (LD_PRELOAD, dynamic binaries)",
+      content.includes("BASE CMDLINE_OK"),
+      "programs.commandLine → cmdline.rules + LD_PRELOAD shim (execve/execvp/posix_spawn)",
+      "правило exe=echo action=add args=CMDLINE_OK добавило аргумент при запуске динамического /bin/echo",
+      `правило не применилось: ${clean(content).slice(-180)}`,
+    );
+  } catch (e) {
+    bad("CustomProcessCommandLine (LD_PRELOAD, dynamic binaries)", "box audit_cmd", `ошибка: ${clean(e)}`);
+  }
+
   // --- presets + addons ---
   try {
     const presets = await rpc<any[]>("presets.list");
@@ -3486,7 +3634,9 @@ PY`;
       presets.some((p) => p.name === "compat" && p.traits?.compatibility === true && p.traits?.securityHardened === false) &&
       presets.some((p) => p.name === "virtual" && p.traits?.virtualization === true && p.traits?.compatibility === false && p.traits?.encrypted === false) &&
       presets.every((p) => p.name === "virtual" || p.traits?.virtualization === false) &&
-      presets.some((p) => p.name === "vault" && p.traits?.encrypted === true && p.traits?.confidential === true && p.requiresPassword === true);
+      presets.some((p) => p.name === "vault" && p.traits?.encrypted === true && p.traits?.confidential === true && p.requiresPassword === true) &&
+      presets.some((p) => p.name === "vault" && p.patch?.security?.confidential === true && p.patch?.encryption?.rootProtection === true) &&
+      presets.some((p) => p.name === "hardened" && p.patch?.security?.confidential === false);
     await rpc("boxes.applyPreset", { name: "audit_preset", preset: "virtual" });
     const vcfg = (await rpc<any>("boxes.get", { name: "audit_preset" })).config;
     const virtualOk = vcfg.preset === "virtual" && vcfg.isolation?.backend === "microvm" && vcfg.gui?.enabled === false;

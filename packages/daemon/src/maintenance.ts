@@ -2,6 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statS
 import path from "node:path";
 import type { BoxConfig, SecureEraseResult } from "@sandbox/shared";
 import { boxPaths } from "./paths";
+import { usesProtectedContainer } from "@sandbox/shared";
 import { readConfig, readRuntime, RpcError } from "./store";
 import { containerStatus } from "./container";
 import { wipeFile } from "./crypto";
@@ -93,7 +94,7 @@ export function secureEraseBox(name: string, opts: SecureEraseOptions = {}): Sec
     throw new RpcError("ALREADY_RUNNING", `Stop box "${name}" before secure erase`);
   }
   const passes = Math.max(1, Math.min(7, Math.floor(opts.passes ?? 1)));
-  const p = boxPaths(name, cfg.storagePath, cfg.ramDisk);
+  const p = boxPaths(name, cfg.storagePath, cfg.ramDisk, usesProtectedContainer(cfg.encryption));
   let wiped = 0;
   let bytes = 0;
   let snapshots = 0;

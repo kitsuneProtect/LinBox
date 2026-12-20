@@ -180,6 +180,8 @@ export interface SecurityConfig {
   dropCaps: boolean;
   /** Landlock filesystem/network restriction (per-path allow/deny, TCP port policy) */
   landlock: LandlockConfig;
+  /** Confidential box: non-dumpable processes (LD_PRELOAD shim + launcher), private supervisor for nsenter; partial same-UID host protection */
+  confidential: boolean;
 }
 
 export interface SecurityInput {
@@ -188,6 +190,7 @@ export interface SecurityInput {
   disableUserns?: boolean;
   dropCaps?: boolean;
   landlock?: Partial<Omit<LandlockConfig, "network">> & { network?: Partial<LandlockNetworkConfig> };
+  confidential?: boolean;
 }
 
 export interface LimitsConfig {
@@ -249,12 +252,15 @@ export interface EncryptionConfig {
   autoLock: boolean;
   /** Encrypt snapshots created for this box by default */
   encryptSnapshots: boolean;
+  /** Root protection while mounted: keep upper encrypted at rest and expose plaintext only via a PID-filtered FUSE mount (fuse3) */
+  rootProtection: boolean;
 }
 
 export interface EncryptionInput {
   enabled?: boolean;
   autoLock?: boolean;
   encryptSnapshots?: boolean;
+  rootProtection?: boolean;
 }
 
 export interface ContainerStatus {
@@ -266,6 +272,9 @@ export interface ContainerStatus {
   keyLoaded: boolean;
   autoLock: boolean;
   encryptSnapshots: boolean;
+  rootProtection: boolean;
+  /** Protected FUSE mount is currently active (rootProtection mode) */
+  mounted?: boolean;
   algorithm?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -301,16 +310,49 @@ export interface TriggersInput {
   timeoutMs?: number;
 }
 
+export type CommandLineAction = "add" | "remove" | "replace" | "set" | "clear";
+
+export interface CommandLineRule {
+  /** Executable basename glob, e.g. "curl", "chrom*", "*" */
+  exe: string;
+  action: CommandLineAction;
+  /** Arguments to add/set/replace (shell-like quoting), or replacement tokens */
+  args?: string;
+  /** Argument glob to match for remove/replace */
+  match?: string;
+  /** Placement for add: start (after argv[0]) or end (default) */
+  at?: "start" | "end";
+  /** Require at least one argument matching this glob */
+  ifArg?: string;
+  /** Skip rule if any argument matches this glob */
+  skipArg?: string;
+  /** Require parent executable basename matching this glob */
+  ifParent?: string;
+  /** Skip rule if parent executable basename matches this glob */
+  skipParent?: string;
+  /** Require no arguments */
+  ifEmpty?: boolean;
+  /** Require at least one argument */
+  ifNotEmpty?: boolean;
+  /** Rule ordering, lower first (default 100) */
+  order?: number;
+  id?: string;
+  disabled?: boolean;
+}
+
 export interface ProgramsConfig {
   /** Program patterns forced into this box by `sandbox launch` (exact, basename or glob with * / ?) */
   force: string[];
   /** Commands automatically spawned inside the box after it starts */
   start: string[];
+  /** CustomProcessCommandLine rules applied by the LD_PRELOAD shim to dynamic binaries */
+  commandLine: CommandLineRule[];
 }
 
 export interface ProgramsInput {
   force?: string[];
   start?: string[];
+  commandLine?: CommandLineRule[];
 }
 
 export interface PrivilegedConfig {
@@ -835,6 +877,7 @@ export function normalizeSecurityConfig(input?: SecurityInput | null): SecurityC
     disableUserns: raw.disableUserns ?? false,
     dropCaps: raw.dropCaps ?? true,
     landlock: normalizeLandlockConfig(raw.landlock),
+    confidential: raw.confidential ?? false,
   };
 }
 
@@ -858,7 +901,37 @@ export function normalizeProgramsConfig(input?: ProgramsInput | null): ProgramsC
   const raw = input ?? {};
   const list = (values: unknown): string[] =>
     (Array.isArray(values) ? values : []).map((v) => String(v).trim()).filter(Boolean);
-  return { force: list(raw.force), start: list(raw.start) };
+  const actions: CommandLineAction[] = ["add", "remove", "replace", "set", "clear"];
+  const rules: CommandLineRule[] = (Array.isArray(raw.commandLine) ? raw.commandLine : [])
+    .filter((r): r is CommandLineRule => Boolean(r) && typeof r === "object")
+    .map((r) => {
+      const action = actions.includes(r.action) ? r.action : "add";
+      const clean = (v: unknown): string | undefined => {
+        const s = typeof v === "string" ? v.trim() : "";
+        return s || undefined;
+      };
+      const orderNum = Number(r.order);
+      const at: "start" | "end" = r.at === "start" ? "start" : "end";
+      return {
+        exe: String(r.exe ?? "").trim(),
+        action,
+        args: clean(r.args),
+        match: clean(r.match),
+        at,
+        ifArg: clean(r.ifArg),
+        skipArg: clean(r.skipArg),
+        ifParent: clean(r.ifParent),
+        skipParent: clean(r.skipParent),
+        ifEmpty: r.ifEmpty === true ? true : undefined,
+        ifNotEmpty: r.ifNotEmpty === true ? true : undefined,
+        order: Number.isFinite(orderNum) ? Math.max(0, Math.min(9999, Math.floor(orderNum))) : 100,
+        id: clean(r.id),
+        disabled: r.disabled === true ? true : undefined,
+      };
+    })
+    .filter((r) => Boolean(r.exe) && !r.disabled);
+  rules.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+  return { force: list(raw.force), start: list(raw.start), commandLine: rules };
 }
 
 export function normalizePrivilegedConfig(input?: PrivilegedInput | null): PrivilegedConfig {
@@ -875,12 +948,17 @@ export function normalizePrivilegedConfig(input?: PrivilegedInput | null): Privi
   };
 }
 
+export function usesProtectedContainer(encryption?: { enabled?: boolean; rootProtection?: boolean } | null): boolean {
+  return Boolean(encryption?.enabled && encryption?.rootProtection);
+}
+
 export function normalizeEncryptionConfig(input?: EncryptionInput | null): EncryptionConfig {
   const raw = input ?? {};
   return {
     enabled: raw.enabled ?? false,
     autoLock: raw.autoLock ?? true,
     encryptSnapshots: raw.encryptSnapshots ?? false,
+    rootProtection: raw.rootProtection ?? false,
   };
 }
 
@@ -1058,6 +1136,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "allowlist",
         disableUserns: true,
         dropCaps: true,
+        confidential: false,
         landlock: { enabled: true, mode: "denylist", deny: ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"] },
       },
       privacy: {
@@ -1099,6 +1178,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "allowlist",
         disableUserns: true,
         dropCaps: true,
+        confidential: false,
         landlock: {
           enabled: true,
           mode: "denylist",
@@ -1152,6 +1232,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "deny",
         disableUserns: false,
         dropCaps: true,
+        confidential: false,
         landlock: { enabled: false },
       },
       privacy: {
@@ -1193,6 +1274,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "deny",
         disableUserns: false,
         dropCaps: true,
+        confidential: false,
         landlock: { enabled: false },
       },
       privacy: {
@@ -1235,6 +1317,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "deny",
         disableUserns: false,
         dropCaps: true,
+        confidential: false,
         landlock: { enabled: false },
       },
       privacy: {
@@ -1276,6 +1359,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "deny",
         disableUserns: false,
         dropCaps: true,
+        confidential: false,
         landlock: { enabled: false },
       },
       privacy: {
@@ -1320,6 +1404,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "deny",
         disableUserns: false,
         dropCaps: true,
+        confidential: false,
         landlock: { enabled: false },
       },
       privacy: {
@@ -1353,7 +1438,7 @@ export const PRESETS: PresetDefinition[] = [
     name: "vault",
     label: "Confidential Vault",
     description:
-      "Compatibility GUI + encrypted container (AES-256-GCM/scrypt), auto-lock and encrypted snapshots; requires password",
+      "Compatibility GUI + encrypted container (AES-256-GCM/scrypt), auto-lock, encrypted snapshots, root protection (FUSE) and confidential box (dumpable=0); requires password",
     traits: {
       securityHardened: false,
       dataProtection: false,
@@ -1370,6 +1455,7 @@ export const PRESETS: PresetDefinition[] = [
         seccompMode: "deny",
         disableUserns: false,
         dropCaps: true,
+        confidential: true,
         landlock: { enabled: false },
       },
       privacy: {
@@ -1391,7 +1477,7 @@ export const PRESETS: PresetDefinition[] = [
         audioPolicy: "full",
         protect: false,
       },
-      encryption: { enabled: true, autoLock: true, encryptSnapshots: true },
+      encryption: { enabled: true, autoLock: true, encryptSnapshots: true, rootProtection: true },
     },
   },
 ];

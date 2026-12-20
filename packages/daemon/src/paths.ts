@@ -74,13 +74,15 @@ export function ramDiskRoot(name: string): string {
   return path.join(ramDiskBaseDir(), name);
 }
 
-export function boxPaths(name: string, storagePath?: string, ramDisk = false) {
+export function boxPaths(name: string, storagePath?: string, ramDisk = false, protectedOverlay = false) {
   const custom = resolveStoragePath(storagePath);
   const root = ramDisk ? ramDiskRoot(name) : (custom ?? boxDataDir(name));
+  const overlay = path.join(root, "overlay");
   return {
     root,
-    upper: path.join(root, "upper"),
-    work: path.join(root, "work"),
+    overlay,
+    upper: protectedOverlay ? path.join(overlay, "upper") : path.join(root, "upper"),
+    work: protectedOverlay ? path.join(overlay, "work") : path.join(root, "work"),
     log: path.join(root, "log.txt"),
     runtime: path.join(root, "runtime.json"),
   };

@@ -60,7 +60,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       const config = createBox(input);
       if (config.encryption.enabled && input.containerPassword) {
         try {
-          initContainer(config.name, String(input.containerPassword), config);
+          await initContainer(config.name, String(input.containerPassword), config);
         } catch (error) {
           deleteBox(config.name, true);
           throw error;
@@ -85,9 +85,9 @@ async function dispatch(method: string, params: any): Promise<unknown> {
         }
       }
       cleanupDesktopHost(params.name);
-      deleteBox(params?.name, params?.purge !== false);
       clearDnsStats(params.name);
       forgetContainer(params.name);
+      deleteBox(params?.name, params?.purge !== false);
       return { deleted: true };
     }
     case "boxes.start": {
@@ -170,11 +170,11 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     }
     case "boxes.containerInit": {
       const box = getBox(params?.name);
-      return initContainer(box.config.name, String(params?.password ?? ""), box.config);
+      return await initContainer(box.config.name, String(params?.password ?? ""), box.config);
     }
     case "boxes.containerUnlock": {
       const box = getBox(params?.name);
-      return unlockContainer(box.config.name, String(params?.password ?? ""), box.config);
+      return await unlockContainer(box.config.name, String(params?.password ?? ""), box.config);
     }
     case "boxes.containerLock": {
       const box = getBox(params?.name);
@@ -232,7 +232,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
         preset: next.preset,
       });
       if (updated.encryption.enabled && !currentContainer.initialized && password) {
-        initContainer(updated.name, password, updated);
+        await initContainer(updated.name, password, updated);
       }
       return updated;
     }

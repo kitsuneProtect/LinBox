@@ -2,6 +2,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync,
 import path from "node:path";
 import type { BoxConfig, ChangeEntry, ChangesResult, CommitResult } from "@sandbox/shared";
 import { boxPaths } from "./paths";
+import { usesProtectedContainer } from "@sandbox/shared";
 import { requireContainerUnlocked } from "./container";
 
 function ensureDir(dir: string) {
@@ -46,7 +47,7 @@ export function listChanges(config: BoxConfig): ChangesResult {
   let totalSize = 0;
   if (config.filesystem.mode !== "overlay") return { changes, totalSize };
   requireContainerUnlocked(config.name, config, "listing changes");
-  const p = boxPaths(config.name, config.storagePath, config.ramDisk);
+  const p = boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   const roots = overlayRoots(config);
   roots.forEach((lower, index) => {
     const upper = path.join(p.upper, String(index));
@@ -123,7 +124,7 @@ export function commitChanges(
     return result;
   }
   requireContainerUnlocked(config.name, config, "committing changes");
-  const p = boxPaths(config.name, config.storagePath, config.ramDisk);
+  const p = boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   const roots = overlayRoots(config);
   const wanted = selectedPaths ? new Set(selectedPaths) : undefined;
   const { changes } = listChanges(config);

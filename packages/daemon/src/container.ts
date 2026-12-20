@@ -15,8 +15,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import type { BoxConfig, ContainerStatus } from "@sandbox/shared";
+import { usesProtectedContainer } from "@sandbox/shared";
 import { boxPaths } from "./paths";
 import { readConfig, readRuntime, RpcError } from "./store";
+import { isProtectedMountActive, startProtectedMount, stopProtectedMountSync } from "./protected-mount";
 import {
   decryptBuffer,
   decryptFileTo,
@@ -124,6 +126,9 @@ function writeContainerState(root: string, state: ContainerState): void {
 }
 
 function effectiveLocked(p: { root: string; data: string; cfg: BoxConfig }): boolean {
+  if (usesProtectedContainer(p.cfg.encryption)) {
+    return !isProtectedMountActive(p.cfg.name, p.cfg);
+  }
   const state = readContainerState(p.root);
   if (state) return state.locked;
   if (existsSync(p.data)) return true;
@@ -153,6 +158,8 @@ export function containerStatus(name: string, config?: BoxConfig): ContainerStat
     keyLoaded: initialized && Boolean(cached) && cached?.root === p.root,
     autoLock: p.cfg.encryption.autoLock,
     encryptSnapshots: p.cfg.encryption.encryptSnapshots,
+    rootProtection: p.cfg.encryption.rootProtection,
+    mounted: usesProtectedContainer(p.cfg.encryption) ? isProtectedMountActive(p.cfg.name, p.cfg) : undefined,
     algorithm: header?.algorithm,
     createdAt: header?.createdAt,
     updatedAt: state?.updatedAt ?? header?.updatedAt,
@@ -206,7 +213,7 @@ export function getContainerMasterKey(name: string, config?: BoxConfig, password
   return undefined;
 }
 
-export function initContainer(name: string, password: string, config?: BoxConfig): ContainerStatus {
+export async function initContainer(name: string, password: string, config?: BoxConfig): Promise<ContainerStatus> {
   const p = containerPaths(name, config);
   if (!p.cfg.encryption.enabled) {
     throw new RpcError("ENCRYPTION_DISABLED", `Encryption is not enabled for "${name}" (update with --encrypt)`);
@@ -233,6 +240,22 @@ export function initContainer(name: string, password: string, config?: BoxConfig
   } catch {
     /* ignore */
   }
+  if (usesProtectedContainer(p.cfg.encryption)) {
+    try {
+      await startProtectedMount(name, p.cfg, masterKey);
+    } catch (error) {
+      try {
+        unlinkSync(p.header);
+      } catch {
+        /* ignore */
+      }
+      stopProtectedMountSync(name, p.cfg);
+      throw new RpcError("PROTECTED_MOUNT_FAILED", error instanceof Error ? error.message : String(error));
+    }
+    writeContainerState(p.root, { locked: false, updatedAt: now });
+    unlockedKeys.set(name, { key: masterKey, root: p.root, at: now });
+    return containerStatus(name, p.cfg);
+  }
   ensureDir(boxPaths(name, p.cfg.storagePath, p.cfg.ramDisk).upper);
   ensureDir(boxPaths(name, p.cfg.storagePath, p.cfg.ramDisk).work);
   writeContainerState(p.root, { locked: false, updatedAt: now });
@@ -240,7 +263,7 @@ export function initContainer(name: string, password: string, config?: BoxConfig
   return containerStatus(name, p.cfg);
 }
 
-export function unlockContainer(name: string, password: string, config?: BoxConfig): ContainerStatus {
+export async function unlockContainer(name: string, password: string, config?: BoxConfig): Promise<ContainerStatus> {
   const p = containerPaths(name, config);
   const header = readContainerHeader(name, p.cfg);
   if (!header) {
@@ -250,8 +273,23 @@ export function unlockContainer(name: string, password: string, config?: BoxConf
   ensureDir(p.root);
   ensureDir(p.dir);
   const locked = effectiveLocked(p);
-  const bp = boxPaths(name, p.cfg.storagePath, p.cfg.ramDisk);
+  const bp = boxPaths(name, p.cfg.storagePath, p.cfg.ramDisk, usesProtectedContainer(p.cfg.encryption));
   const now = new Date().toISOString();
+  if (usesProtectedContainer(p.cfg.encryption)) {
+    if (!locked && isProtectedMountActive(name, p.cfg)) {
+      unlockedKeys.set(name, { key: masterKey, root: p.root, at: now });
+      writeContainerState(p.root, { ...(readContainerState(p.root) ?? {}), locked: false, updatedAt: now });
+      return containerStatus(name, p.cfg);
+    }
+    try {
+      await startProtectedMount(name, p.cfg, masterKey);
+    } catch (error) {
+      throw new RpcError("PROTECTED_MOUNT_FAILED", error instanceof Error ? error.message : String(error));
+    }
+    unlockedKeys.set(name, { key: masterKey, root: p.root, at: now });
+    writeContainerState(p.root, { ...(readContainerState(p.root) ?? {}), locked: false, updatedAt: now });
+    return containerStatus(name, p.cfg);
+  }
   if (!locked) {
     ensureDir(bp.upper);
     ensureDir(bp.work);
@@ -318,14 +356,21 @@ export function lockContainer(name: string, opts: { password?: string; auto?: bo
     unlockedKeys.delete(name);
     return containerStatus(name, p.cfg);
   }
-  const bp = boxPaths(name, p.cfg.storagePath, p.cfg.ramDisk);
+  const protectedMode = usesProtectedContainer(p.cfg.encryption);
+  const bp = boxPaths(name, p.cfg.storagePath, p.cfg.ramDisk, protectedMode);
   ensureDir(p.dir);
   ensureDir(bp.root);
-  ensureDir(bp.upper);
+  if (!protectedMode) {
+    ensureDir(bp.upper);
+    ensureDir(bp.work);
+  }
   const tempTar = path.join(p.dir, `.lock-${process.pid}-${randomBytes(4).toString("hex")}.tar.gz`);
   const tmpEnc = p.data + ".tmp";
   try {
-    const tarRes = spawnSync("tar", ["-czf", tempTar, "-C", bp.root, "upper"], { encoding: "utf8" });
+    const tarArgs = protectedMode
+      ? ["-czf", tempTar, "-C", bp.overlay, "upper"]
+      : ["-czf", tempTar, "-C", bp.root, "upper"];
+    const tarRes = spawnSync("tar", tarArgs, { encoding: "utf8" });
     if (tarRes.status !== 0) {
       throw new RpcError("LOCK_FAILED", (tarRes.stderr || tarRes.stdout || "tar failed").trim());
     }
@@ -342,8 +387,12 @@ export function lockContainer(name: string, opts: { password?: string; auto?: bo
       /* ignore */
     }
     const size = statSync(p.data).size;
-    forceRemoveTree(bp.upper);
-    forceRemoveTree(bp.work);
+    if (protectedMode) {
+      stopProtectedMountSync(name, p.cfg);
+    } else {
+      forceRemoveTree(bp.upper);
+      forceRemoveTree(bp.work);
+    }
     writeContainerState(p.root, { locked: true, updatedAt: now, size });
     unlockedKeys.delete(name);
     return containerStatus(name, p.cfg);
@@ -375,7 +424,7 @@ export function autoLockContainer(name: string, config?: BoxConfig): void {
   }
 }
 
-export function prepareContainerForStart(name: string, config: BoxConfig, password?: string): void {
+export async function prepareContainerForStart(name: string, config: BoxConfig, password?: string): Promise<void> {
   if (!config.encryption.enabled) return;
   const status = containerStatus(name, config);
   if (!status.initialized) {
@@ -383,6 +432,35 @@ export function prepareContainerForStart(name: string, config: BoxConfig, passwo
       "CONTAINER_NOT_INITIALIZED",
       `Container for "${name}" is not initialized; run: sandbox container ${name} init`,
     );
+  }
+  if (usesProtectedContainer(config.encryption)) {
+    const p = containerPaths(name, config);
+    if (isProtectedMountActive(name, config)) {
+      const cached = getContainerMasterKey(name, config);
+      if (!cached && password) {
+        const key = deriveContainerMasterKey(name, password, config);
+        unlockedKeys.set(name, { key, root: p.root, at: new Date().toISOString() });
+      }
+      return;
+    }
+    const cached = getContainerMasterKey(name, config);
+    if (cached) {
+      try {
+        await startProtectedMount(name, config, cached);
+      } catch (error) {
+        throw new RpcError("PROTECTED_MOUNT_FAILED", error instanceof Error ? error.message : String(error));
+      }
+      writeContainerState(p.root, { ...(readContainerState(p.root) ?? {}), locked: false, updatedAt: new Date().toISOString() });
+      return;
+    }
+    if (!password) {
+      throw new RpcError(
+        "CONTAINER_LOCKED",
+        `Container for "${name}" is locked; pass --password / SANDBOX_CONTAINER_PASSWORD or unlock it first`,
+      );
+    }
+    await unlockContainer(name, password, config);
+    return;
   }
   const bp = boxPaths(name, config.storagePath, config.ramDisk);
   if (status.locked) {
@@ -392,7 +470,7 @@ export function prepareContainerForStart(name: string, config: BoxConfig, passwo
         `Container for "${name}" is locked; pass --password / SANDBOX_CONTAINER_PASSWORD or unlock it first`,
       );
     }
-    unlockContainer(name, password, config);
+    await unlockContainer(name, password, config);
     return;
   }
   if (!status.keyLoaded) {
@@ -451,6 +529,11 @@ export function containerBackupKey(
 }
 
 export function forgetContainer(name: string): void {
+  try {
+    stopProtectedMountSync(name, readConfig(name) ?? undefined);
+  } catch {
+    /* ignore */
+  }
   unlockedKeys.delete(name);
 }
 
