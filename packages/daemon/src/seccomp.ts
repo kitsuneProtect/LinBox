@@ -160,6 +160,7 @@ const NR_X86_64: Record<string, number> = {
   io_uring_enter: 426,
   io_uring_register: 427,
   memfd_secret: 447,
+  ioctl: 16,
 };
 
 const NR_AARCH64: Record<string, number> = {
@@ -204,6 +205,7 @@ const NR_AARCH64: Record<string, number> = {
   io_uring_enter: 426,
   io_uring_register: 427,
   memfd_secret: 447,
+  ioctl: 29,
 };
 
 interface Insn {
@@ -264,8 +266,8 @@ const ALLOW_AARCH64_NRS = [
 
 let cached: { key: string; filter: Uint8Array } | null = null;
 
-export function buildSeccompFilter(strict = false, allowlist = false): Uint8Array {
-  const key = `${strict ? 1 : 0}:${allowlist ? 1 : 0}:${process.arch}`;
+export function buildSeccompFilter(strict = false, allowlist = false, blockSgIo = false): Uint8Array {
+  const key = `${strict ? 1 : 0}:${allowlist ? 1 : 0}:${blockSgIo ? 1 : 0}:${process.arch}`;
   if (cached && cached.key === key) return cached.filter;
   const arch = process.arch;
   const isArm = arch === "arm64";
@@ -280,6 +282,17 @@ export function buildSeccompFilter(strict = false, allowlist = false): Uint8Arra
   insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
   // Load seccomp_data.nr.
   insns.push({ code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+
+  if (blockSgIo) {
+    const ioctlNr = numbers.ioctl;
+    // Block SCSI generic passthrough ioctl (SG_IO = 0x2285) with EPERM.
+    // seccomp_data.args[1] (request) low 32 bits live at offset 24 on little-endian.
+    insns.push({ code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 3, k: ioctlNr });
+    insns.push({ code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 24 });
+    insns.push({ code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 1, k: 0x2285 });
+    insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | EPERM });
+    insns.push({ code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+  }
 
   if (allowlist) {
     const allowed = isArm ? ALLOW_AARCH64_NRS : ALLOW_X86_64_NRS;

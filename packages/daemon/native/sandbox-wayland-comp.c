@@ -48,6 +48,12 @@ struct server {
     int width, height;
     bool clipboard;
     int pointer_count;
+    /* optional monitor spoofing (spoofing.monitors) */
+    char *out_make, *out_model, *out_serial;
+    int out_width, out_height, out_refresh_mhz;
+    int out_phys_width, out_phys_height;
+    float out_scale;
+    bool spoof_output;
 };
 struct output {
     struct wlr_output *wlr_output;
@@ -164,16 +170,39 @@ static void output_frame(struct wl_listener *l, void *data) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     wlr_scene_output_send_frame_done(o->scene_output, &now);
 }
+static void replace_str(char **dst, const char *val) {
+    if (!val || !val[0]) return;
+    char *copy = strdup(val);
+    if (!copy) return;
+    free(*dst);
+    *dst = copy;
+}
+
 static void new_output(struct wl_listener *l, void *data) {
     struct server *s = wl_container_of(l, s, new_output);
     struct wlr_output *wlr_output = data;
+    if (s->spoof_output) {
+        replace_str(&wlr_output->make, s->out_make);
+        replace_str(&wlr_output->model, s->out_model);
+        replace_str(&wlr_output->serial, s->out_serial);
+        if (s->out_phys_width > 0) wlr_output->phys_width = s->out_phys_width;
+        if (s->out_phys_height > 0) wlr_output->phys_height = s->out_phys_height;
+    }
     wlr_output_init_render(wlr_output, s->allocator, s->renderer);
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_enabled(&state, true);
-    struct wlr_output_mode *mode = wlr_output_preferred_mode(wlr_output);
-    if (mode) wlr_output_state_set_mode(&state, mode);
-    else wlr_output_state_set_custom_mode(&state, s->width, s->height, 0);
+    if (s->spoof_output) {
+        wlr_output_state_set_custom_mode(&state,
+            s->out_width > 0 ? s->out_width : s->width,
+            s->out_height > 0 ? s->out_height : s->height,
+            s->out_refresh_mhz > 0 ? s->out_refresh_mhz : 60000);
+        if (s->out_scale >= 0.5f && s->out_scale <= 4.0f) wlr_output_state_set_scale(&state, s->out_scale);
+    } else {
+        struct wlr_output_mode *mode = wlr_output_preferred_mode(wlr_output);
+        if (mode) wlr_output_state_set_mode(&state, mode);
+        else wlr_output_state_set_custom_mode(&state, s->width, s->height, 0);
+    }
     wlr_output_commit_state(wlr_output, &state);
     wlr_output_state_finish(&state);
     struct output *o = calloc(1, sizeof(*o));
@@ -309,15 +338,32 @@ static void cursor_frame(struct wl_listener *l, void *data) {
  */
 int main(int argc, char **argv) {
     const char *socket_path = NULL; int w = 900, h = 640; bool clipboard = true;
+    char *out_make = NULL, *out_model = NULL, *out_serial = NULL;
+    int out_w = 0, out_h = 0, out_refresh = 0, phys_w = 0, phys_h = 0;
+    float out_scale = 1.0f;
+    bool spoof_output = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--socket") && i+1 < argc) socket_path = argv[++i];
         else if (!strcmp(argv[i], "--width") && i+1 < argc) w = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--height") && i+1 < argc) h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--clipboard") && i+1 < argc) clipboard = strcmp(argv[++i], "none") != 0;
+        else if (!strcmp(argv[i], "--output-make") && i+1 < argc) { out_make = argv[++i]; spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-model") && i+1 < argc) { out_model = argv[++i]; spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-serial") && i+1 < argc) { out_serial = argv[++i]; spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-width") && i+1 < argc) { out_w = atoi(argv[++i]); spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-height") && i+1 < argc) { out_h = atoi(argv[++i]); spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-refresh") && i+1 < argc) { out_refresh = atoi(argv[++i]); spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-scale") && i+1 < argc) { out_scale = (float)atof(argv[++i]); spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-phys-width") && i+1 < argc) { phys_w = atoi(argv[++i]); spoof_output = true; }
+        else if (!strcmp(argv[i], "--output-phys-height") && i+1 < argc) { phys_h = atoi(argv[++i]); spoof_output = true; }
     }
     if (!socket_path) { fprintf(stderr, "need --socket\n"); return 2; }
     wlr_log_init(WLR_INFO, NULL);
     struct server s; memset(&s, 0, sizeof(s)); s.width = w; s.height = h; s.clipboard = clipboard;
+    s.out_make = out_make; s.out_model = out_model; s.out_serial = out_serial;
+    s.out_width = out_w; s.out_height = out_h; s.out_refresh_mhz = out_refresh * 1000;
+    s.out_phys_width = phys_w; s.out_phys_height = phys_h; s.out_scale = out_scale;
+    s.spoof_output = spoof_output;
     wl_list_init(&s.toplevels);
     wl_list_init(&s.outputs);
     wl_list_init(&s.keyboards);

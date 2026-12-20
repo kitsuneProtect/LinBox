@@ -6,8 +6,10 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <limits.h>
+#include <mntent.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -17,10 +19,15 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -40,6 +47,179 @@ static int raw_write(int fd, const void *buf, size_t count) {
 
 static int raw_close(int fd) {
     return (int)syscall(SYS_close, fd);
+}
+
+/* ------------------------------------------------------------------ */
+/* Spoofing (SANDBOX_SPOOF_*)                                          */
+/* ------------------------------------------------------------------ */
+
+static int env_on(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0] == '1';
+}
+
+/* Redirect /proc/mounts, /proc/self/mounts and /proc/self/mountinfo to the
+ * generated spoof files bind-mounted under /tmp. */
+static const char *spoof_redirect_path(const char *pathname) {
+    if (!pathname || pathname[0] != '/') return pathname;
+    const char *mounts = getenv("SANDBOX_SPOOF_MOUNTS");
+    if (mounts && mounts[0] && (strcmp(pathname, "/proc/mounts") == 0 ||
+        strcmp(pathname, "/proc/self/mounts") == 0 || strcmp(pathname, "/etc/mtab") == 0)) {
+        return mounts;
+    }
+    const char *mountinfo = getenv("SANDBOX_SPOOF_MOUNTINFO");
+    if (mountinfo && mountinfo[0] && strcmp(pathname, "/proc/self/mountinfo") == 0) {
+        return mountinfo;
+    }
+    return pathname;
+}
+
+static int spoof_is_root_path(const char *path) {
+    if (!path) return 0;
+    if (strcmp(path, "/") == 0) return 1;
+    static const char *skip[] = { "/proc", "/sys", "/dev", "/run", "/tmp", NULL };
+    for (int i = 0; skip[i]; i++) {
+        size_t n = strlen(skip[i]);
+        if (strncmp(path, skip[i], n) == 0 && (path[n] == '/' || path[n] == '\0')) return 0;
+    }
+    return 1;
+}
+
+static void spoof_fill_statfs(struct statfs *buf) {
+    if (!buf) return;
+    const char *kb = getenv("SANDBOX_SPOOF_DISK_TOTAL_KB");
+    if (!kb || !kb[0]) return;
+    unsigned long long total_kb = strtoull(kb, NULL, 10);
+    if (total_kb < 1024) return;
+    unsigned long long blocks = total_kb / 4;
+    buf->f_type = 0xEF53; /* EXT4_SUPER_MAGIC */
+    buf->f_bsize = 4096;
+    buf->f_blocks = (fsblkcnt_t)blocks;
+    buf->f_bfree = (fsblkcnt_t)(blocks * 38 / 100);
+    buf->f_bavail = buf->f_bfree;
+    buf->f_files = (fsfilcnt_t)(blocks / 16);
+    buf->f_ffree = (fsfilcnt_t)(buf->f_files * 85 / 100);
+    buf->f_namelen = 255;
+}
+
+int statfs(const char *path, struct statfs *buf) {
+    static int (*real_statfs)(const char *, struct statfs *) = NULL;
+    if (!real_statfs) real_statfs = (int (*)(const char *, struct statfs *))dlsym(RTLD_NEXT, "statfs");
+    if (!real_statfs) { errno = ENOSYS; return -1; }
+    int rc = real_statfs(path, buf);
+    if (rc == 0 && env_on("SANDBOX_SPOOF_STATFS") && spoof_is_root_path(path)) spoof_fill_statfs(buf);
+    return rc;
+}
+
+int statfs64(const char *path, struct statfs64 *buf) {
+    return statfs(path, (struct statfs *)buf);
+}
+
+int statvfs(const char *path, struct statvfs *buf) {
+    static int (*real_statvfs)(const char *, struct statvfs *) = NULL;
+    if (!real_statvfs) real_statvfs = (int (*)(const char *, struct statvfs *))dlsym(RTLD_NEXT, "statvfs");
+    if (!real_statvfs) { errno = ENOSYS; return -1; }
+    int rc = real_statvfs(path, buf);
+    if (rc == 0 && env_on("SANDBOX_SPOOF_STATFS") && spoof_is_root_path(path)) {
+        struct statfs tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.f_bsize = 4096;
+        spoof_fill_statfs(&tmp);
+        buf->f_bsize = 4096;
+        buf->f_frsize = 4096;
+        buf->f_blocks = tmp.f_blocks;
+        buf->f_bfree = tmp.f_bfree;
+        buf->f_bavail = tmp.f_bavail;
+        buf->f_files = tmp.f_files;
+        buf->f_ffree = tmp.f_ffree;
+        buf->f_favail = tmp.f_ffree;
+        buf->f_namemax = 255;
+    }
+    return rc;
+}
+
+int statvfs64(const char *path, struct statvfs64 *buf) {
+    return statvfs(path, (struct statvfs *)buf);
+}
+
+FILE *setmntent(const char *filename, const char *type) {
+    static FILE *(*real_setmntent)(const char *, const char *) = NULL;
+    if (!real_setmntent) real_setmntent = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "setmntent");
+    if (!real_setmntent) { errno = ENOSYS; return NULL; }
+    return real_setmntent(spoof_redirect_path(filename), type);
+}
+
+int uname(struct utsname *buf) {
+    static int (*real_uname)(struct utsname *) = NULL;
+    if (!real_uname) real_uname = (int (*)(struct utsname *))dlsym(RTLD_NEXT, "uname");
+    if (!real_uname) { errno = ENOSYS; return -1; }
+    int rc = real_uname(buf);
+    if (rc == 0 && env_on("SANDBOX_SPOOF_UNAME") && buf) {
+        const char *v;
+        if ((v = getenv("SANDBOX_SPOOF_SYSNAME")) && v[0]) snprintf(buf->sysname, sizeof(buf->sysname), "%s", v);
+        if ((v = getenv("SANDBOX_SPOOF_RELEASE")) && v[0]) snprintf(buf->release, sizeof(buf->release), "%s", v);
+        if ((v = getenv("SANDBOX_SPOOF_VERSION")) && v[0]) snprintf(buf->version, sizeof(buf->version), "%s", v);
+        if ((v = getenv("SANDBOX_SPOOF_MACHINE")) && v[0]) snprintf(buf->machine, sizeof(buf->machine), "%s", v);
+        if ((v = getenv("SANDBOX_SPOOF_NODENAME")) && v[0]) snprintf(buf->nodename, sizeof(buf->nodename), "%s", v);
+    }
+    return rc;
+}
+
+int sysinfo(struct sysinfo *info) {
+    static int (*real_sysinfo)(struct sysinfo *) = NULL;
+    if (!real_sysinfo) real_sysinfo = (int (*)(struct sysinfo *))dlsym(RTLD_NEXT, "sysinfo");
+    if (!real_sysinfo) { errno = ENOSYS; return -1; }
+    int rc = real_sysinfo(info);
+    if (rc == 0 && env_on("SANDBOX_SPOOF_SYSINFO") && info) {
+        const char *kb = getenv("SANDBOX_SPOOF_TOTALRAM_KB");
+        if (kb && kb[0]) {
+            unsigned long long bytes = strtoull(kb, NULL, 10) * 1024ULL;
+            info->totalram = (unsigned long)bytes;
+            info->freeram = (unsigned long)(bytes * 38 / 100);
+            info->sharedram = (unsigned long)(bytes * 2 / 100);
+            info->bufferram = (unsigned long)(bytes * 15 / 100);
+        }
+        const char *skb = getenv("SANDBOX_SPOOF_TOTALSWAP_KB");
+        if (skb && skb[0]) {
+            unsigned long long bytes = strtoull(skb, NULL, 10) * 1024ULL;
+            info->totalswap = (unsigned long)bytes;
+            info->freeswap = (unsigned long)bytes;
+        }
+        info->procs = 420;
+    }
+    return rc;
+}
+
+int get_nprocs(void) {
+    static int (*real_get_nprocs)(void) = NULL;
+    if (!real_get_nprocs) real_get_nprocs = (int (*)(void))dlsym(RTLD_NEXT, "get_nprocs");
+    if (env_on("SANDBOX_SPOOF_CPUID")) {
+        const char *v = getenv("SANDBOX_SPOOF_NPROCS");
+        if (v && v[0]) return atoi(v);
+    }
+    return real_get_nprocs ? real_get_nprocs() : 1;
+}
+
+int get_nprocs_conf(void) {
+    return get_nprocs();
+}
+
+int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask) {
+    static int (*real_sched_getaffinity)(pid_t, size_t, cpu_set_t *) = NULL;
+    if (!real_sched_getaffinity) real_sched_getaffinity = (int (*)(pid_t, size_t, cpu_set_t *))dlsym(RTLD_NEXT, "sched_getaffinity");
+    if (!real_sched_getaffinity) { errno = ENOSYS; return -1; }
+    const char *v = getenv("SANDBOX_SPOOF_NPROCS");
+    if (env_on("SANDBOX_SPOOF_CPUID") && v && v[0] && cpusetsize > 0) {
+        int n = atoi(v);
+        if (n < 1) n = 1;
+        if (n > CPU_SETSIZE) n = CPU_SETSIZE;
+        if (mask) {
+            memset(mask, 0, cpusetsize);
+            for (int i = 0; i < n; i++) CPU_SET(i, mask);
+        }
+        return 0;
+    }
+    return real_sched_getaffinity(pid, cpusetsize, mask);
 }
 
 static void read_proc_comm(pid_t pid, char *out, size_t outsz) {
@@ -640,10 +820,174 @@ static int exec_search_path(const char *file, char *const argv[], char *const en
     return -1;
 }
 
+
+#if defined(__x86_64__)
+#ifndef ARCH_SET_CPUID
+#define ARCH_SET_CPUID 0x1012
+#endif
+static int cpuid_active = 0;
+static int cpuid_hide_hv = 0;
+static unsigned cpuid_family = 0, cpuid_model = 0, cpuid_stepping = 0;
+static char cpuid_vendor[13] = "GenuineIntel";
+static char cpuid_brand[49] = "";
+static struct sigaction cpuid_prev_sigsegv;
+static struct sigaction cpuid_app_sigsegv;
+static int cpuid_app_sigsegv_set = 0;
+static int cpuid_installing = 0;
+
+static void cpuid_raw(unsigned leaf, unsigned sub, unsigned *a, unsigned *b, unsigned *c, unsigned *d) {
+    __asm__ __volatile__("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(sub));
+}
+
+static void cpuid_chain(int sig, siginfo_t *si, void *uctx) {
+    if (cpuid_app_sigsegv_set) {
+        if ((cpuid_app_sigsegv.sa_flags & SA_SIGINFO) && cpuid_app_sigsegv.sa_sigaction) {
+            cpuid_app_sigsegv.sa_sigaction(sig, si, uctx);
+            return;
+        }
+        if (cpuid_app_sigsegv.sa_handler && cpuid_app_sigsegv.sa_handler != SIG_DFL && cpuid_app_sigsegv.sa_handler != SIG_IGN) {
+            cpuid_app_sigsegv.sa_handler(sig);
+            return;
+        }
+        if (cpuid_app_sigsegv.sa_handler == SIG_IGN) return;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, NULL);
+}
+
+static void cpuid_segv_handler(int sig, siginfo_t *si, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    if (!uc) { cpuid_chain(sig, si, uctx); return; }
+    unsigned long rip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
+    const unsigned char *code = (const unsigned char *)rip;
+    if (code && code[0] == 0x0f && code[1] == 0xa2) {
+        unsigned leaf = (unsigned)uc->uc_mcontext.gregs[REG_RAX];
+        unsigned sub = (unsigned)uc->uc_mcontext.gregs[REG_RCX];
+        syscall(SYS_arch_prctl, ARCH_SET_CPUID, 1);
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        cpuid_raw(leaf, sub, &a, &b, &c, &d);
+        syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0);
+        if (leaf == 0) {
+            a = 0x16;
+            const char *v = cpuid_vendor;
+            memcpy(&b, v, 4);
+            memcpy(&d, v + 4, 4);
+            memcpy(&c, v + 8, 4);
+        } else if (leaf == 1) {
+            a = (cpuid_stepping & 0xf) | ((cpuid_model & 0xf) << 4) | ((cpuid_family & 0xf) << 8) |
+                (3u << 12) | (((cpuid_model >> 4) & 0xf) << 16) | (((cpuid_family >> 4) & 0xff) << 20);
+            if (cpuid_hide_hv) c &= ~(1u << 31);
+        } else if (leaf >= 0x40000000u && leaf <= 0x400000ffu) {
+            if (cpuid_hide_hv) { a = b = c = d = 0; }
+        } else if (leaf == 0x80000000u) {
+            if (a < 0x80000004u) a = 0x80000004u;
+        } else if (leaf >= 0x80000002u && leaf <= 0x80000004u) {
+            size_t off = (size_t)(leaf - 0x80000002u) * 16u;
+            char tmp[64];
+            memset(tmp, 0, sizeof(tmp));
+            memcpy(tmp, cpuid_brand, sizeof(cpuid_brand) - 1);
+            memcpy(&a, tmp + off, 4);
+            memcpy(&b, tmp + off + 4, 4);
+            memcpy(&c, tmp + off + 8, 4);
+            memcpy(&d, tmp + off + 12, 4);
+        }
+        uc->uc_mcontext.gregs[REG_RAX] = a;
+        uc->uc_mcontext.gregs[REG_RBX] = b;
+        uc->uc_mcontext.gregs[REG_RCX] = c;
+        uc->uc_mcontext.gregs[REG_RDX] = d;
+        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + 2);
+        return;
+    }
+    cpuid_chain(sig, si, uctx);
+}
+
+int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *) = NULL;
+    if (!real_sigaction) real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    if (!real_sigaction) { errno = ENOSYS; return -1; }
+    if (cpuid_active && signum == SIGSEGV && !cpuid_installing) {
+        if (act) {
+            cpuid_app_sigsegv = *act;
+            cpuid_app_sigsegv_set = 1;
+            if (oldact) *oldact = cpuid_prev_sigsegv;
+            return 0;
+        }
+        if (oldact) *oldact = cpuid_app_sigsegv_set ? cpuid_app_sigsegv : cpuid_prev_sigsegv;
+        return 0;
+    }
+    return real_sigaction(signum, act, oldact);
+}
+
+typedef void (*sighandler_t_alias)(int);
+sighandler_t_alias signal(int signum, sighandler_t_alias handler) {
+    if (cpuid_active && signum == SIGSEGV) {
+        struct sigaction sa, old;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handler;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(signum, &sa, &old) != 0) return SIG_ERR;
+        return old.sa_handler;
+    }
+    static sighandler_t_alias (*real_signal)(int, sighandler_t_alias) = NULL;
+    if (!real_signal) real_signal = (sighandler_t_alias (*)(int, sighandler_t_alias))dlsym(RTLD_NEXT, "signal");
+    return real_signal ? real_signal(signum, handler) : SIG_ERR;
+}
+
+static void spoof_cpuid_init(void) {
+    if (!env_on("SANDBOX_SPOOF_CPUID")) return;
+    const char *v = getenv("SANDBOX_SPOOF_CPUID_VENDOR");
+    if (v && v[0]) {
+        memset(cpuid_vendor, ' ', 12);
+        cpuid_vendor[12] = '\0';
+        memcpy(cpuid_vendor, v, strlen(v) < 12 ? strlen(v) : 12);
+    }
+    const char *b = getenv("SANDBOX_SPOOF_CPUID_BRAND");
+    if (b) {
+        memset(cpuid_brand, ' ', 48);
+        cpuid_brand[48] = '\0';
+        size_t n = strlen(b);
+        if (n > 48) n = 48;
+        memcpy(cpuid_brand, b, n);
+    }
+    const char *fam = getenv("SANDBOX_SPOOF_CPUID_FAMILY");
+    const char *mod = getenv("SANDBOX_SPOOF_CPUID_MODEL");
+    const char *stp = getenv("SANDBOX_SPOOF_CPUID_STEPPING");
+    if (fam) cpuid_family = (unsigned)strtoul(fam, NULL, 10);
+    if (mod) cpuid_model = (unsigned)strtoul(mod, NULL, 10);
+    if (stp) cpuid_stepping = (unsigned)strtoul(stp, NULL, 10);
+    const char *hv = getenv("SANDBOX_SPOOF_CPUID_HYPERVISOR");
+    cpuid_hide_hv = hv && strcmp(hv, "0") == 0;
+
+    static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *) = NULL;
+    if (!real_sigaction) real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    if (!real_sigaction) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = cpuid_segv_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    if (real_sigaction(SIGSEGV, &sa, &cpuid_prev_sigsegv) != 0) return;
+    cpuid_installing = 1;
+    if (syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0) != 0) {
+        real_sigaction(SIGSEGV, &cpuid_prev_sigsegv, NULL);
+        cpuid_installing = 0;
+        return;
+    }
+    cpuid_installing = 0;
+    cpuid_active = 1;
+}
+#else
+static void spoof_cpuid_init(void) {}
+#endif
+
 __attribute__((constructor)) static void audit_init(void) {
     const char *conf = getenv("SANDBOX_CONFIDENTIAL");
     if (conf && conf[0] == '1') prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     if (getenv("SANDBOX_CMDLINE_RULES")) load_cmdline_rules();
+    spoof_cpuid_init();
     audit_log("proc", NULL, NULL, 0);
     if (trace_enabled()) trace_log("proc", NULL, NULL, 0, NULL);
 }
@@ -663,7 +1007,7 @@ int open(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    int ret = (int)syscall(SYS_openat, AT_FDCWD, pathname, flags, mode);
+    int ret = (int)syscall(SYS_openat, AT_FDCWD, spoof_redirect_path(pathname), flags, mode);
     if (ret >= 0) {
         char full[PATH_MAX];
         resolve_path(AT_FDCWD, pathname, full, sizeof(full));
@@ -681,7 +1025,7 @@ int open64(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    int ret = (int)syscall(SYS_openat, AT_FDCWD, pathname, flags, mode);
+    int ret = (int)syscall(SYS_openat, AT_FDCWD, spoof_redirect_path(pathname), flags, mode);
     if (ret >= 0) {
         char full[PATH_MAX];
         resolve_path(AT_FDCWD, pathname, full, sizeof(full));
@@ -699,7 +1043,8 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    int ret = (int)syscall(SYS_openat, dirfd, pathname, flags, mode);
+    const char *eff = (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) ? spoof_redirect_path(pathname) : pathname;
+    int ret = (int)syscall(SYS_openat, dirfd, eff, flags, mode);
     if (ret >= 0) {
         char full[PATH_MAX];
         resolve_path(dirfd, pathname, full, sizeof(full));
@@ -717,7 +1062,8 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    int ret = (int)syscall(SYS_openat, dirfd, pathname, flags, mode);
+    const char *eff = (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) ? spoof_redirect_path(pathname) : pathname;
+    int ret = (int)syscall(SYS_openat, dirfd, eff, flags, mode);
     if (ret >= 0) {
         char full[PATH_MAX];
         resolve_path(dirfd, pathname, full, sizeof(full));
@@ -896,7 +1242,7 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
 FILE *fopen(const char *pathname, const char *mode) {
     static FILE *(*real_fopen)(const char *, const char *) = NULL;
     if (!real_fopen) real_fopen = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");
-    FILE *ret = real_fopen(pathname, mode);
+    FILE *ret = real_fopen(spoof_redirect_path(pathname), mode);
     if (ret) {
         int write_mode = mode && (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'));
         if (write_mode || trace_enabled()) {
@@ -918,7 +1264,7 @@ FILE *fopen(const char *pathname, const char *mode) {
 FILE *fopen64(const char *pathname, const char *mode) {
     static FILE *(*real_fopen64)(const char *, const char *) = NULL;
     if (!real_fopen64) real_fopen64 = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen64");
-    FILE *ret = real_fopen64(pathname, mode);
+    FILE *ret = real_fopen64(spoof_redirect_path(pathname), mode);
     if (ret) {
         int write_mode = mode && (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'));
         if (write_mode || trace_enabled()) {

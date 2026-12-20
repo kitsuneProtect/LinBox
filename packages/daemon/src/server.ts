@@ -44,6 +44,7 @@ import { runTriggers } from "./triggers";
 import { applyAddon, listAddons } from "./addons";
 import { privilegedStatus } from "./privileged";
 import { microVmStatus } from "./microvm";
+import { buildSpoofModel, validateSpoofingConfig } from "./spoofing";
 import { applyPreset, PRESETS } from "@sandbox/shared";
 import { attachPtyListener, closeAllPty, closePty, createPtySession, resizePty, writePty } from "./pty";
 
@@ -163,6 +164,10 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       const result = commitChanges(box.config, params?.paths, params?.deleteOnHost !== false);
       await runTriggers(box.config.name, "recovery", box.config);
       return result;
+    }
+    case "boxes.spoofing": {
+      const box = getBox(params?.name);
+      return { enabled: box.config.spoofing.enabled, model: buildSpoofModel(box.config) };
     }
     case "boxes.container": {
       const box = getBox(params?.name);

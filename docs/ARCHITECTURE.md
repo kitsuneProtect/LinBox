@@ -34,6 +34,7 @@ Long-running per-user daemon listening on a Unix socket
 | `boxes.clearTrace` | `{name}` | `{cleared}` — очистить trace.log |
 | `boxes.changes` | `{name}` | `{changes: ChangeEntry[], totalSize}` — diff of upperdir against host overlay roots |
 | `boxes.commit` | `{name, paths?, deleteOnHost?}` | `{committed, deleted, skipped, errors}` — copy selected/all changes to host |
+| `boxes.spoofing` | `{name}` | `{enabled, model}` — сгенерированная детерминированная модель спуффинга (CPU/RAM/DMI/диски/GPU/PCI/USB/сеть/монитор/audio/input/ОС/датчики/TCP) |
 | `boxes.container` | `{name}` | `ContainerStatus` — enabled/initialized/locked/keyLoaded/autoLock/encryptSnapshots/rootProtection/mounted/size/backup |
 | `boxes.containerInit` | `{name, password}` | `ContainerStatus` — generate master key, wrap with scrypt+AES-GCM, cache key; rootProtection mounts FUSE with private tmpfs |
 | `boxes.containerUnlock` | `{name, password}` | `ContainerStatus` — decrypt `data.enc` into `upper/` (or into private tmpfs via `sandbox-fuse` for rootProtection), cache key |
@@ -160,6 +161,45 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   posix_spawn/posix_spawnp` (exe glob, add/remove/replace/set/clear, placement, argument/parent
   conditions, order); static binaries bypass it. Shim is injected when audit, trace,
   confidential or commandLine rules are enabled.
+- Spoofing / anti-fingerprinting (`spoofing.ts`): `spoofing.enabled=false` by default; a
+  per-box seed feeds a deterministic `HardwareModel` (profile `generic-desktop`/`generic-laptop`,
+  groups `cpu/memory/dmi/disks/gpu/network/monitors/input/audio/usb/pci/os/sensors/tcp/antiVm`).
+  `ensureSpoofingTree()` writes fake files under `<box>/spoof/` and returns `--ro-bind` mounts
+  applied after privacy masks (privacy cannot hide spoofed `/sys/class/net`). Mounted views:
+  `/sys/class/dmi/id` (resolved real path) + `/sys/firmware/dmi` with generated SMBIOS 2.8
+  entry point/tables Type 0/1/2/3/4/16/17 (valid for `dmidecode`; UUID encoded per SMBIOS
+  little-endian fields; RAM modules include type/speed/vendor/serial/part/form-factor),
+  `/proc/cpuinfo|meminfo|version|uptime|partitions|
+  modules|bus/input|bus/pci`, `/sys/devices/system/cpu|node`, `/sys/block|class/block|dev/block`,
+  `/dev/disk/by-id|by-uuid|by-label|by-partuuid`, `/sys/bus/pci|usb/devices`, `/sys/class/drm|net|
+  input|sound|hwmon|thermal|power_supply`, `/proc/asound`, `/etc/os-release`, `/etc/issue`,
+  `/etc/hostname`, timezone zoneinfo; `/sys/firmware/acpi` is masked with tmpfs. `ld.so` shim
+  (`sandbox-audit.c`, loaded when `needsShim`) adds: `uname`, `sysinfo`, `get_nprocs(_conf)`,
+  `sched_getaffinity`, `statfs(64)`/`statvfs(64)` (fake ext4 blocks for non-pseudo paths),
+  redirect `/proc/mounts`, `/proc/self/mounts`, `/proc/self/mountinfo` to `/tmp/.sandbox-spoof-*`
+  in `open/openat/fopen/setmntent`; CPUID faulting on x86_64 via `ARCH_SET_CPUID=0` + SIGSEGV
+  handler (vendor/brand/family/model/stepping, hide hypervisor bit; dynamic binaries + Intel
+  CPUID faulting only; chains/overrides `sigaction`/`signal` for SIGSEGV). `seccomp.ts` blocks
+  `ioctl(SG_IO=0x2285)` when `spoofing.disks.enabled`. `spoofShimEnv()` exports
+  `SANDBOX_SPOOF_*`, `TZ`, `LANG`, `XDG_CURRENT_DESKTOP`; `boxEnv` applies it before `config.env`.
+  Managed netns (`netns-agent.ts`): `ifaceRename` for pasta (e.g. `eth0`), `ifaceMtu`, sysctl
+  profile (`ip_default_ttl`, `tcp_timestamps`, `tcp_sack`, `tcp_window_scaling`, `tcp_ecn`,
+  `tcp_mtu_probing`) and nft MSS clamp (`table ip|ip6 sandbox_spoof*`). Monitors: `desktop.ts`
+  forces nested Wayland and passes `--output-make/model/serial/width/height/refresh/scale/
+  phys-*` to `sandbox-wayland-comp`; when spoof args are present the compositor listens on an
+  internal socket and `sandbox-wlproxy.c` (`ensureWlProxyBin`) listens on the sandbox-facing
+  socket, parsing Wayland wire messages and rewriting `wl_output` geometry/mode/scale/description
+  (make/model/serial/phys size/refresh) while forwarding fds; `spoofingSuppressesX11` disables X11; `spoofingSuppressesGpu`
+  disables `/dev/dri`. D-Bus proxy adds `--deny org.freedesktop.UDisks2` (disks) and
+  `org.freedesktop.UPower*` (sensors) when filtering. Namespace-only: in microVM the fake
+  sysfs/procfs/shim/TCP layers do not apply (guest kernel/rootfs are separate). MicroVM (`microvm.ts`): `antiVm` adds
+  `virtio-blk` serial and spoofed MAC; `hideHypervisor`/`smbios` are rejected as unsupported
+  (they break kvmclock / QEMU microvm does not expose SMBIOS to direct-boot guests; deferred in
+  PLAN). `validateSpoofingConfig()` validates ranges/UUID/IDs; `store.ts` generates a random seed
+  on create/enable and merges group patches. Limitations: static binaries bypass shim-based
+  spoofing (bind mounts still work); TCP profile only in managed netns; network sysfs only in
+  managed/isolated (host mode untouched); deferred subtasks (TLS/HTTP2, RDTSC, exact TCP stack,
+  GPU ioctl, UPower/audio/X RandR, microVM SMBIOS/hypervisor/TSC) are listed in `docs/PLAN.md`.
 - Launcher (`packages/daemon/native/sandbox-launcher.c`): bound into the box as
   `/tmp/.sandbox-launcher` when Landlock or per-process memory limit is enabled. Applies
   `RLIMIT_AS` (`limits.processMemoryMb`), then Landlock rules from `landlock.conf`
@@ -323,8 +363,10 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
     applied per child via `setgid`/`setuid`). `SETUP.hidePaths` (Sandbox `dataDir`, `configDir`, box
     root) are covered with mode-000 tmpfs mounts; `privacy.maskSecrets`/`maskPaths` are covered
     with tmpfs (dirs) or an empty bind-mounted file (files); `fingerprint.machineId` writes a
-    deterministic `/etc/machine-id`; hostname/resolv.conf are set. QEMU is placed in the box cgroup
-    (limits apply to QEMU memory/cpu), `exec`/`spawn`/PTY/`programs.start` and triggers use the
+    deterministic `/etc/machine-id`; hostname/resolv.conf are set (on `readonly` root the agent
+    bind-mounts files from `/run` tmpfs). QEMU is placed in the box cgroup
+    (limits apply to QEMU memory/cpu; `processMemoryMb` launcher RLIMIT is namespace-only),
+    `exec`/`spawn`/PTY/`programs.start` and triggers use the
     normal runtime hooks; `stopBox` sends `POWEROFF` (fallback SIGTERM/SIGKILL) and waits for the
     exit handler (runtime `backend: "microvm"`, `vmSocket`). `listProcesses` exposes the QEMU host
     process because guest processes live in a separate kernel.
@@ -413,7 +455,11 @@ modes/changes/commit/data paths/RAM disk/encrypted container/snapshots/`.box`/ar
 erase; isolated and managed network/nftables/DNS/TCP+UDP port forwarding/static IP-MAC/proxy
 env/transparent fail-closed/real IPv6 transparent proxy (IPv6 proxy endpoint + IPv6 CONNECT)/
 SOCKS5 UDP; desktop (nested Wayland, filtered D-Bus + secrets deny, protect, pulse-only,
-clipboard, X11/GPU off); triggers/programs/force rules/presets (8 профилей, traits для сравнения
+clipboard, X11/GPU off); spoofing (all DMI sys/board/chassis/BIOS/UUID fields via sysfs+`dmidecode`,
+CPU vendor/family/model/stepping/MHz/cores/threads/cache/topology/freq/nproc/affinity, RAM total/free +
+SMBIOS Type 16/17, disk model/serial/WWN/size/rotational/by-id/by-uuid/by-label/mounts/df/SG_IO,
+PCI/GPU/DRM/USB/audio/input/sensors/OS, nested Wayland `wl_output` via proxy, CPUID shim on Intel,
+TCP profile in managed netns, microVM disk serial); triggers/programs/force rules/presets (8 профилей, traits для сравнения
 профилей включая Virtualization; `virtual` → microVM; `vault` requires password) /addons; microVM (QEMU/KVM
 separate kernel + disk) and privileged helpers. Output is PEAS-style colored sections with `[isolated]`,
 `[Not isolated]`, `[skipped]` per check plus `где:`/`как:` lines and a summary; `--json`,
@@ -448,7 +494,11 @@ returns `write`/`resize`/`close` methods while delivering snapshot/data/exit eve
 `--mask-paths`, `--anti-fingerprint`, `--fp-machine-id/--fp-passwd/--fp-mac/--fp-ip` (and `--no-*`),
 `--encrypt/--no-encrypt`, `--password`, `--encrypt-snapshots/--no-encrypt-snapshots`,
 `--auto-lock/--no-auto-lock`, `--root-protection/--no-root-protection`,
-`--confidential/--no-confidential`, repeated `--cmdline-rule 'exe=...;action=...'` (or JSON) /
+`--confidential/--no-confidential`, `--spoof/--no-spoof`, `--spoof-profile`, `--spoof-consistency`,
+`--spoof-json`, `--spoof-seed`, `--spoof-reseed`, `--spoof-<group>/--no-spoof-<group>`, `--spoof-battery`,
+`--spoof-tcp-profile/ttl/mss`, `--spoof-cpu-brand/cores/threads`, `--spoof-memory-mb`, `--spoof-dmi-product/serial`,
+`--spoof-disk-model/serial`, `--spoof-gpu-model`, `--spoof-monitor-model`, `--spoof-os-release`,
+repeated `--cmdline-rule 'exe=...;action=...'` (or JSON) /
 `--no-cmdline-rules`, `--ram-disk/--no-ram-disk`, `--protect/--no-protect`,
 `--nested-wayland/--no-nested-wayland`, `--dbus-filter/--no-dbus-filter`,
 `--dbus-allow a,b`, `--dbus-deny a,b`, `--audio-policy full|pulse`, `--clipboard host|private|none`;
@@ -474,7 +524,7 @@ Screens:
   the active tab, `Shift+C` commits files, `y` copies active tab
 - `p`: preset comparison modal (comparison matrix: Security Hardened / Data Protection /
   Compatibility / Virtualization / Encrypted / Confidential; Esc/q close, `y` copies the table). `?` help also lists it.
-- `n`: new sandbox form — compact hierarchical menu with row window scrolling: basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, root protection, filesystem, `Preset`) plus collapsed groups with summaries: `Network` (mode/backend/proxy/DNS enabled+mode+lists/servers/rules/ports/static IP+MAC/incoming), `Desktop` (Wayland/X11/audio/GPU/D-Bus), `Protect` (Portal deny preset, D-Bus filter + allow/deny lists, Nested WL, Clipboard, Pulse only), `Hardening` (strict, seccomp, seccomp mode, drop caps, confidential, Landlock + mode/allow/deny/access/net/connect/bind ports), `Privacy` (mask secrets, mask paths, anti-fingerprint master + per-part machine-id/passwd/MAC/IP), `Triggers` (init/start/stop/exit/recovery host commands separated by ` ;; ` + timeout ms), `Programs` (force/start rules + command-line rules), `Privileged` (enabled/UID/GID), `Isolation` (backend namespace/microvm, vCPUs, memory MB, disk MB, kernel), `Limits` (memory, PIDs, CPU, process memory, memory high, swap max, CPU/IO weight, IO max, cpuset CPUs/mems), `Audit` (audit, trace). `Enter`/`→` expands a group, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
+- `n`: new sandbox form — top-level `Mode` selector (`Namespace (seccomp)` / `MicroVM (KVM)`); `formTreeFor(mode, backend)` + `childrenFor(gid, backend)` build backend-specific trees: microVM shows only `MicroVM` (vCPU/RAM/disk/kernel; disk locked outside `overlay`), Network (isolated/host, env-proxy, ports >=1024, static MAC), Privacy (masking/machine-id), Spoofing (enabled/seed, AntiVM disk serial, Network MAC; JSON overrides hidden), Triggers, Programs (force/start), Privileged (UID/GID), Limits (cgroup limits on QEMU; `processMemoryMb` hidden); namespace shows the full set. `compat.ts` validates host ports `<1024` (`✗`), locks proxy/ports/staticMac when isolated, warns on env-proxy reachability (host is `10.0.2.2`), `memory.max < vmMemory+64`, Static MAC override of spoof MAC, forces `antiVm.hideHypervisor/smbios=false` and all namespace-only spoof group toggles `false` in microVM (only `antiVm`/`network` remain), and warns/locks namespace `spoofing.network` outside managed netns and `antiVm.hideHypervisor` without the CPU group. `visibleFormRows`/`allFormFields`/search use the same backend-filtered tree. Compact hierarchical menu with arbitrary-depth nested groups (`GROUP_CHILDREN` is recursive; `visibleFormRows`/`allFormFields` walk children with depth/indent): basic fields (name, description, command, hostname, work dir, data dir, RAM disk, encrypt, auto-lock, encrypt snapshots, root protection, filesystem, `Preset`) plus collapsed groups with summaries: `Network → Mode & proxy / DNS / Rules & ports`, `Desktop`, `Protect`, `Hardening → Strict / conf / Seccomp / caps / Landlock`, `Privacy → Masking / Fingerprint`, `Spoofing → CPU / Memory / DMI / Disks / GPU / Network / Monitors / Input / Audio / USB / PCI / OS / Sensors / TCP / AntiVM` (each subgroup has its own toggle/fields and summary), `Triggers`, `Programs`, `Privileged`, `Isolation`, `Limits`, `Audit`. `Enter`/`→` expands a group at any level, `←` collapses it; children are indented and navigated with `Tab/↑↓`.
 - `e`: edit sandbox settings — same groups plus hostname/work dir and encrypted-container toggles (encrypt enable/disable with password prompt + container init, auto-lock, encrypt snapshots, root protection); all groups start collapsed with live summaries.
 - `Ctrl+F` (main/new/edit): search modal. In main it filters boxes by name/description/status/config and Enter selects the box; in new/edit it searches all setting labels/groups/current values across collapsed groups, Enter expands ancestor groups and focuses the matching field.
 - `t`: built-in PTY terminal (`terminal` view) for the selected running box. Uses `TerminalScreen`
@@ -490,7 +540,9 @@ Screens:
   unlock/start/snapshot decrypt/backup
 - `c`: run custom command in the selected box
 - `l`: full-screen log viewer
+- compatibility regulation (`packages/tui/src/compat.ts`): `computeCompat(snapshot)` returns per-field `CompatInfo` (`tone`, `locked`, `force`, `allowedValues`, `reason`); form rows render `⚠` warning / `⊘` locked / `↳` forced / `✗` error with reason, key handler blocks locked fields (toast with reason) and restricts choice cycling to `allowedValues`, `createEffect` applies forced values when a priority setting changes (microVM forces GUI/encryption/network-compatible values; spoofing.monitors forces Wayland+nested Wayland and X11 off; spoofing.gpu forces gui.gpu off; spoofing.tcp disabled outside managed network; rootProtection forced off without Encrypt and locked after container init; proxyMode/staticIp/network fields constrained by mode/backend; Landlock/Seccomp subfields locked when parent off; empty Landlock allowlist is an error and blocks save)
 - `d`: delete confirmation
+- `Shift+D`: restart daemon confirmation modal (`y` — остановить запущенные боксы, отправить `SIGTERM` старому `sandboxd` по PID из `ping`, дождаться выхода, `ensureDaemon()` + `connectEvents()` + `refresh()`; TUI переподключается к новому демону, тост с old/new PID)
 - `?`: help
 
 The TUI no longer polls with `setInterval`: `onMount` opens `openEventStream`, applies `tick`

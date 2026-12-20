@@ -1,4 +1,5 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import {
   applyPreset,
@@ -13,7 +14,9 @@ import {
   normalizePrivacyConfig,
   normalizePrivilegedConfig,
   normalizeProgramsConfig,
+  mergeSpoofingConfig,
   normalizeSecurityConfig,
+  normalizeSpoofingConfig,
   normalizeTriggersConfig,
   usesProtectedContainer,
   type BoxConfig,
@@ -24,6 +27,7 @@ import {
 import { boxConfigPath, boxPaths, boxesConfigDir, boxesDataDir, resolveStoragePath } from "./paths";
 import { isProtectedMountActive } from "./protected-mount";
 import { validateNetworkConfig } from "./netns";
+import { validateSpoofingConfig } from "./spoofing";
 
 function ensureDir(dir: string) {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -56,6 +60,10 @@ function forceRemoveTree(root: string): void {
       chmodSync(dir, 0o700);
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full = `${dir}/${entry.name}`;
+        // Never chmod through symlinks: spoof trees contain relative symlinks to
+        // directories (e.g. dev/disk/by-id -> ../../sda); following them would
+        // strip the execute bit from the target directory and make rmSync fail.
+        if (entry.isSymbolicLink()) continue;
         if (entry.isDirectory()) fix(full);
         else {
           try {
@@ -142,10 +150,14 @@ export function createBox(input: CreateBoxInput): BoxConfig {
       throw new RpcError("INVALID_PRESET", error instanceof Error ? error.message : String(error));
     }
   }
+  if (config.spoofing.enabled && !config.spoofing.seed) {
+    config.spoofing = { ...config.spoofing, seed: randomBytes(16).toString("hex") };
+  }
   try {
     validateNetworkConfig(config.network);
     validateSecurityConfig(config.security);
     validatePrivacyConfig(config.privacy);
+    validateSpoofingConfig(config.spoofing);
   } catch (error) {
     if (error instanceof RpcError) throw error;
     throw new RpcError("INVALID_ARGUMENT", error instanceof Error ? error.message : String(error));
@@ -281,6 +293,10 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
         microvm: { ...current.isolation.microvm, ...(patch.isolation.microvm ?? {}) },
       })
     : current.isolation;
+  let nextSpoofing = patch.spoofing ? mergeSpoofingConfig(current.spoofing, patch.spoofing) : current.spoofing;
+  if (patch.spoofing && nextSpoofing.enabled && !nextSpoofing.seed) {
+    nextSpoofing = { ...nextSpoofing, seed: randomBytes(16).toString("hex") };
+  }
   const next: BoxConfig = {
     ...current,
     ...restPatch,
@@ -292,6 +308,7 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     security: nextSecurity,
     isolation: nextIsolation,
     privacy: nextPrivacy,
+    spoofing: nextSpoofing,
     encryption: nextEncryption,
     ramDisk: nextRamDisk,
     triggers: nextTriggers,
@@ -306,6 +323,7 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     validateNetworkConfig(next.network);
     validateSecurityConfig(next.security);
     validatePrivacyConfig(next.privacy);
+    validateSpoofingConfig(next.spoofing);
   } catch (error) {
     if (error instanceof RpcError) throw error;
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
@@ -335,9 +353,14 @@ export function deleteBox(name: string, purge = true): void {
       /* ignore */
     }
   }
-  rmSync(boxConfigPath(name), { force: true });
-  if (purge) forceRemoveTree(boxPaths(name, config.storagePath, config.ramDisk).root);
-  else writeRuntime(name, { status: "stopped" });
+  if (purge) {
+    // Remove data first: if deletion fails, the config stays so the user can retry.
+    forceRemoveTree(boxPaths(name, config.storagePath, config.ramDisk).root);
+    rmSync(boxConfigPath(name), { force: true });
+  } else {
+    rmSync(boxConfigPath(name), { force: true });
+    writeRuntime(name, { status: "stopped" });
+  }
 }
 
 export function getBox(name: string): BoxInfo {

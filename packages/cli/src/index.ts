@@ -4,8 +4,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDaemon, rpcCall } from "@sandbox/client";
 import {
+  mergeSpoofingConfig,
   normalizeIsolationConfig,
   normalizePrivacyConfig,
+  normalizeSpoofingConfig,
   normalizePrivilegedConfig,
   normalizeProgramsConfig,
   normalizeSecurityConfig,
@@ -48,6 +50,8 @@ import type {
   SecurityConfig,
   SnapshotFileEntry,
   SnapshotInfo,
+  SpoofingConfig,
+  SpoofingInput,
   TriggerEvent,
   TriggersConfig,
 } from "@sandbox/shared";
@@ -76,6 +80,22 @@ Usage:
                  [--fp-mac|--no-fp-mac] [--fp-ip|--no-fp-ip]
                  [--encrypt] [--password <pw>] [--encrypt-snapshots] [--no-auto-lock] [--root-protection] [--no-root-protection] [--ram-disk]
                  [--confidential|--no-confidential] [--cmdline-rule "exe=...;action=add;args=..."]... [--no-cmdline-rules]
+                 [--spoof|--no-spoof] [--spoof-profile generic-desktop|generic-laptop] [--spoof-consistency strict|best-effort]
+                 [--spoof-json JSON] [--spoof-seed HEX] [--spoof-reseed]
+                 [--spoof-cpu|--no-spoof-cpu] [--spoof-memory|--no-spoof-memory] [--spoof-dmi|--no-spoof-dmi]
+                 [--spoof-disks|--no-spoof-disks] [--spoof-gpu|--no-spoof-gpu] [--spoof-network|--no-spoof-network]
+                 [--spoof-monitors|--no-spoof-monitors] [--spoof-input|--no-spoof-input] [--spoof-audio|--no-spoof-audio]
+                 [--spoof-usb|--no-spoof-usb] [--spoof-pci|--no-spoof-pci] [--spoof-os|--no-spoof-os]
+                 [--spoof-sensors|--no-spoof-sensors] [--spoof-tcp|--no-spoof-tcp] [--spoof-antivm|--no-spoof-antivm]
+                 [--spoof-battery|--no-spoof-battery] [--spoof-tcp-profile linux|windows|macos]
+                 [--spoof-cpu-brand STR] [--spoof-cpu-cores N] [--spoof-cpu-threads N] [--spoof-cpu-mhz N]
+                 [--spoof-memory-mb N] [--spoof-memory-type DDR4|DDR5] [--spoof-memory-speed N] [--spoof-memory-modules N]
+                 [--spoof-memory-vendor STR] [--spoof-memory-part STR] [--spoof-memory-serial STR] [--spoof-memory-form DIMM|SODIMM]
+                 [--spoof-dmi-sys-vendor STR] [--spoof-dmi-product STR] [--spoof-dmi-serial STR] [--spoof-dmi-uuid UUID]
+                 [--spoof-dmi-board-vendor STR] [--spoof-dmi-board-name STR] [--spoof-dmi-board-serial STR] [--spoof-dmi-chassis-type N]
+                 [--spoof-dmi-bios-vendor STR] [--spoof-dmi-bios-version STR] [--spoof-dmi-bios-date STR]
+                 [--spoof-disk-model STR] [--spoof-disk-serial STR]
+                 [--spoof-gpu-model STR] [--spoof-monitor-model STR] [--spoof-os-release STR] [--spoof-tcp-ttl N] [--spoof-tcp-mss N]
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
@@ -90,6 +110,7 @@ Usage:
                  [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
                  [--io-max "8:0 rbps=1048576 wbps=524288"] [--cpuset-cpus 0-3] [--cpuset-mems 0]
   sandbox info <name>
+  sandbox spoofing <name>
   sandbox update <name> [--description <text>] [--command <cmd>] [--hostname <name>] [--data-dir <path>]
                  [--net|--no-net] [--net-mode isolated|host|managed]
                  [--net-backend auto|pasta|slirp4netns|veth] [--proxy <url>]
@@ -107,6 +128,20 @@ Usage:
                  [--encrypt|--no-encrypt] [--password <pw>] [--encrypt-snapshots|--no-encrypt-snapshots]
                  [--auto-lock|--no-auto-lock] [--root-protection|--no-root-protection] [--ram-disk|--no-ram-disk]
                  [--confidential|--no-confidential] [--cmdline-rule "..."|--no-cmdline-rules]
+                 [--spoof|--no-spoof] [--spoof-profile ...] [--spoof-consistency ...] [--spoof-json JSON] [--spoof-reseed]
+                 [--spoof-cpu|--no-spoof-cpu] [--spoof-memory|--no-spoof-memory] [--spoof-dmi|--no-spoof-dmi]
+                 [--spoof-disks|--no-spoof-disks] [--spoof-gpu|--no-spoof-gpu] [--spoof-network|--no-spoof-network]
+                 [--spoof-monitors|--no-spoof-monitors] [--spoof-input|--no-spoof-input] [--spoof-audio|--no-spoof-audio]
+                 [--spoof-usb|--no-spoof-usb] [--spoof-pci|--no-spoof-pci] [--spoof-os|--no-spoof-os]
+                 [--spoof-sensors|--no-spoof-sensors] [--spoof-tcp|--no-spoof-tcp] [--spoof-antivm|--no-spoof-antivm]
+                 [--spoof-battery|--no-spoof-battery] [--spoof-tcp-profile ...] [--spoof-cpu-brand STR] [--spoof-cpu-cores N]
+                 [--spoof-cpu-threads N] [--spoof-cpu-mhz N] [--spoof-memory-mb N] [--spoof-memory-type ...] [--spoof-memory-speed N]
+                 [--spoof-memory-modules N] [--spoof-memory-vendor STR] [--spoof-memory-part STR] [--spoof-memory-serial STR] [--spoof-memory-form DIMM|SODIMM]
+                 [--spoof-dmi-sys-vendor STR] [--spoof-dmi-product STR] [--spoof-dmi-serial STR] [--spoof-dmi-uuid UUID]
+                 [--spoof-dmi-board-vendor STR] [--spoof-dmi-board-name STR] [--spoof-dmi-board-serial STR] [--spoof-dmi-chassis-type N]
+                 [--spoof-dmi-bios-vendor STR] [--spoof-dmi-bios-version STR] [--spoof-dmi-bios-date STR]
+                 [--spoof-disk-model STR] [--spoof-disk-serial STR] [--spoof-gpu-model STR] [--spoof-monitor-model STR]
+                 [--spoof-os-release STR] [--spoof-tcp-ttl N] [--spoof-tcp-mss N]
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow ...] [--dbus-deny ...]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
@@ -726,6 +761,131 @@ function applyGuiPolicyFlags(gui: GuiConfig, flags: Record<string, string | bool
   return next;
 }
 
+function applySpoofingFlags(current: SpoofingConfig, flags: Record<string, string | boolean>): SpoofingConfig {
+  const hasAny = Object.keys(flags).some((k) => k.startsWith("--spoof") || k.startsWith("--no-spoof"));
+  if (!hasAny) return current;
+  let next = current;
+  if (typeof flags["--spoof-json"] === "string") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(flags["--spoof-json"]);
+    } catch (error) {
+      throw new Error(`Invalid --spoof-json: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("--spoof-json must be a JSON object");
+    next = mergeSpoofingConfig(next, parsed as SpoofingInput);
+  }
+  const patch: Record<string, unknown> = {};
+  if (flags["--spoof"] === true) patch.enabled = true;
+  if (flags["--no-spoof"] === true) patch.enabled = false;
+  if (flags["--spoof-reseed"] === true) patch.seed = "";
+  if (typeof flags["--spoof-seed"] === "string") patch.seed = flags["--spoof-seed"].trim();
+  if (typeof flags["--spoof-profile"] === "string") {
+    const v = flags["--spoof-profile"];
+    if (v !== "generic-desktop" && v !== "generic-laptop") throw new Error(`Invalid --spoof-profile: ${v} (use generic-desktop|generic-laptop)`);
+    patch.profile = v;
+  }
+  if (typeof flags["--spoof-consistency"] === "string") {
+    const v = flags["--spoof-consistency"];
+    if (v !== "strict" && v !== "best-effort") throw new Error(`Invalid --spoof-consistency: ${v} (use strict|best-effort)`);
+    patch.consistency = v;
+  }
+  const groupFlags: Array<[string, string]> = [
+    ["cpu", "cpu"], ["memory", "memory"], ["dmi", "dmi"], ["disks", "disks"], ["gpu", "gpu"],
+    ["network", "network"], ["monitors", "monitors"], ["input", "input"], ["audio", "audio"],
+    ["usb", "usb"], ["pci", "pci"], ["os", "os"], ["sensors", "sensors"], ["tcp", "tcp"], ["antivm", "antiVm"],
+  ];
+  for (const [flagName, key] of groupFlags) {
+    if (flags[`--spoof-${flagName}`] === true || flags[`--no-spoof-${flagName}`] === true) {
+      const g = (patch[key] as Record<string, unknown> | undefined) ?? {};
+      g.enabled = flags[`--spoof-${flagName}`] === true;
+      patch[key] = g;
+    }
+  }
+  if (flags["--spoof-battery"] === true || flags["--no-spoof-battery"] === true) {
+    const g = (patch.sensors as Record<string, unknown> | undefined) ?? {};
+    g.battery = flags["--spoof-battery"] === true;
+    patch.sensors = g;
+  }
+  const strOpt = (flag: string, group: string, field: string) => {
+    const v = flags[flag];
+    if (typeof v !== "string") return;
+    const g = (patch[group] as Record<string, unknown> | undefined) ?? {};
+    g[field] = v.trim();
+    patch[group] = g;
+  };
+  const numOpt = (flag: string, group: string, field: string) => {
+    const v = flags[flag];
+    if (typeof v !== "string") return;
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new Error(`Invalid ${flag}: ${v}`);
+    const g = (patch[group] as Record<string, unknown> | undefined) ?? {};
+    g[field] = Math.floor(n);
+    patch[group] = g;
+  };
+  strOpt("--spoof-cpu-brand", "cpu", "brand");
+  numOpt("--spoof-cpu-cores", "cpu", "cores");
+  numOpt("--spoof-cpu-threads", "cpu", "threads");
+  numOpt("--spoof-cpu-mhz", "cpu", "mhz");
+  numOpt("--spoof-memory-mb", "memory", "totalMb");
+  strOpt("--spoof-memory-type", "memory", "type");
+  numOpt("--spoof-memory-speed", "memory", "speedMhz");
+  numOpt("--spoof-memory-modules", "memory", "modules");
+  strOpt("--spoof-memory-vendor", "memory", "manufacturer");
+  strOpt("--spoof-memory-part", "memory", "partNumber");
+  strOpt("--spoof-memory-serial", "memory", "serial");
+  strOpt("--spoof-memory-form", "memory", "formFactor");
+  strOpt("--spoof-dmi-sys-vendor", "dmi", "sysVendor");
+  strOpt("--spoof-dmi-product", "dmi", "product");
+  strOpt("--spoof-dmi-serial", "dmi", "serial");
+  strOpt("--spoof-dmi-uuid", "dmi", "uuid");
+  strOpt("--spoof-dmi-board-vendor", "dmi", "boardVendor");
+  strOpt("--spoof-dmi-board-name", "dmi", "boardName");
+  strOpt("--spoof-dmi-board-serial", "dmi", "boardSerial");
+  numOpt("--spoof-dmi-chassis-type", "dmi", "chassisType");
+  strOpt("--spoof-dmi-bios-vendor", "dmi", "biosVendor");
+  strOpt("--spoof-dmi-bios-version", "dmi", "biosVersion");
+  strOpt("--spoof-dmi-bios-date", "dmi", "biosDate");
+  strOpt("--spoof-disk-model", "disks", "model");
+  strOpt("--spoof-disk-serial", "disks", "serial");
+  strOpt("--spoof-gpu-model", "gpu", "model");
+  strOpt("--spoof-monitor-model", "monitors", "model");
+  strOpt("--spoof-os-release", "os", "release");
+  if (typeof flags["--spoof-tcp-profile"] === "string") {
+    const v = flags["--spoof-tcp-profile"];
+    if (v !== "linux" && v !== "windows" && v !== "macos") throw new Error(`Invalid --spoof-tcp-profile: ${v} (use linux|windows|macos)`);
+    const g = (patch.tcp as Record<string, unknown> | undefined) ?? {};
+    g.profile = v;
+    patch.tcp = g;
+  }
+  numOpt("--spoof-tcp-ttl", "tcp", "ttl");
+  numOpt("--spoof-tcp-mss", "tcp", "mss");
+  const explicitEnableFlag = flags["--spoof"] === true || flags["--no-spoof"] === true || flags["--spoof-json"] !== undefined;
+  if (patch.enabled === undefined && !flags["--no-spoof"] && !explicitEnableFlag) {
+    let enabling = false;
+    for (const [flagName] of groupFlags) {
+      if (flags[`--spoof-${flagName}`] === true) enabling = true;
+    }
+    if (flags["--spoof-battery"] === true) enabling = true;
+    for (const [flag] of [
+      ["--spoof-cpu-brand"], ["--spoof-cpu-cores"], ["--spoof-cpu-threads"], ["--spoof-cpu-mhz"],
+      ["--spoof-memory-mb"], ["--spoof-memory-type"], ["--spoof-memory-speed"], ["--spoof-memory-modules"],
+      ["--spoof-memory-vendor"], ["--spoof-memory-part"], ["--spoof-memory-serial"], ["--spoof-memory-form"],
+      ["--spoof-dmi-sys-vendor"], ["--spoof-dmi-product"], ["--spoof-dmi-serial"], ["--spoof-dmi-uuid"],
+      ["--spoof-dmi-board-vendor"], ["--spoof-dmi-board-name"], ["--spoof-dmi-board-serial"], ["--spoof-dmi-chassis-type"],
+      ["--spoof-dmi-bios-vendor"], ["--spoof-dmi-bios-version"], ["--spoof-dmi-bios-date"],
+      ["--spoof-disk-model"], ["--spoof-disk-serial"],
+      ["--spoof-gpu-model"], ["--spoof-monitor-model"], ["--spoof-os-release"], ["--spoof-tcp-profile"],
+      ["--spoof-tcp-ttl"], ["--spoof-tcp-mss"],
+    ]) {
+      if (typeof flags[flag] === "string") enabling = true;
+    }
+    if (enabling) patch.enabled = true;
+  }
+  next = mergeSpoofingConfig(next, patch as SpoofingInput);
+  return next;
+}
+
 function applyEncryptionFlags(current: EncryptionInput, flags: Record<string, string | boolean>): EncryptionInput {
   const next: EncryptionInput = { ...current };
   if (flags["--encrypt"] === true) next.enabled = true;
@@ -814,6 +974,7 @@ async function main() {
       const security = applySecurityFlags(normalizeSecurityConfig({}), flags);
       const privacy = applyPrivacyFlags(normalizePrivacyConfig({}), flags);
       const encryption = applyEncryptionFlags({}, flags);
+      const spoofing = applySpoofingFlags(normalizeSpoofingConfig({}), flags);
       if (encryption.enabled && !passwordFlag(flags, "SANDBOX_CONTAINER_PASSWORD")) {
         throw new Error("--encrypt requires --password or SANDBOX_CONTAINER_PASSWORD");
       }
@@ -863,6 +1024,7 @@ async function main() {
         gui,
         security,
         privacy,
+        spoofing: spoofing.enabled ? spoofing : undefined,
         encryption,
         ramDisk: flags["--ram-disk"] === true,
         triggers,
@@ -883,6 +1045,13 @@ async function main() {
     case "info": {
       const box = await rpcCall<BoxInfo>("boxes.get", { name: positional[0] });
       console.log(JSON.stringify(box, null, 2));
+      break;
+    }
+    case "spoofing": {
+      const name = positional[0];
+      if (!name) usage();
+      const res = await rpcCall<{ enabled: boolean; model: unknown }>("boxes.spoofing", { name });
+      console.log(JSON.stringify(res, null, 2));
       break;
     }
     case "update": {
@@ -943,6 +1112,8 @@ async function main() {
       if (JSON.stringify(privacy) !== JSON.stringify(box.config.privacy)) patch.privacy = privacy;
       const encryption = applyEncryptionFlags(box.config.encryption, flags);
       if (JSON.stringify(encryption) !== JSON.stringify(box.config.encryption)) patch.encryption = encryption;
+      const spoofing = applySpoofingFlags(box.config.spoofing, flags);
+      if (JSON.stringify(spoofing) !== JSON.stringify(box.config.spoofing)) patch.spoofing = spoofing;
       if (flags["--ram-disk"] === true && !box.config.ramDisk) patch.ramDisk = true;
       if (flags["--no-ram-disk"] === true && box.config.ramDisk) patch.ramDisk = false;
       const limits: Record<string, unknown> = { ...box.config.limits };

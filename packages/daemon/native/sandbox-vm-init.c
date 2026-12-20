@@ -544,6 +544,36 @@ static void apply_mask_path(const char *path, int hide) {
   }
 }
 
+static void write_file_or_bind(const char *target, const char *data, size_t len,
+                               mode_t mode, const char *run_path) {
+  int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  if (fd >= 0) {
+    int ok = write_all(fd, data, len) == 0;
+    close(fd);
+    if (ok) return;
+  }
+  /* Read-only root: keep content on the /run tmpfs and bind-mount it over the existing file. */
+  int rfd = open(run_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  if (rfd < 0) {
+    msg("vm-init: write %s failed: %s\n", target, strerror(errno));
+    return;
+  }
+  int wok = write_all(rfd, data, len) == 0;
+  close(rfd);
+  if (!wok) {
+    msg("vm-init: write %s failed\n", run_path);
+    return;
+  }
+  struct stat st;
+  if (lstat(target, &st) != 0) {
+    msg("vm-init: bind %s failed: %s\n", target, strerror(errno));
+    return;
+  }
+  if (mount(run_path, target, NULL, MS_BIND, NULL) != 0) {
+    msg("vm-init: bind %s failed: %s\n", target, strerror(errno));
+  }
+}
+
 static void apply_setup(const char *hostname_b64, const char *hide_b64, const char *mask_b64,
                         const char *machineid_b64, const char *resolv_b64) {
   char *hostname = b64_decode_str(hostname_b64);
@@ -551,23 +581,21 @@ static void apply_setup(const char *hostname_b64, const char *hide_b64, const ch
     if (sethostname(hostname, strlen(hostname)) != 0) {
       msg("vm-init: sethostname failed: %s\n", strerror(errno));
     }
-    int hf = open("/etc/hostname", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (hf >= 0) {
-      dprintf(hf, "%s\n", hostname);
-      close(hf);
+    char line[300];
+    int n = snprintf(line, sizeof(line), "%s\n", hostname);
+    if (n > 0 && (size_t)n < sizeof(line)) {
+      write_file_or_bind("/etc/hostname", line, (size_t)n, 0644, "/run/sandbox-hostname");
     }
   }
   free(hostname);
 
   char *machineid = b64_decode_str(machineid_b64);
   if (machineid && *machineid) {
-    const char *targets[] = {"/etc/machine-id", "/var/lib/dbus/machine-id"};
-    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
-      int fd = open(targets[i], O_WRONLY | O_CREAT | O_TRUNC, 0444);
-      if (fd >= 0) {
-        dprintf(fd, "%s\n", machineid);
-        close(fd);
-      }
+    char line[300];
+    int n = snprintf(line, sizeof(line), "%s\n", machineid);
+    if (n > 0 && (size_t)n < sizeof(line)) {
+      write_file_or_bind("/etc/machine-id", line, (size_t)n, 0444, "/run/sandbox-machine-id");
+      write_file_or_bind("/var/lib/dbus/machine-id", line, (size_t)n, 0444, "/run/sandbox-dbus-machine-id");
     }
   }
   free(machineid);

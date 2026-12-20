@@ -31,6 +31,7 @@ import { killCgroup, removeCgroup, setupCgroup } from "./cgroup";
 import { runTriggers } from "./triggers";
 import { autoLockContainer } from "./container";
 import { cleanupDesktopHost } from "./desktop";
+import { buildSpoofModel } from "./spoofing";
 
 const VM_AGENT_SRC = fileURLToPath(new URL("../native/sandbox-vm-init.c", import.meta.url));
 const VM_AGENT_BIN = fileURLToPath(new URL("../bin/sandbox-vm-init", import.meta.url));
@@ -522,8 +523,17 @@ export function validateMicroVmConfig(config: BoxConfig): void {
       "Encrypted container (encryption.enabled) is not supported together with isolation.backend=microvm; disable encryption or use the namespace backend",
     );
   }
+  if (config.spoofing?.enabled && config.spoofing.antiVm.enabled && (config.spoofing.antiVm.hideHypervisor || config.spoofing.antiVm.smbios)) {
+    throw new RpcError(
+      "MICROVM_UNSUPPORTED",
+      "spoofing.antiVm.hideHypervisor/smbios is not supported in microVM yet: hiding the hypervisor bit removes kvmclock (guest cannot boot) and QEMU microvm does not expose SMBIOS to a direct-boot guest; use diskSerial/MAC spoofing (deferred in PLAN)",
+    );
+  }
   const net = config.network;
   if (net.mode !== "isolated") {
+    if (net.staticMac && !/^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(net.staticMac.trim())) {
+      throw new RpcError("MICROVM_UNSUPPORTED", `Invalid static MAC address: ${net.staticMac} (expected xx:xx:xx:xx:xx:xx)`);
+    }
     if (net.rules.length > 0) {
       throw new RpcError(
         "MICROVM_UNSUPPORTED",
@@ -588,6 +598,9 @@ function buildQemuArgs(
   const vm = config.isolation.microvm;
   const mode = config.filesystem.mode;
   const netEnabled = config.network.mode !== "isolated";
+  const sp = config.spoofing;
+  const spoofModel = sp?.enabled ? buildSpoofModel(config) : null;
+  const antiVm = Boolean(spoofModel && sp?.antiVm.enabled);
   const args: string[] = [
     "-M",
     "microvm",
@@ -623,11 +636,14 @@ function buildQemuArgs(
     "virtserialport,chardev=ctrl,name=sandbox.ctrl",
   ];
   if (rootImage) {
+    const diskSerial = spoofModel && antiVm && sp.antiVm.diskSerial
+      ? `,serial=${spoofModel.disk.serial.replace(/[^A-Za-z0-9_-]/g, "")}`
+      : "";
     args.push(
       "-drive",
       `id=rootdisk,file=${rootImage},format=raw,if=none,cache=writeback`,
       "-device",
-      "virtio-blk-device,drive=rootdisk",
+      `virtio-blk-device,drive=rootdisk${diskSerial}`,
     );
   }
   if (netEnabled) {
@@ -639,7 +655,9 @@ function buildQemuArgs(
       netdevParts.push(`hostfwd=${proto}:${hostAddr}:${port.host}-10.0.2.15:${port.guest}`);
     }
     args.push("-netdev", netdevParts.join(","));
-    const mac = config.network.staticMac?.trim();
+    const mac =
+      config.network.staticMac?.trim() ||
+      (spoofModel && sp?.network.enabled ? spoofModel.network.mac : undefined);
     const macOk = mac && /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(mac);
     args.push("-device", `virtio-net-device,netdev=net0${macOk ? `,mac=${mac.toLowerCase()}` : ""}`);
   }

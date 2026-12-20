@@ -319,6 +319,16 @@ function remediationFor(name: string): Remediation {
       "создать бокс: sandbox create <name> --encrypt --root-protection --password '<pw>' (после создания не меняется)",
       "Encrypt / S (Container)",
     );
+  if (n.includes("Spoofing: монитор"))
+    return r("spoofing.monitors (nested Wayland wl_output)", `${upd} --spoof --spoof-monitors --spoof-monitor-model AUDIT-27`, `${upd} --no-spoof-monitors`, "e → Spoofing → Monitor");
+  if (n.includes("Anti-VM"))
+    return r("spoofing.antiVm.diskSerial (SMBIOS/hideHypervisor отложены)", `${upd} --spoof --spoof-antivm --isolation microvm`, `${upd} --no-spoof-antivm`, "e → Spoofing (CLI/JSON)");
+  if (n.includes("TCP/IP профиль"))
+    return r("spoofing.tcp.profile / ttl / mss / timestamps / sack", `${upd} --spoof --spoof-tcp --spoof-tcp-profile windows`, `${upd} --no-spoof-tcp`, "e → Spoofing (CLI/JSON)");
+  if (n.includes("CPUID"))
+    return none("spoofing.cpu (CPUID через ARCH_SET_CPUID + SIGSEGV-эмуляцию)", "работает для динамических бинарников на CPU с CPUID faulting (Intel); на AMD/статике — только microVM/эмуляция (см. PLAN)", "e → Spoofing");
+  if (n.includes("Spoofing"))
+    return r("spoofing.enabled / profile / groups / seed", `${upd} --spoof --spoof-profile generic-laptop --spoof-json '{"cpu":{"brand":"..."}}'`, `${upd} --no-spoof`, "e → Spoofing");
   if (n.includes("Confidential Box") || n.includes("confidential"))
     return r("security.confidential", `${upd} --confidential`, `${upd} --no-confidential`, "e → Hardening (CLI)");
   if (n.includes("CustomProcessCommandLine") || n.includes("commandLine"))
@@ -540,6 +550,371 @@ function baseBox(name: string, extra: Record<string, unknown> = {}): Record<stri
     name,
   };
 }
+function spoofMarker(out: string, key: string): string {
+  const m = new RegExp(`^${key}=(.*)$`, "m").exec(out);
+  return m ? m[1].trim() : "";
+}
+
+function spoofFsProbeCommand(model: any): string {
+  const disk = model.disk.name;
+  const part = model.disk.part;
+  return `set +e
+echo "SP_SYS_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+echo "SP_DMI=$(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+echo "SP_PRODUCT_VERSION=$(cat /sys/class/dmi/id/product_version 2>/dev/null)"
+echo "SP_PRODUCT_SKU=$(cat /sys/class/dmi/id/product_sku 2>/dev/null)"
+echo "SP_PRODUCT_FAMILY=$(cat /sys/class/dmi/id/product_family 2>/dev/null)"
+echo "SP_SERIAL=$(cat /sys/class/dmi/id/product_serial 2>/dev/null)"
+echo "SP_UUID=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null)"
+echo "SP_BOARD_VENDOR=$(cat /sys/class/dmi/id/board_vendor 2>/dev/null)"
+echo "SP_BOARD_NAME=$(cat /sys/class/dmi/id/board_name 2>/dev/null)"
+echo "SP_BOARD_SERIAL=$(cat /sys/class/dmi/id/board_serial 2>/dev/null)"
+echo "SP_BOARD_VERSION=$(cat /sys/class/dmi/id/board_version 2>/dev/null)"
+echo "SP_CHASSIS_VENDOR=$(cat /sys/class/dmi/id/chassis_vendor 2>/dev/null)"
+echo "SP_CHASSIS_SERIAL=$(cat /sys/class/dmi/id/chassis_serial 2>/dev/null)"
+echo "SP_CHASSIS_TYPE=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)"
+echo "SP_BIOS_VENDOR=$(cat /sys/class/dmi/id/bios_vendor 2>/dev/null)"
+echo "SP_BIOS_VERSION=$(cat /sys/class/dmi/id/bios_version 2>/dev/null)"
+echo "SP_BIOS_DATE=$(cat /sys/class/dmi/id/bios_date 2>/dev/null)"
+if command -v dmidecode >/dev/null 2>&1; then
+  echo "SP_DMIDECODE=$(dmidecode -s system-product-name 2>&1 | head -1)"
+  echo "SP_DMIBOARD=$(dmidecode -s baseboard-manufacturer 2>/dev/null)/$(dmidecode -s baseboard-product-name 2>/dev/null)/$(dmidecode -s baseboard-serial-number 2>/dev/null)"
+  echo "SP_DMIUUID=$(dmidecode -s system-uuid 2>/dev/null)"
+  echo "SP_DMIBIOS=$(dmidecode -s bios-vendor 2>/dev/null)/$(dmidecode -s bios-version 2>/dev/null)/$(dmidecode -s bios-release-date 2>/dev/null)"
+  echo "SP_DMICHASSIS=$(dmidecode -s chassis-serial-number 2>/dev/null)"
+  echo "SP_DMIMEM=$(dmidecode -t 17 2>/dev/null | grep -E 'Size:|Type:|Speed:|Manufacturer:|Serial Number:|Part Number:|Form Factor:|Locator:' | tr '\\n' '|')"
+  echo "SP_DMIMEMCOUNT=$(dmidecode -t 17 2>/dev/null | grep -c 'Size:')"
+  echo "SP_DMIARRAY=$(dmidecode -t 16 2>/dev/null | grep -E 'Maximum Capacity|Number Of Devices' | tr '\\n' '|')"
+else
+  echo "SP_DMIDECODE=absent"
+fi
+echo "SP_CPU=$(grep -m1 'model name' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_VENDOR=$(grep -m1 '^vendor_id' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_FAMILY=$(grep -m1 '^cpu family' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_MODELNUM=$(grep -m1 '^model[[:space:]]*:' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_STEPPING=$(grep -m1 '^stepping' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_MHZ=$(grep -m1 '^cpu MHz' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_CACHE=$(grep -m1 '^cache size' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_CORES=$(grep -m1 '^cpu cores' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_SIBLINGS=$(grep -m1 '^siblings' /proc/cpuinfo | sed 's/^[^:]*: //')"
+echo "SP_CPU_ONLINE=$(cat /sys/devices/system/cpu/online 2>/dev/null)"
+echo "SP_CPU_PRESENT=$(cat /sys/devices/system/cpu/present 2>/dev/null)"
+echo "SP_CPU_NPROC=$(nproc 2>/dev/null)"
+echo "SP_CPU_AFFINITY=$(taskset -pc $$ 2>/dev/null | sed 's/.*: //')"
+echo "SP_CPU_CORE0=$(cat /sys/devices/system/cpu/cpu0/topology/core_id 2>/dev/null)"
+echo "SP_CPU_MAXFREQ=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null)"
+echo "SP_CPU_L3=$(cat /sys/devices/system/cpu/cpu0/cache/index3/size 2>/dev/null)"
+echo "SP_CPU_VULN=$(cat /sys/devices/system/cpu/vulnerabilities/meltdown 2>/dev/null)"
+echo "SP_MEM=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+echo "SP_MEM_BLOCK=$(cat /sys/devices/system/memory/block_size_bytes 2>/dev/null)"
+echo "SP_MEM_FREE=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')"
+echo "SP_REL=$(uname -r)"
+echo "SP_SYSNAME=$(uname -s)"
+echo "SP_MACHINE=$(uname -m)"
+echo "SP_UNAME=$(uname -srm)"
+echo "SP_VER=$(cat /proc/version 2>/dev/null)"
+echo "SP_OS=$(grep '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '\\"')"
+echo "SP_OS_ID=$(grep '^ID=' /etc/os-release | cut -d= -f2-)"
+echo "SP_OSREL=$(cat /proc/sys/kernel/osrelease 2>/dev/null)"
+echo "SP_UPTIME=$(cat /proc/uptime 2>/dev/null)"
+echo "SP_BOOTID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+echo "SP_MODULES=$(cat /proc/modules 2>/dev/null | awk '{print $1}' | tr '\\n' ',')"
+echo "SP_ISSUE=$(head -1 /etc/issue 2>/dev/null)"
+echo "SP_TZ=$(date +%Z 2>/dev/null)"
+echo "SP_LANG=$LANG"
+echo "SP_DESKTOP=$XDG_CURRENT_DESKTOP"
+echo "SP_HOSTNAME=$(hostname 2>/dev/null)"
+echo "SP_DISK_MODEL=$(cat /sys/block/${disk}/device/model 2>/dev/null | sed 's/[[:space:]]*$//')"
+echo "SP_DISK=$(cat /sys/block/${disk}/device/serial 2>/dev/null)"
+echo "SP_DISK_WWN=$(cat /sys/block/${disk}/device/wwid 2>/dev/null)"
+echo "SP_DISK_SIZE=$(cat /sys/block/${disk}/size 2>/dev/null)"
+echo "SP_DISK_ROT=$(cat /sys/block/${disk}/queue/rotational 2>/dev/null)"
+echo "SP_PART_SIZE=$(cat /sys/block/${disk}/${part}/size 2>/dev/null)"
+echo "SP_PARTS=$(grep -c ' ${part}$' /proc/partitions 2>/dev/null)"
+echo "SP_BYID=$(ls /dev/disk/by-id 2>/dev/null | tr '\\n' ',')"
+echo "SP_BYUUID=$(ls /dev/disk/by-uuid 2>/dev/null | tr '\\n' ',')"
+echo "SP_BYLABEL=$(ls /dev/disk/by-label 2>/dev/null | tr '\\n' ',')"
+echo "SP_MOUNT=$(grep ' / ' /proc/mounts 2>/dev/null | head -1)"
+echo "SP_DF=$(df -B1 / 2>/dev/null | tail -1 | awk '{print $2}')"
+echo "SP_SYSBLOCK=$(ls /sys/block 2>/dev/null | tr '\\n' ',')"
+echo "SP_SGIO=$(python3 -c 'import ctypes;l=ctypes.CDLL(None,use_errno=True);r=l.ioctl(0,0x2285,0);print(ctypes.get_errno())' 2>/dev/null)"
+echo "SP_PCI=$(for d in /sys/bus/pci/devices/*; do [ -d "$d" ] || continue; echo "$(basename "$d"):$(cat "$d/vendor" 2>/dev/null):$(cat "$d/device" 2>/dev/null):$(cat "$d/class" 2>/dev/null)"; done | sort | tr '\\n' '|')"
+echo "SP_PCIPROC=$(wc -l < /proc/bus/pci/devices 2>/dev/null | tr -d ' ')"
+echo "SP_DRM=$(ls /sys/class/drm 2>/dev/null | tr '\\n' ',')"
+echo "SP_DRIDEV=$(test -e /dev/dri && echo present || echo absent)"
+echo "SP_USB=$(for d in /sys/bus/usb/devices/*; do [ -f "$d/idVendor" ] || continue; echo "$(basename "$d"):$(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null):$(cat "$d/product" 2>/dev/null)"; done | sort | tr '\\n' '|')"
+echo "SP_NET=$(ls /sys/class/net 2>/dev/null | sort | tr '\\n' ',')"
+echo "SP_BATT=$(ls /sys/class/power_supply 2>/dev/null | sort | tr '\\n' ',')"
+echo "SP_BATT_MODEL=$(cat /sys/class/power_supply/BAT0/model_name 2>/dev/null)"
+echo "SP_BATT_SERIAL=$(cat /sys/class/power_supply/BAT0/serial_number 2>/dev/null)"
+echo "SP_BATT_CAP=$(cat /sys/class/power_supply/BAT0/capacity 2>/dev/null)"
+echo "SP_BATT_STATUS=$(cat /sys/class/power_supply/BAT0/status 2>/dev/null)"
+echo "SP_AC=$(cat /sys/class/power_supply/AC/online 2>/dev/null)"
+echo "SP_HWMON=$(cat /sys/class/hwmon/hwmon0/name 2>/dev/null)/$(cat /sys/class/hwmon/hwmon0/temp1_input 2>/dev/null)"
+echo "SP_THERMAL=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+echo "SP_AUDIO=$(head -1 /proc/asound/cards 2>/dev/null)"
+echo "SP_AUDIO_ID=$(cat /sys/class/sound/card0/id 2>/dev/null)"
+echo "SP_INPUT=$(grep '^N: Name=' /proc/bus/input/devices 2>/dev/null | tr '\\n' '|')"
+echo "SP_INPUT_SYS=$(ls /sys/class/input 2>/dev/null | sort | tr '\\n' ',')"
+echo "SP_END=1"
+`;
+}
+
+function formatSmbiosMb(mb: number): string {
+  if (mb >= 1024 && mb % 1024 === 0) return `${mb / 1024} GiB`;
+  return `${mb} MB`;
+}
+
+function evaluateSpoofFs(model: any, out: string, networkMode = "isolated", hostname = ""): { ok: boolean; failures: string[]; summary: string } {
+  const failures: string[] = [];
+  const expect = (label: string, got: string, want: string) => {
+    if (got !== want) failures.push(`${label}: got "${got}" want "${want}"`);
+  };
+  const contains = (label: string, got: string, want: string) => {
+    if (!got.includes(want)) failures.push(`${label}: "${got}" missing "${want}"`);
+  };
+  const d = model.dmi;
+  expect("dmi.sys_vendor", spoofMarker(out, "SP_SYS_VENDOR"), d.sysVendor);
+  expect("dmi.product", spoofMarker(out, "SP_DMI"), d.product);
+  expect("dmi.version", spoofMarker(out, "SP_PRODUCT_VERSION"), d.version);
+  expect("dmi.sku", spoofMarker(out, "SP_PRODUCT_SKU"), d.sku);
+  expect("dmi.family", spoofMarker(out, "SP_PRODUCT_FAMILY"), d.family);
+  expect("dmi.serial", spoofMarker(out, "SP_SERIAL"), d.serial);
+  expect("dmi.uuid", spoofMarker(out, "SP_UUID"), d.uuid);
+  expect("dmi.board_vendor", spoofMarker(out, "SP_BOARD_VENDOR"), d.boardVendor);
+  expect("dmi.board_name", spoofMarker(out, "SP_BOARD_NAME"), d.boardName);
+  expect("dmi.board_serial", spoofMarker(out, "SP_BOARD_SERIAL"), d.boardSerial);
+  expect("dmi.board_version", spoofMarker(out, "SP_BOARD_VERSION"), d.boardVersion);
+  expect("dmi.chassis_vendor", spoofMarker(out, "SP_CHASSIS_VENDOR"), d.chassisVendor);
+  expect("dmi.chassis_serial", spoofMarker(out, "SP_CHASSIS_SERIAL"), d.chassisSerial);
+  expect("dmi.chassis_type", spoofMarker(out, "SP_CHASSIS_TYPE"), String(d.chassisType));
+  expect("dmi.bios_vendor", spoofMarker(out, "SP_BIOS_VENDOR"), d.biosVendor);
+  expect("dmi.bios_version", spoofMarker(out, "SP_BIOS_VERSION"), d.biosVersion);
+  expect("dmi.bios_date", spoofMarker(out, "SP_BIOS_DATE"), d.biosDate);
+  const dmiDecode = spoofMarker(out, "SP_DMIDECODE");
+  if (dmiDecode !== "absent") {
+    expect("dmidecode.product", dmiDecode, d.product);
+    expect("dmidecode.board", spoofMarker(out, "SP_DMIBOARD"), `${d.boardVendor}/${d.boardName}/${d.boardSerial}`);
+    expect("dmidecode.uuid", spoofMarker(out, "SP_DMIUUID"), d.uuid);
+    expect("dmidecode.bios", spoofMarker(out, "SP_DMIBIOS"), `${d.biosVendor}/${d.biosVersion}/${d.biosDate}`);
+    expect("dmidecode.chassis", spoofMarker(out, "SP_DMICHASSIS"), d.chassisSerial);
+  }
+  const c = model.cpu;
+  expect("cpu.brand", spoofMarker(out, "SP_CPU"), c.brand);
+  expect("cpu.vendor", spoofMarker(out, "SP_CPU_VENDOR"), c.vendor);
+  expect("cpu.family", spoofMarker(out, "SP_CPU_FAMILY"), String(c.family));
+  expect("cpu.model", spoofMarker(out, "SP_CPU_MODELNUM"), String(c.model));
+  expect("cpu.stepping", spoofMarker(out, "SP_CPU_STEPPING"), String(c.stepping));
+  const cpuMhz = Number(spoofMarker(out, "SP_CPU_MHZ"));
+  if (!Number.isFinite(cpuMhz) || Math.abs(cpuMhz - c.mhz) > 1) failures.push(`cpu.mhz: got "${spoofMarker(out, "SP_CPU_MHZ")}" want ${c.mhz}`);
+  expect("cpu.cache", spoofMarker(out, "SP_CPU_CACHE"), `${c.cacheL3Kb} KB`);
+  expect("cpu.cores", spoofMarker(out, "SP_CPU_CORES"), String(c.cores));
+  expect("cpu.siblings", spoofMarker(out, "SP_CPU_SIBLINGS"), String(c.threads));
+  const topo = c.threads > 1 ? `0-${c.threads - 1}` : "0";
+  expect("cpu.online", spoofMarker(out, "SP_CPU_ONLINE"), topo);
+  expect("cpu.present", spoofMarker(out, "SP_CPU_PRESENT"), topo);
+  expect("cpu.nproc", spoofMarker(out, "SP_CPU_NPROC"), String(c.threads));
+  expect("cpu.affinity", spoofMarker(out, "SP_CPU_AFFINITY"), topo);
+  expect("cpu.core0", spoofMarker(out, "SP_CPU_CORE0"), "0");
+  expect("cpu.maxfreq", spoofMarker(out, "SP_CPU_MAXFREQ"), String(c.mhz * 1000));
+  expect("cpu.l3", spoofMarker(out, "SP_CPU_L3"), `${c.cacheL3Kb}K`);
+  contains("cpu.vulnerabilities", spoofMarker(out, "SP_CPU_VULN"), "Not affected");
+  const m = model.memory;
+  expect("memory.totalKb", spoofMarker(out, "SP_MEM"), String(m.totalMb * 1024));
+  expect("memory.block_size_bytes", spoofMarker(out, "SP_MEM_BLOCK"), "8000000");
+  expect("memory.free_mb", spoofMarker(out, "SP_MEM_FREE"), String(m.totalMb));
+  expect("memory.modules_count", spoofMarker(out, "SP_DMIMEMCOUNT"), String(m.modules));
+  const moduleMb = Math.floor(m.totalMb / Math.max(1, m.modules));
+  const lastModuleMb = m.totalMb - moduleMb * (Math.max(1, m.modules) - 1);
+  const dmimem = spoofMarker(out, "SP_DMIMEM");
+  contains("memory.smbios.size", dmimem, `Size: ${formatSmbiosMb(moduleMb)}`);
+  if (lastModuleMb !== moduleMb) contains("memory.smbios.last_size", dmimem, `Size: ${formatSmbiosMb(lastModuleMb)}`);
+  contains("memory.smbios.type", dmimem, `Type: ${m.type}`);
+  contains("memory.smbios.speed", dmimem, `Speed: ${m.speedMhz} MT/s`);
+  contains("memory.smbios.manufacturer", dmimem, `Manufacturer: ${m.manufacturer}`);
+  contains("memory.smbios.serial", dmimem, `Serial Number: ${m.serial}`);
+  contains("memory.smbios.part", dmimem, `Part Number: ${m.partNumber}`);
+  contains("memory.smbios.form_factor", dmimem, `Form Factor: ${m.formFactor}`);
+  const dmiArray = spoofMarker(out, "SP_DMIARRAY");
+  contains("memory.smbios.devices", dmiArray, `Number Of Devices: ${m.modules}`);
+  contains("memory.smbios.max_capacity", dmiArray, `Maximum Capacity: ${formatSmbiosMb(m.totalMb)}`);
+  const disk = model.disk;
+  expect("disk.model", spoofMarker(out, "SP_DISK_MODEL"), disk.model);
+  expect("disk.serial", spoofMarker(out, "SP_DISK"), disk.serial);
+  contains("disk.wwn", spoofMarker(out, "SP_DISK_WWN"), disk.wwn);
+  expect("disk.size_sectors", spoofMarker(out, "SP_DISK_SIZE"), String(disk.sectors));
+  expect("disk.rotational", spoofMarker(out, "SP_DISK_ROT"), disk.rotational ? "1" : "0");
+  expect("disk.part_sectors", spoofMarker(out, "SP_PART_SIZE"), String(disk.sectors - 2048));
+  if (spoofMarker(out, "SP_PARTS") !== "1") failures.push(`disk.partitions: got "${spoofMarker(out, "SP_PARTS")}"`);
+  contains("disk.by-id", spoofMarker(out, "SP_BYID"), disk.serial);
+  contains("disk.by-id-wwn", spoofMarker(out, "SP_BYID"), `wwn-0x${disk.wwn}`);
+  contains("disk.by-uuid", spoofMarker(out, "SP_BYUUID"), disk.uuid);
+  contains("disk.by-label", spoofMarker(out, "SP_BYLABEL"), disk.label);
+  contains("disk.mount", spoofMarker(out, "SP_MOUNT"), `/dev/${disk.part} / ext4`);
+  const dfBytes = Number(spoofMarker(out, "SP_DF"));
+  const wantBytes = disk.sizeGb * 1024 * 1024 * 1024;
+  if (!Number.isFinite(dfBytes) || Math.abs(dfBytes - wantBytes) > wantBytes * 0.05) {
+    failures.push(`df bytes: got ${spoofMarker(out, "SP_DF")} want ~${wantBytes}`);
+  }
+  const blocks = spoofMarker(out, "SP_SYSBLOCK");
+  if (!blocks.includes(disk.name) || blocks.includes("zram")) failures.push(`sys/block: ${blocks}`);
+  expect("seccomp.SG_IO", spoofMarker(out, "SP_SGIO"), "1");
+  const gpu = model.gpu;
+  const expectedPci = [...model.pci]
+    .map((p: any) => `${p.address}:0x${p.vendorId}:0x${p.deviceId}:0x${p.classId}`)
+    .sort()
+    .join("|") + "|";
+  expect("pci.devices", spoofMarker(out, "SP_PCI"), expectedPci);
+  expect("pci.proc_count", spoofMarker(out, "SP_PCIPROC"), String(model.pci.length));
+  const drm = spoofMarker(out, "SP_DRM");
+  if (gpu.mode !== "none") {
+    contains("gpu.drm_card", drm, "card0");
+    contains("gpu.drm_render", drm, "renderD128");
+  } else if (drm.includes("card0")) {
+    failures.push(`gpu.drm should be empty: ${drm}`);
+  }
+  expect("gpu.dev_dri", spoofMarker(out, "SP_DRIDEV"), "absent");
+  const expectedUsb = [...model.usb]
+    .map((u: any) => {
+      const name = u.dev === 1 ? `usb${u.bus}` : `${u.bus}-${u.dev - 1}`;
+      return `${name}:${u.idVendor}:${u.idProduct}:${u.product}`;
+    })
+    .sort()
+    .join("|") + "|";
+  expect("usb.devices", spoofMarker(out, "SP_USB"), expectedUsb);
+  const net = spoofMarker(out, "SP_NET");
+  if (networkMode === "isolated") expect("network.isolated", net, "lo,");
+  else if (networkMode === "managed") {
+    const want = [...new Set(["lo", model.network.iface])].sort().join(",") + ",";
+    expect("network.managed", net, want);
+  }
+  const inputs = spoofMarker(out, "SP_INPUT");
+  contains("input.keyboard", inputs, model.input.keyboard);
+  contains("input.mouse", inputs, model.input.mouse);
+  const inputSys = spoofMarker(out, "SP_INPUT_SYS");
+  contains("input.event0", inputSys, "event0");
+  contains("input.event5", inputSys, "event5");
+  const s = model.sensors;
+  const batt = spoofMarker(out, "SP_BATT");
+  if (s.batteryPresent) {
+    contains("sensors.battery", batt, "BAT0");
+    expect("sensors.battery_model", spoofMarker(out, "SP_BATT_MODEL"), s.batteryModel);
+    expect("sensors.battery_serial", spoofMarker(out, "SP_BATT_SERIAL"), s.batterySerial);
+    expect("sensors.battery_capacity", spoofMarker(out, "SP_BATT_CAP"), "78");
+    expect("sensors.battery_status", spoofMarker(out, "SP_BATT_STATUS"), s.batteryStatus);
+  } else if (batt.includes("BAT0")) {
+    failures.push(`sensors.battery should be absent: ${batt}`);
+  }
+  expect("sensors.ac_online", spoofMarker(out, "SP_AC"), s.acOnline ? "1" : "0");
+  expect("sensors.hwmon", spoofMarker(out, "SP_HWMON"), `coretemp/${s.tempC * 1000}`);
+  expect("sensors.thermal", spoofMarker(out, "SP_THERMAL"), String(s.tempC * 1000));
+  const o = model.os;
+  expect("os.release", spoofMarker(out, "SP_REL"), o.release);
+  expect("os.sysname", spoofMarker(out, "SP_SYSNAME"), o.sysname);
+  expect("os.machine", spoofMarker(out, "SP_MACHINE"), "x86_64");
+  expect("os.uname", spoofMarker(out, "SP_UNAME"), `${o.sysname} ${o.release} x86_64`);
+  const ver = spoofMarker(out, "SP_VER");
+  contains("os.version", ver, o.release);
+  contains("os.version_extra", ver, o.version);
+  const osPretty = spoofMarker(out, "SP_OS");
+  if (!osPretty.includes(o.osName) || !osPretty.includes(o.osVersion)) failures.push(`os-release: got "${osPretty}"`);
+  expect("os.id", spoofMarker(out, "SP_OS_ID"), o.osId);
+  expect("os.osrelease", spoofMarker(out, "SP_OSREL"), o.release);
+  if (!spoofMarker(out, "SP_UPTIME").startsWith(`${o.uptimeSec}.00`)) failures.push(`uptime: got "${spoofMarker(out, "SP_UPTIME")}"`);
+  expect("os.boot_id", spoofMarker(out, "SP_BOOTID"), o.bootId);
+  const mods = spoofMarker(out, "SP_MODULES");
+  contains("os.modules_gpu", mods, gpu.vendorId === "10de" ? "nouveau" : gpu.vendorId === "1002" ? "amdgpu" : "i915");
+  contains("os.modules_disk", mods, disk.nvme ? "nvme" : "sd_mod");
+  const issue = spoofMarker(out, "SP_ISSUE");
+  if (!issue.includes(o.osName) || !issue.includes(o.osVersion)) failures.push(`issue: got "${issue}"`);
+  expect("os.timezone", spoofMarker(out, "SP_TZ"), o.timezone);
+  expect("os.locale", spoofMarker(out, "SP_LANG"), o.locale);
+  expect("os.desktop", spoofMarker(out, "SP_DESKTOP"), o.desktop);
+  if (hostname) expect("os.hostname", spoofMarker(out, "SP_HOSTNAME"), hostname);
+  const audio = spoofMarker(out, "SP_AUDIO");
+  contains("audio.card", audio, model.audio.card);
+  expect("audio.card_id", spoofMarker(out, "SP_AUDIO_ID"), model.audio.cardId);
+  const summary = `DMI=${spoofMarker(out, "SP_DMI")} board=${spoofMarker(out, "SP_BOARD_VENDOR")}/${spoofMarker(out, "SP_BOARD_NAME")}/${spoofMarker(out, "SP_BOARD_SERIAL")} uuid=${spoofMarker(out, "SP_UUID")} CPU=${spoofMarker(out, "SP_CPU")} ${c.cores}C/${c.threads}T RAM=${m.totalMb}MB ${m.type}-${m.speedMhz} x${m.modules} disk=${spoofMarker(out, "SP_DISK")} uname=${spoofMarker(out, "SP_REL")} pci=${model.pci.length} usb=${model.usb.length} battery=${batt || "none"} dmidecode=${dmiDecode}`;
+  return { ok: failures.length === 0 && spoofMarker(out, "SP_END") === "1", failures, summary };
+}
+
+function spoofCpuidProbeCommand(): string {
+  return `cat > /tmp/.sp_cpuid.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+static void cp(unsigned l,unsigned *a,unsigned *b,unsigned *c,unsigned *d){__asm__ __volatile__("cpuid":"=a"(*a),"=b"(*b),"=c"(*c),"=d"(*d):"a"(l),"c"(0));}
+int main(){unsigned a,b,c,d;cp(0,&a,&b,&c,&d);char v[13]={0};memcpy(v,&b,4);memcpy(v+4,&d,4);memcpy(v+8,&c,4);printf("VENDOR=%s\n",v);cp(1,&a,&b,&c,&d);printf("HV=%d\n",(c>>31)&1);char br[49]={0};for(unsigned l=0x80000002;l<=0x80000004;l++){cp(l,&a,&b,&c,&d);memcpy(br+(l-0x80000002)*16,&a,4);memcpy(br+(l-0x80000002)*16+4,&b,4);memcpy(br+(l-0x80000002)*16+8,&c,4);memcpy(br+(l-0x80000002)*16+12,&d,4);}printf("BRAND=%s\n",br);return 0;}
+EOF
+if command -v gcc >/dev/null 2>&1; then gcc -O0 /tmp/.sp_cpuid.c -o /tmp/.sp_cpuid 2>/dev/null && /tmp/.sp_cpuid; else echo NO_GCC; fi`;
+}
+
+function hostCpuIsIntel(): boolean {
+  try {
+    return /vendor_id\s*:\s*GenuineIntel/.test(readFileSync("/proc/cpuinfo", "utf8"));
+  } catch {
+    return false;
+  }
+}
+
+function hostWaylandAvailable(): boolean {
+  const runtime = process.env.XDG_RUNTIME_DIR;
+  const display = process.env.WAYLAND_DISPLAY;
+  if (!runtime || !display) return false;
+  try {
+    return existsSync(path.isAbsolute(display) ? display : path.join(runtime, display));
+  } catch {
+    return false;
+  }
+}
+
+function waylandClientAvailable(): boolean {
+  if (!Bun.which("gcc") || !Bun.which("pkg-config")) return false;
+  const r = spawnSync("pkg-config", ["--exists", "wayland-client"], { encoding: "utf8" });
+  return r.status === 0;
+}
+
+function spoofWaylandProbeCommand(): string {
+  return `cat > /tmp/.sp_wl.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <wayland-client.h>
+static void geom(void*d,struct wl_output*o,int32_t x,int32_t y,int32_t pw,int32_t ph,int32_t sub,const char*make,const char*model,int32_t tr){ printf("GEOM=%s|%s|%d|%d\\n", make?make:"", model?model:"", pw, ph); }
+static void mode(void*d,struct wl_output*o,uint32_t flags,int32_t w,int32_t h,int32_t refresh){ if(flags&WL_OUTPUT_MODE_CURRENT) printf("MODE=%d|%d|%d\\n",w,h,refresh); }
+static void done(void*d,struct wl_output*o){}
+static void scale(void*d,struct wl_output*o,int32_t f){ printf("SCALE=%d\\n",f); }
+static void name(void*d,struct wl_output*o,const char*n){ printf("NAME=%s\\n", n?n:""); }
+static void desc(void*d,struct wl_output*o,const char*n){ printf("DESC=%s\\n", n?n:""); }
+static const struct wl_output_listener listener={ .geometry=geom, .mode=mode, .done=done, .scale=scale, .name=name, .description=desc };
+static void global(void*d,struct wl_registry*r,uint32_t id,const char*iface,uint32_t v){ if(!strcmp(iface,"wl_output")){ struct wl_output *o=wl_registry_bind(r,id,&wl_output_interface, v>=4?4:2); wl_output_add_listener(o,&listener,NULL); wl_display_roundtrip((struct wl_display*)d); } }
+static void global_remove(void*d,struct wl_registry*r,uint32_t id){}
+static const struct wl_registry_listener rl={ .global=global, .global_remove=global_remove };
+int main(){ struct wl_display *d=wl_display_connect(NULL); if(!d){printf("NODISPLAY\\n");return 1;} struct wl_registry *r=wl_display_get_registry(d); wl_registry_add_listener(r,&rl,d); wl_display_roundtrip(d); wl_display_roundtrip(d); wl_display_disconnect(d); return 0; }
+EOF
+if command -v gcc >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists wayland-client; then
+  gcc -O2 /tmp/.sp_wl.c -o /tmp/.sp_wl $(pkg-config --cflags --libs wayland-client) 2>/dev/null && /tmp/.sp_wl 2>&1
+else
+  echo NO_WAYLAND_CLIENT
+fi`;
+}
+
+function evaluateWaylandSpoof(model: any, out: string): { ok: boolean; failures: string[]; summary: string } {
+  const failures: string[] = [];
+  const m = model.monitor;
+  const geom = spoofMarker(out, "GEOM");
+  const mode = spoofMarker(out, "MODE");
+  const scale = spoofMarker(out, "SCALE");
+  const desc = spoofMarker(out, "DESC");
+  const wantGeom = `${m.make}|${m.model}|${m.widthMm}|${m.heightMm}`;
+  const wantMode = `${m.width}|${m.height}|${m.refresh * 1000}`;
+  if (geom !== wantGeom) failures.push(`geometry: got "${geom}" want "${wantGeom}"`);
+  if (mode !== wantMode) failures.push(`mode: got "${mode}" want "${wantMode}"`);
+  if (scale !== String(Math.round(m.scale))) failures.push(`scale: got "${scale}" want "${Math.round(m.scale)}"`);
+  if (!desc.includes(m.make) || !desc.includes(m.model) || !desc.includes(m.serial)) failures.push(`description: got "${desc}" (make/model/serial expected)`);
+  if (out.includes("NODISPLAY")) failures.push("wl_display_connect failed");
+  if (out.includes("NO_WAYLAND_CLIENT")) failures.push("wayland-client pkg-config/gcc unavailable inside box");
+  return { ok: failures.length === 0, failures, summary: `wl_output geometry=${geom} mode=${mode} scale=${scale} desc=${desc}` };
+}
+
 function hostNsLink(ns: string): string {
   try {
     return readlinkSync(`/proc/self/ns/${ns}`);
@@ -1038,6 +1413,7 @@ function buildTargetCloneInput(cfg: BoxConfig, cloneName: string, ovDir: string)
     security: cfg.security,
     isolation: cfg.isolation,
     privacy: cfg.privacy,
+    spoofing: cfg.spoofing,
     encryption: cfg.encryption,
     limits: cfg.limits,
     privileged: cfg.privileged,
@@ -1424,6 +1800,56 @@ echo AUDIT_OK`,
         `passwd=${pl} строк(и)`,
         `passwd не минимизирован: ${clean(p.out).slice(0, 100)}`,
       );
+    }
+    if (!cfg.spoofing?.enabled) {
+      bad("Spoofing профиль (DMI/board/UUID/BIOS/CPU/RAM/диски/PCI/USB/audio/input/ОС/датчики)", "spoofing.enabled=false", "спуффинг профиля выключен");
+    } else {
+      const sp = await rpc<any>("boxes.spoofing", { name: cloneName });
+      const probe = await tExec(spoofFsProbeCommand(sp.model), 30000);
+      const ev = evaluateSpoofFs(sp.model, probe.out, cfg.network?.mode ?? "isolated", cfg.hostname || cloneName);
+      check(
+        "Spoofing профиль (DMI/board/UUID/BIOS/CPU/RAM/диски/PCI/USB/audio/input/ОС/датчики)",
+        ev.ok,
+        `spoofing.enabled=true profile=${cfg.spoofing.profile} seed=${cfg.spoofing.seed ? "set" : "derived"}`,
+        ev.summary,
+        `расхождения: ${ev.failures.join("; ").slice(0, 240)}`,
+      );
+      if (cfg.spoofing.monitors?.enabled && cfg.gui?.enabled && cfg.gui.wayland) {
+        if (!hostWaylandAvailable()) {
+          skip("Spoofing: монитор (nested Wayland wl_output)", "host Wayland", "Wayland-дисплей хоста недоступен");
+        } else if (!waylandClientAvailable()) {
+          skip("Spoofing: монитор (nested Wayland wl_output)", "wayland-client", "нет gcc/pkg-config/wayland-client для пробы wl_output");
+        } else {
+          const sp = await rpc<any>("boxes.spoofing", { name: cloneName });
+          const wl = await tExec(spoofWaylandProbeCommand(), 30000);
+          const evWl = evaluateWaylandSpoof(sp.model, wl.out);
+          check(
+            "Spoofing: монитор (nested Wayland wl_output)",
+            evWl.ok,
+            `spoofing.monitors → nested Wayland (${cfg.spoofing.monitors.make ?? "auto"}/${cfg.spoofing.monitors.model ?? "auto"})`,
+            evWl.summary,
+            `расхождения: ${evWl.failures.join("; ").slice(0, 220)}`,
+          );
+        }
+      }
+      if (cfg.spoofing.tcp?.enabled) {
+        if (cfg.network?.mode !== "managed") {
+          skip("Spoofing: TCP/IP профиль (netns)", "spoofing.tcp.enabled", "TCP-профиль применяется только в network.mode=managed");
+        } else {
+          const tcp = await tExec("echo TTL=$(cat /proc/sys/net/ipv4/ip_default_ttl); echo TS=$(cat /proc/sys/net/ipv4/tcp_timestamps); echo SACK=$(cat /proc/sys/net/ipv4/tcp_sack); echo WS=$(cat /proc/sys/net/ipv4/tcp_window_scaling); echo ECN=$(cat /proc/sys/net/ipv4/tcp_ecn)");
+          check(
+            "Spoofing: TCP/IP профиль (netns)",
+            spoofMarker(tcp.out, "TTL") === String(sp.model.tcp.ttl) &&
+              spoofMarker(tcp.out, "TS") === (sp.model.tcp.timestamps ? "1" : "0") &&
+              spoofMarker(tcp.out, "SACK") === (sp.model.tcp.sack ? "1" : "0") &&
+              spoofMarker(tcp.out, "WS") === (sp.model.tcp.windowScaling ? "1" : "0") &&
+              spoofMarker(tcp.out, "ECN") === String(sp.model.tcp.ecn),
+            `spoofing.tcp.profile=${cfg.spoofing.tcp.profile}`,
+            `sysctl в netns: ttl=${spoofMarker(tcp.out, "TTL")} timestamps=${spoofMarker(tcp.out, "TS")} sack=${spoofMarker(tcp.out, "SACK")} window_scaling=${spoofMarker(tcp.out, "WS")} ecn=${spoofMarker(tcp.out, "ECN")}`,
+            `TCP-профиль не применён: ${clean(tcp.out).slice(0, 200)}`,
+          );
+        }
+      }
     }
   } catch (e) {
     bad("Hardening/privacy целевой песочницы", "target checks", `ошибка: ${clean(e)}`);
@@ -3618,6 +4044,257 @@ PY`;
     bad("CustomProcessCommandLine (LD_PRELOAD, dynamic binaries)", "box audit_cmd", `ошибка: ${clean(e)}`);
   }
 
+  // --- Spoofing / anti-fingerprinting ---
+  try {
+    await mkBox(
+      "audit_spoof",
+      baseBox("audit_spoof", {
+        command: "sleep 45",
+        networkMode: "isolated",
+        networkEnabled: false,
+        spoofing: {
+          enabled: true,
+          profile: "generic-laptop",
+          cpu: {
+            enabled: true,
+            brand: "Intel(R) Core(TM) i5-12400 CPU @ 2.50GHz",
+            vendor: "GenuineIntel",
+            cores: 4,
+            threads: 8,
+            mhz: 2500,
+          },
+          memory: {
+            enabled: true,
+            totalMb: 16384,
+            type: "DDR5",
+            speedMhz: 5600,
+            modules: 2,
+            manufacturer: "AuditMem",
+            partNumber: "AUD-MEM-5600",
+            serial: "AUDMEM01",
+            formFactor: "SODIMM",
+          },
+          dmi: {
+            enabled: true,
+            sysVendor: "Audit Systems",
+            product: "Audit Board Product",
+            serial: "AUDITSP1",
+            uuid: "12345678-1234-4234-8234-123456789abc",
+            boardVendor: "AuditBoard Inc.",
+            boardName: "AB-9000",
+            boardSerial: "MBAUDIT01",
+            chassisType: 10,
+            biosVendor: "AuditBIOS",
+            biosVersion: "9.9.9",
+            biosDate: "01/02/2025",
+          },
+          disks: {
+            enabled: true,
+            model: "Samsung SSD 980 PRO 500GB",
+            serial: "AUDITDSK1",
+            wwn: "5002538abcdef123",
+            sizeGb: 512,
+            rotational: false,
+            volumeUuid: "11111111-2222-4333-8444-555555555555",
+            volumeLabel: "AUDITVOL",
+          },
+          gpu: { enabled: true, mode: "virtual", model: "Intel(R) UHD Graphics 630", vendorId: "8086", deviceId: "3e92", vramMb: 1024 },
+          network: { enabled: true },
+          monitors: { enabled: true, make: "AuditMon", model: "AUDIT-27", serial: "MON12345", width: 2560, height: 1440, refresh: 144, scale: 1, widthMm: 597, heightMm: 336 },
+          input: { enabled: true, keyboard: "Audit Virtual Keyboard", mouse: "Audit Virtual Mouse" },
+          audio: { enabled: true, card: "Audit HDA Audio" },
+          usb: { enabled: true },
+          pci: { enabled: true },
+          os: {
+            enabled: true,
+            sysname: "Linux",
+            release: "6.8.0-51-generic",
+            version: "#52-Ubuntu SMP PREEMPT_DYNAMIC Mon Oct 14 13:42:15 UTC 2024",
+            osName: "Ubuntu",
+            osVersion: "24.04.1 LTS",
+            osId: "ubuntu",
+            timezone: "UTC",
+            locale: "C.UTF-8",
+            desktop: "GNOME",
+          },
+          sensors: { enabled: true, battery: true, model: "AUDITBAT", serial: "AUDBAT01", capacity: 52000 },
+          tcp: { enabled: true, profile: "windows" },
+          antiVm: { enabled: true },
+        },
+      }),
+    );
+    await startBox("audit_spoof");
+    const sp = await rpc<any>("boxes.spoofing", { name: "audit_spoof" });
+    const probe = await execBox("audit_spoof", spoofFsProbeCommand(sp.model), 30000);
+    const ev = evaluateSpoofFs(sp.model, probe.out, "isolated", "audit_spoof");
+    await stopBox("audit_spoof");
+    check(
+      "Spoofing профиль (DMI/board/UUID/BIOS/CPU/RAM/диски/PCI/USB/audio/input/ОС/датчики)",
+      ev.ok,
+      "spoofing.enabled → per-box seed → fake sysfs/procfs/DMI/SMBIOS + shim (uname/sysinfo/statfs/df/mounts)",
+      `согласованный профиль подтверждён: ${ev.summary}`,
+      `расхождения: ${ev.failures.join("; ").slice(0, 260)}`,
+    );
+  } catch (e) {
+    bad("Spoofing профиль (DMI/board/UUID/BIOS/CPU/RAM/диски/PCI/USB/audio/input/ОС/датчики)", "box audit_spoof", `ошибка: ${clean(e)}`);
+  }
+
+  // --- Spoofing: nested Wayland wl_output ---
+  if (!hostWaylandAvailable()) {
+    skip("Spoofing: монитор (nested Wayland wl_output)", "host Wayland", "Wayland-дисплей хоста недоступен");
+  } else if (!waylandClientAvailable()) {
+    skip("Spoofing: монитор (nested Wayland wl_output)", "wayland-client", "нет gcc/pkg-config/wayland-client для пробы wl_output");
+  } else {
+    try {
+      await mkBox(
+        "audit_spoof_wl",
+        baseBox("audit_spoof_wl", {
+          command: "sleep 45",
+          networkMode: "isolated",
+          networkEnabled: false,
+          gui: {
+            enabled: true,
+            wayland: true,
+            x11: false,
+            audio: false,
+            gpu: false,
+            dbus: false,
+            dbusFilter: true,
+            dbusAllow: [],
+            dbusDeny: [],
+            audioPolicy: "full",
+            clipboard: "private",
+            nestedWayland: true,
+            protect: false,
+          },
+          spoofing: {
+            enabled: true,
+            profile: "generic-desktop",
+            monitors: {
+              enabled: true,
+              make: "AuditMon",
+              model: "AUDIT-27",
+              serial: "MON12345",
+              width: 2560,
+              height: 1440,
+              refresh: 144,
+              scale: 1,
+              widthMm: 597,
+              heightMm: 336,
+            },
+          },
+        }),
+      );
+      let wlStarted = false;
+      let wlErr = "";
+      try {
+        await startBox("audit_spoof_wl");
+        wlStarted = true;
+      } catch (e) {
+        wlErr = clean(e);
+      }
+      if (!wlStarted) {
+        if (/DESKTOP_START_FAILED|nested Wayland|wlroots/i.test(wlErr)) {
+          skip("Spoofing: монитор (nested Wayland wl_output)", "box audit_spoof_wl", `nested Wayland недоступен: ${wlErr.slice(0, 180)}`);
+        } else {
+          bad("Spoofing: монитор (nested Wayland wl_output)", "box audit_spoof_wl", `ошибка запуска: ${wlErr.slice(0, 200)}`);
+        }
+      } else {
+        const sp = await rpc<any>("boxes.spoofing", { name: "audit_spoof_wl" });
+        const wl = await execBox("audit_spoof_wl", spoofWaylandProbeCommand(), 30000);
+        await stopBox("audit_spoof_wl");
+        const evWl = evaluateWaylandSpoof(sp.model, wl.out);
+        check(
+          "Spoofing: монитор (nested Wayland wl_output)",
+          evWl.ok,
+          "spoofing.monitors → nested Wayland wl_output (make/model/mode/scale/physical size)",
+          evWl.summary,
+          `расхождения: ${evWl.failures.join("; ").slice(0, 240)}`,
+        );
+      }
+    } catch (e) {
+      bad("Spoofing: монитор (nested Wayland wl_output)", "box audit_spoof_wl", `ошибка: ${clean(e)}`);
+    }
+  }
+
+  // --- Spoofing: CPUID (shim CPUID faulting; Intel only) ---
+  if (!hostCpuIsIntel()) {
+    skip("Spoofing: CPUID (vendor/brand/hypervisor)", "ARCH_SET_CPUID", "CPUID faulting недоступен на CPU хоста (AMD); подмена CPUID в namespace отложена в PLAN (только microVM/эмуляция)");
+  } else if (!Bun.which("gcc")) {
+    skip("Spoofing: CPUID (vendor/brand/hypervisor)", "gcc", "gcc не найден для сборки CPUID-пробы");
+  } else {
+    try {
+      const sp = await rpc<any>("boxes.spoofing", { name: "audit_spoof" });
+      const r = await execBox("audit_spoof", spoofCpuidProbeCommand(), 25000);
+      const vendor = spoofMarker(r.out, "VENDOR");
+      const brand = spoofMarker(r.out, "BRAND");
+      const hv = spoofMarker(r.out, "HV");
+      check(
+        "Spoofing: CPUID (vendor/brand/hypervisor)",
+        vendor === sp.model.cpu.vendor && brand.trim() === sp.model.cpu.brand.trim() && hv === "0",
+        "LD_PRELOAD shim: ARCH_SET_CPUID=0 + SIGSEGV-эмуляция cpuid (динамические бинарники)",
+        `CPUID: vendor=${vendor}, brand=${brand.trim()}, hypervisor=${hv}`,
+        `CPUID не подменён: vendor=${vendor} brand=${brand} hv=${hv}`,
+      );
+    } catch (e) {
+      bad("Spoofing: CPUID (vendor/brand/hypervisor)", "box audit_spoof", `ошибка: ${clean(e)}`);
+    }
+  }
+
+  // --- Spoofing: TCP/IP profile in managed netns ---
+  try {
+    await mkBox(
+      "audit_spoof_tcp",
+      baseBox("audit_spoof_tcp", {
+        command: "sleep 45",
+        networkMode: "managed",
+        networkEnabled: true,
+        networkBackend: "auto",
+        spoofing: {
+          enabled: true,
+          profile: "generic-desktop",
+          gui: undefined,
+          tcp: { enabled: true, profile: "windows" },
+          network: { enabled: true },
+        },
+      }),
+    );
+    let started = false;
+    let startErr = "";
+    try {
+      await startBox("audit_spoof_tcp");
+      started = true;
+    } catch (e) {
+      startErr = clean(e);
+    }
+    if (!started) {
+      skip("Spoofing: TCP/IP профиль (netns)", "box audit_spoof_tcp", `managed netns недоступен: ${startErr.slice(0, 160)}`);
+    } else {
+      const sp = await rpc<any>("boxes.spoofing", { name: "audit_spoof_tcp" });
+      const tcp = await execBox(
+        "audit_spoof_tcp",
+        "echo TTL=$(cat /proc/sys/net/ipv4/ip_default_ttl); echo TS=$(cat /proc/sys/net/ipv4/tcp_timestamps); echo SACK=$(cat /proc/sys/net/ipv4/tcp_sack); echo WS=$(cat /proc/sys/net/ipv4/tcp_window_scaling); echo ECN=$(cat /proc/sys/net/ipv4/tcp_ecn); echo MAC=$(cat /sys/class/net/eth0/address 2>/dev/null); echo SPEED=$(cat /sys/class/net/eth0/speed 2>/dev/null); echo MTU=$(cat /sys/class/net/eth0/mtu 2>/dev/null)",
+      );
+      await stopBox("audit_spoof_tcp");
+      check(
+        "Spoofing: TCP/IP профиль (netns)",
+        spoofMarker(tcp.out, "TTL") === String(sp.model.tcp.ttl) &&
+          spoofMarker(tcp.out, "TS") === (sp.model.tcp.timestamps ? "1" : "0") &&
+          spoofMarker(tcp.out, "SACK") === (sp.model.tcp.sack ? "1" : "0") &&
+          spoofMarker(tcp.out, "WS") === (sp.model.tcp.windowScaling ? "1" : "0") &&
+          spoofMarker(tcp.out, "ECN") === String(sp.model.tcp.ecn) &&
+          spoofMarker(tcp.out, "MAC") === sp.model.network.mac &&
+          spoofMarker(tcp.out, "SPEED") === String(sp.model.network.speedMb) &&
+          spoofMarker(tcp.out, "MTU") === String(sp.model.network.mtu),
+        "spoofing.tcp.profile=windows → sysctl в netns + nft MSS clamp; fake /sys/class/net + rename/MTU iface",
+        `ttl=${spoofMarker(tcp.out, "TTL")} timestamps=${spoofMarker(tcp.out, "TS")} sack=${spoofMarker(tcp.out, "SACK")} window_scaling=${spoofMarker(tcp.out, "WS")} ecn=${spoofMarker(tcp.out, "ECN")} mac=${spoofMarker(tcp.out, "MAC")} speed=${spoofMarker(tcp.out, "SPEED")} mtu=${spoofMarker(tcp.out, "MTU")}`,
+        `TCP/сетевой профиль не применён: ${clean(tcp.out).slice(0, 240)}`,
+      );
+    }
+  } catch (e) {
+    bad("Spoofing: TCP/IP профиль (netns)", "box audit_spoof_tcp", `ошибка: ${clean(e)}`);
+  }
+
   // --- presets + addons ---
   try {
     const presets = await rpc<any[]>("presets.list");
@@ -3701,14 +4378,20 @@ PY`;
           networkMode: "isolated",
           networkEnabled: false,
           isolation: { backend: "microvm", microvm: { vcpus: 1, memoryMb: 512, diskMb: 256 } },
+          spoofing: {
+            enabled: true,
+            profile: "generic-desktop",
+            antiVm: { enabled: true, hideHypervisor: false, smbios: false, diskSerial: true },
+            disks: { enabled: true, serial: "AUDITVMDISK" },
+          },
         }),
       );
       await startBox("audit_vm");
       const vmFile = path.join(ovDir, "vm-audit.txt");
       const vm = await execBox(
         "audit_vm",
-        `echo CMDLINE=$(cat /proc/cmdline); echo KVM=$(test -e /dev/kvm && echo present || echo absent); echo VM_DATA > ${vmFile}; echo W=$?; cat ${vmFile}; echo HOSTDATA=$(ls -A ${path.join(workdir, "data")} 2>&1 | wc -l)`,
-        15000,
+        `echo CMDLINE=$(cat /proc/cmdline); echo KVM=$(test -e /dev/kvm && echo present || echo absent); echo VM_DATA > ${vmFile}; echo W=$?; cat ${vmFile}; echo HOSTDATA=$(ls -A ${path.join(workdir, "data")} 2>&1 | wc -l); echo VM_DISK=$(cat /sys/block/vda/serial 2>/dev/null || cat /sys/block/sda/serial 2>/dev/null || true)`,
+        20000,
       );
       const hostHasFile = existsSync(vmFile);
       await stopBox("audit_vm");
@@ -3727,6 +4410,14 @@ PY`;
         "isolation.backend=microvm; QEMU -M microvm + KVM; virtio-9p + ext4 root.img",
         "гость загружен со своим cmdline (sandbox.root=overlay), /dev/kvm не проброшен, запись ушла в ext4 root.img (не на host overlay) и сохранилась после stop/start",
         `microVM не подтверждён: ${clean(vm.out).slice(0, 240)} hostFile=${hostHasFile} persisted=${persisted.out.includes("VM_DATA")}`,
+      );
+      const vmDisk = spoofMarker(vm.out, "VM_DISK");
+      check(
+        "Anti-VM (microVM: серийник диска)",
+        vmDisk === "AUDITVMDISK",
+        "spoofing.antiVm.diskSerial → QEMU virtio-blk serial",
+        `гость видит serial диска "${vmDisk}"`,
+        `anti-VM не подтверждён: disk="${vmDisk}" (SMBIOS/hypervisor/TSC отложены в PLAN)`,
       );
     } catch (e) {
       bad("MicroVM (KVM, отдельное гостевое ядро)", "box audit_vm", `ошибка: ${clean(e)}`);

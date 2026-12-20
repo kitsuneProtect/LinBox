@@ -370,6 +370,8 @@ export interface NftBuildOptions {
   /** Queue outbound UDP to NFQUEUE 0 for SOCKS5 UDP ASSOCIATE */
   udpQueue?: boolean;
   ipv6?: boolean;
+  /** Clamp TCP MSS in SYN packets (spoofing.tcp.mss) */
+  tcpMss?: number;
 }
 
 function buildNatTable(
@@ -492,6 +494,19 @@ export function buildNftRuleset(
   if (udpQueue) {
     lines.push(...buildUdpQueueTable(4, network));
     if (ipv6) lines.push(...buildUdpQueueTable(6, network));
+  }
+  if (opts.tcpMss) {
+    const mss = Math.max(536, Math.min(65535, Math.floor(opts.tcpMss)));
+    const clamp = (family: "ip" | "ip6") => [
+      `table ${family} sandbox_spoof${family === "ip6" ? "6" : ""} {`,
+      "  chain postrouting {",
+      "    type filter hook postrouting priority mangle; policy accept;",
+      `    tcp flags syn tcp option maxseg size set ${mss}`,
+      "  }",
+      "}",
+    ];
+    lines.push(...clamp("ip"));
+    if (ipv6) lines.push(...clamp("ip6"));
   }
   return lines.join("\n") + "\n";
 }

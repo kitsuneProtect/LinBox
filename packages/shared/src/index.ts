@@ -245,6 +245,189 @@ export interface PrivacyInput {
 
 export const DEFAULT_SECRET_MASK_PATHS = ["~/.ssh", "~/.gnupg", "~/.local/share/keyrings"] as const;
 
+export type SpoofingConsistency = "strict" | "best-effort";
+export type SpoofingProfile = "generic-desktop" | "generic-laptop";
+export type SpoofingTcpProfile = "linux" | "windows" | "macos";
+
+export interface SpoofingCpuConfig {
+  enabled: boolean;
+  cores?: number;
+  threads?: number;
+  brand?: string;
+  vendor?: string;
+  mhz?: number;
+}
+
+export interface SpoofingMemoryConfig {
+  enabled: boolean;
+  totalMb?: number;
+  /** Memory type shown in SMBIOS (DDR3/DDR4/DDR5) */
+  type?: string;
+  speedMhz?: number;
+  modules?: number;
+  manufacturer?: string;
+  partNumber?: string;
+  serial?: string;
+  formFactor?: "DIMM" | "SODIMM";
+}
+
+export interface SpoofingDmiConfig {
+  enabled: boolean;
+  sysVendor?: string;
+  product?: string;
+  serial?: string;
+  uuid?: string;
+  boardVendor?: string;
+  boardName?: string;
+  boardSerial?: string;
+  chassisType?: number;
+  biosVendor?: string;
+  biosVersion?: string;
+  biosDate?: string;
+}
+
+export interface SpoofingDisksConfig {
+  enabled: boolean;
+  model?: string;
+  serial?: string;
+  wwn?: string;
+  sizeGb?: number;
+  rotational?: boolean;
+  volumeUuid?: string;
+  volumeLabel?: string;
+}
+
+export interface SpoofingGpuConfig {
+  enabled: boolean;
+  mode: "none" | "virtual";
+  model?: string;
+  vendorId?: string;
+  deviceId?: string;
+  vramMb?: number;
+}
+
+export interface SpoofingNetworkConfig {
+  enabled: boolean;
+  iface?: string;
+  type: "ethernet" | "wifi";
+  speedMb?: number;
+  mtu?: number;
+}
+
+export interface SpoofingMonitorsConfig {
+  enabled: boolean;
+  make?: string;
+  model?: string;
+  serial?: string;
+  widthMm?: number;
+  heightMm?: number;
+  width?: number;
+  height?: number;
+  refresh?: number;
+  scale?: number;
+}
+
+export interface SpoofingInputConfig {
+  enabled: boolean;
+  keyboard?: string;
+  mouse?: string;
+}
+
+export interface SpoofingAudioConfig {
+  enabled: boolean;
+  card?: string;
+}
+
+export interface SpoofingUsbConfig {
+  enabled: boolean;
+}
+
+export interface SpoofingPciConfig {
+  enabled: boolean;
+}
+
+export interface SpoofingOsConfig {
+  enabled: boolean;
+  sysname?: string;
+  release?: string;
+  version?: string;
+  osName?: string;
+  osVersion?: string;
+  osId?: string;
+  timezone?: string;
+  locale?: string;
+  desktop?: string;
+}
+
+export interface SpoofingSensorsConfig {
+  enabled: boolean;
+  battery?: boolean;
+  model?: string;
+  serial?: string;
+  capacity?: number;
+}
+
+export interface SpoofingTcpConfig {
+  enabled: boolean;
+  profile: SpoofingTcpProfile;
+  ttl?: number;
+  mss?: number;
+  timestamps?: boolean;
+  sack?: boolean;
+}
+
+export interface SpoofingAntiVmConfig {
+  enabled: boolean;
+  hideHypervisor: boolean;
+  smbios: boolean;
+  diskSerial: boolean;
+}
+
+export interface SpoofingConfig {
+  enabled: boolean;
+  /** Deterministic per-box seed; empty = derived from box name */
+  seed: string;
+  consistency: SpoofingConsistency;
+  profile: SpoofingProfile;
+  cpu: SpoofingCpuConfig;
+  memory: SpoofingMemoryConfig;
+  dmi: SpoofingDmiConfig;
+  disks: SpoofingDisksConfig;
+  gpu: SpoofingGpuConfig;
+  network: SpoofingNetworkConfig;
+  monitors: SpoofingMonitorsConfig;
+  input: SpoofingInputConfig;
+  audio: SpoofingAudioConfig;
+  usb: SpoofingUsbConfig;
+  pci: SpoofingPciConfig;
+  os: SpoofingOsConfig;
+  sensors: SpoofingSensorsConfig;
+  tcp: SpoofingTcpConfig;
+  antiVm: SpoofingAntiVmConfig;
+}
+
+export interface SpoofingInput {
+  enabled?: boolean;
+  seed?: string;
+  consistency?: SpoofingConsistency;
+  profile?: SpoofingProfile;
+  cpu?: Partial<SpoofingCpuConfig>;
+  memory?: Partial<SpoofingMemoryConfig>;
+  dmi?: Partial<SpoofingDmiConfig>;
+  disks?: Partial<SpoofingDisksConfig>;
+  gpu?: Partial<SpoofingGpuConfig>;
+  network?: Partial<SpoofingNetworkConfig>;
+  monitors?: Partial<SpoofingMonitorsConfig>;
+  input?: Partial<SpoofingInputConfig>;
+  audio?: Partial<SpoofingAudioConfig>;
+  usb?: Partial<SpoofingUsbConfig>;
+  pci?: Partial<SpoofingPciConfig>;
+  os?: Partial<SpoofingOsConfig>;
+  sensors?: Partial<SpoofingSensorsConfig>;
+  tcp?: Partial<SpoofingTcpConfig>;
+  antiVm?: Partial<SpoofingAntiVmConfig>;
+}
+
 export interface EncryptionConfig {
   /** Encrypt the box upper directory at rest in a password-protected container */
   enabled: boolean;
@@ -461,6 +644,7 @@ export interface BoxConfig {
   /** Command launch isolation backend: namespace (shared host kernel) or microvm (separate guest kernel) */
   isolation: IsolationConfig;
   privacy: PrivacyConfig;
+  spoofing: SpoofingConfig;
   encryption: EncryptionConfig;
   /** Store box data on a tmpfs RAM disk (/dev/shm) instead of persistent storage */
   ramDisk: boolean;
@@ -578,6 +762,7 @@ export interface CreateBoxInput {
   security?: SecurityInput;
   isolation?: IsolationInput;
   privacy?: PrivacyInput;
+  spoofing?: SpoofingInput;
   encryption?: EncryptionInput;
   ramDisk?: boolean;
   triggers?: TriggersInput;
@@ -1001,6 +1186,198 @@ export function normalizePrivacyConfig(input?: PrivacyInput | null): PrivacyConf
   };
 }
 
+function cleanOptString(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const s = v.trim();
+  return s || undefined;
+}
+
+function optInt(v: unknown, min: number, max: number): number | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : undefined;
+}
+
+export function normalizeSpoofingConfig(input?: SpoofingInput | null): SpoofingConfig {
+  const raw = (input ?? {}) as SpoofingInput;
+  const enabled = raw.enabled === true;
+  const grpOn = (v: unknown): boolean => (typeof v === "boolean" ? v : enabled);
+  const profile: SpoofingProfile = raw.profile === "generic-laptop" ? "generic-laptop" : "generic-desktop";
+  const consistency: SpoofingConsistency = raw.consistency === "best-effort" ? "best-effort" : "strict";
+  const cpu = raw.cpu ?? {};
+  const memory = raw.memory ?? {};
+  const dmi = raw.dmi ?? {};
+  const disks = raw.disks ?? {};
+  const gpu = raw.gpu ?? {};
+  const network = raw.network ?? {};
+  const monitors = raw.monitors ?? {};
+  const inputCfg = raw.input ?? {};
+  const audio = raw.audio ?? {};
+  const usb = raw.usb ?? {};
+  const pci = raw.pci ?? {};
+  const osCfg = raw.os ?? {};
+  const sensors = raw.sensors ?? {};
+  const tcp = raw.tcp ?? {};
+  const antiVm = raw.antiVm ?? {};
+  const tcpProfile: SpoofingTcpProfile =
+    tcp.profile === "windows" || tcp.profile === "macos" ? tcp.profile : "linux";
+  return {
+    enabled,
+    seed: typeof raw.seed === "string" ? raw.seed.trim() : "",
+    consistency,
+    profile,
+    cpu: {
+      enabled: grpOn(cpu.enabled),
+      cores: optInt(cpu.cores, 1, 256),
+      threads: optInt(cpu.threads, 1, 512),
+      brand: cleanOptString(cpu.brand),
+      vendor: cleanOptString(cpu.vendor),
+      mhz: optInt(cpu.mhz, 100, 10000),
+    },
+    memory: {
+      enabled: grpOn(memory.enabled),
+      totalMb: optInt(memory.totalMb, 128, 1048576),
+      type: cleanOptString(memory.type)?.toUpperCase(),
+      speedMhz: optInt(memory.speedMhz, 400, 10000),
+      modules: optInt(memory.modules, 1, 16),
+      manufacturer: cleanOptString(memory.manufacturer),
+      partNumber: cleanOptString(memory.partNumber),
+      serial: cleanOptString(memory.serial),
+      formFactor: memory.formFactor === "SODIMM" ? "SODIMM" : memory.formFactor === "DIMM" ? "DIMM" : undefined,
+    },
+    dmi: {
+      enabled: grpOn(dmi.enabled),
+      sysVendor: cleanOptString(dmi.sysVendor),
+      product: cleanOptString(dmi.product),
+      serial: cleanOptString(dmi.serial),
+      uuid: cleanOptString(dmi.uuid),
+      boardVendor: cleanOptString(dmi.boardVendor),
+      boardName: cleanOptString(dmi.boardName),
+      boardSerial: cleanOptString(dmi.boardSerial),
+      chassisType: optInt(dmi.chassisType, 1, 36),
+      biosVendor: cleanOptString(dmi.biosVendor),
+      biosVersion: cleanOptString(dmi.biosVersion),
+      biosDate: cleanOptString(dmi.biosDate),
+    },
+    disks: {
+      enabled: grpOn(disks.enabled),
+      model: cleanOptString(disks.model),
+      serial: cleanOptString(disks.serial),
+      wwn: cleanOptString(disks.wwn),
+      sizeGb: optInt(disks.sizeGb, 8, 65536),
+      rotational: typeof disks.rotational === "boolean" ? disks.rotational : undefined,
+      volumeUuid: cleanOptString(disks.volumeUuid),
+      volumeLabel: cleanOptString(disks.volumeLabel),
+    },
+    gpu: {
+      enabled: grpOn(gpu.enabled),
+      mode: gpu.mode === "none" ? "none" : "virtual",
+      model: cleanOptString(gpu.model),
+      vendorId: cleanOptString(gpu.vendorId),
+      deviceId: cleanOptString(gpu.deviceId),
+      vramMb: optInt(gpu.vramMb, 64, 262144),
+    },
+    network: {
+      enabled: grpOn(network.enabled),
+      iface: cleanOptString(network.iface),
+      type: network.type === "wifi" ? "wifi" : "ethernet",
+      speedMb: optInt(network.speedMb, 1, 400000),
+      mtu: optInt(network.mtu, 576, 65535),
+    },
+    monitors: {
+      enabled: grpOn(monitors.enabled),
+      make: cleanOptString(monitors.make),
+      model: cleanOptString(monitors.model),
+      serial: cleanOptString(monitors.serial),
+      widthMm: optInt(monitors.widthMm, 10, 10000),
+      heightMm: optInt(monitors.heightMm, 10, 10000),
+      width: optInt(monitors.width, 320, 16384),
+      height: optInt(monitors.height, 240, 16384),
+      refresh: optInt(monitors.refresh, 30, 480),
+      scale: (() => {
+        const n = Number(monitors.scale);
+        return Number.isFinite(n) && n >= 0.5 && n <= 4 ? Math.round(n * 100) / 100 : undefined;
+      })(),
+    },
+    input: {
+      enabled: grpOn(inputCfg.enabled),
+      keyboard: cleanOptString(inputCfg.keyboard),
+      mouse: cleanOptString(inputCfg.mouse),
+    },
+    audio: {
+      enabled: grpOn(audio.enabled),
+      card: cleanOptString(audio.card),
+    },
+    usb: { enabled: grpOn(usb.enabled) },
+    pci: { enabled: grpOn(pci.enabled) },
+    os: {
+      enabled: grpOn(osCfg.enabled),
+      sysname: cleanOptString(osCfg.sysname),
+      release: cleanOptString(osCfg.release),
+      version: cleanOptString(osCfg.version),
+      osName: cleanOptString(osCfg.osName),
+      osVersion: cleanOptString(osCfg.osVersion),
+      osId: cleanOptString(osCfg.osId),
+      timezone: cleanOptString(osCfg.timezone),
+      locale: cleanOptString(osCfg.locale),
+      desktop: cleanOptString(osCfg.desktop),
+    },
+    sensors: {
+      enabled: grpOn(sensors.enabled),
+      battery: typeof sensors.battery === "boolean" ? sensors.battery : undefined,
+      model: cleanOptString(sensors.model),
+      serial: cleanOptString(sensors.serial),
+      capacity: optInt(sensors.capacity, 1, 1000),
+    },
+    tcp: {
+      enabled: grpOn(tcp.enabled),
+      profile: tcpProfile,
+      ttl: optInt(tcp.ttl, 1, 255),
+      mss: optInt(tcp.mss, 536, 65535),
+      timestamps: typeof tcp.timestamps === "boolean" ? tcp.timestamps : undefined,
+      sack: typeof tcp.sack === "boolean" ? tcp.sack : undefined,
+    },
+    antiVm: {
+      enabled: grpOn(antiVm.enabled),
+      hideHypervisor: antiVm.hideHypervisor === true,
+      smbios: antiVm.smbios === true,
+      diskSerial: antiVm.diskSerial ?? true,
+    },
+  };
+}
+
+/** Merge a partial spoofing patch into an existing normalized config (deep per group). */
+export function mergeSpoofingConfig(current: SpoofingConfig, patch?: SpoofingInput | null): SpoofingConfig {
+  if (!patch) return normalizeSpoofingConfig(current);
+  // Enabling spoofing on a previously disabled box turns all groups on unless the patch overrides them,
+  // while preserving overrides already stored in the group objects (e.g. from --spoof-json).
+  let base = current;
+  if (patch.enabled === true && !current.enabled) {
+    const raw = { ...(current as unknown as Record<string, unknown>), enabled: true } as Record<string, unknown>;
+    for (const key of [
+      "cpu", "memory", "dmi", "disks", "gpu", "network", "monitors", "input",
+      "audio", "usb", "pci", "os", "sensors", "tcp", "antiVm",
+    ]) {
+      const g = raw[key];
+      if (g && typeof g === "object") raw[key] = { ...(g as Record<string, unknown>), enabled: true };
+    }
+    base = normalizeSpoofingConfig(raw as unknown as SpoofingInput);
+  }
+  const cur = base as unknown as Record<string, unknown>;
+  const pat = patch as unknown as Record<string, unknown>;
+  const merged: Record<string, unknown> = { ...cur };
+  for (const key of Object.keys(pat)) {
+    const pv = pat[key];
+    const cv = cur[key];
+    if (pv && typeof pv === "object" && !Array.isArray(pv) && cv && typeof cv === "object" && !Array.isArray(cv)) {
+      merged[key] = { ...(cv as Record<string, unknown>), ...(pv as Record<string, unknown>) };
+    } else if (pv !== undefined) {
+      merged[key] = pv;
+    }
+  }
+  return normalizeSpoofingConfig(merged as SpoofingInput);
+}
+
 export function normalizeLimitsConfig(input?: LimitsConfig | null): LimitsConfig {
   const raw = input ?? {};
   const pos = (v: unknown): number | undefined => {
@@ -1066,6 +1443,7 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
     security: normalizeSecurityConfig(input.security),
     isolation: normalizeIsolationConfig(input.isolation),
     privacy: normalizePrivacyConfig(input.privacy),
+    spoofing: normalizeSpoofingConfig(input.spoofing),
     encryption: normalizeEncryptionConfig(input.encryption),
     ramDisk: input.ramDisk ?? false,
     triggers: normalizeTriggersConfig(input.triggers),
@@ -1106,6 +1484,7 @@ export function normalizeBoxConfig(config: BoxConfig): BoxConfig {
       },
     }),
     privacy: normalizePrivacyConfig(config.privacy ?? defaults.privacy),
+    spoofing: normalizeSpoofingConfig(config.spoofing ?? defaults.spoofing),
     encryption: normalizeEncryptionConfig(config.encryption ?? defaults.encryption),
     ramDisk: typeof config.ramDisk === "boolean" ? config.ramDisk : false,
     triggers: normalizeTriggersConfig(config.triggers ?? defaults.triggers),

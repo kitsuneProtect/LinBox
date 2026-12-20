@@ -58,6 +58,10 @@ function forceRemoveTree(root: string): void {
       chmodSync(dir, 0o700);
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
+        // Never chmod through symlinks: spoof trees contain relative symlinks to
+        // directories (e.g. dev/disk/by-id -> ../../sda); following them would
+        // strip the execute bit from the target directory and make rmSync fail.
+        if (entry.isSymbolicLink()) continue;
         if (entry.isDirectory()) fix(full);
         else {
           try {

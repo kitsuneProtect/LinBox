@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid";
-import { ensureDaemon, openEventStream, openPtyStream, rpcCall, type EventStream, type PtyStream } from "@sandbox/client";
+import { ensureDaemon, isDaemonAlive, openEventStream, openPtyStream, rpcCall, type EventStream, type PtyStream } from "@sandbox/client";
 import type {
   BoxConfig,
   BoxInfo,
@@ -32,13 +32,22 @@ import type {
   SeccompMode,
   SnapshotFileEntry,
   SnapshotInfo,
+  SpoofingConfig,
   TickEvent,
 } from "@sandbox/shared";
 import { theme, statusColor, statusDot } from "./theme";
 import { copyToClipboard } from "./clipboard";
-import { PRESET_NAMES, PRESET_TRAIT_COLUMNS, PRESETS, resolvePresetName } from "@sandbox/shared";
+import {
+  PRESET_NAMES,
+  PRESET_TRAIT_COLUMNS,
+  PRESETS,
+  mergeSpoofingConfig,
+  normalizeSpoofingConfig,
+  resolvePresetName,
+} from "@sandbox/shared";
 import { buildConnectionGraph, buildFileGraph } from "./graph";
 import { TerminalScreen, type TermSnapshot } from "./terminal";
+import { computeCompat, type CompatInfo, type CompatSnapshot } from "./compat";
 
 type View =
   | "main"
@@ -49,6 +58,7 @@ type View =
   | "help"
   | "presets"
   | "confirm-delete"
+  | "confirm-restart"
   | "snapshots"
   | "snapshot-files"
   | "password"
@@ -69,6 +79,252 @@ const DNS_MODES = ["any", "allow", "deny"] as const;
 const LANDLOCK_MODES = ["denylist", "allowlist"] as const;
 const LANDLOCK_ACCESS_LEVELS: LandlockAccess[] = ["read", "write", "full"];
 const INCOMING_MODES = ["deny", "allow"] as const;
+const SPOOF_PROFILES = ["generic-desktop", "generic-laptop"] as const;
+const SPOOF_CONSISTENCY = ["strict", "best-effort"] as const;
+const SPOOF_GROUP_KEYS = [
+  "cpu", "memory", "dmi", "disks", "gpu", "network", "monitors", "input",
+  "audio", "usb", "pci", "os", "sensors", "tcp", "antiVm",
+] as const;
+const TRISTATE_CHOICES = ["auto", "yes", "no"] as const;
+const SPOOF_ALL_GROUPS = SPOOF_GROUP_KEYS.join(",");
+
+type SpoofFieldKind = "toggle" | "text" | "number" | "choice" | "tristate";
+interface SpoofFieldSpec {
+  id: string;
+  label: string;
+  group: string;
+  field: string;
+  kind: SpoofFieldKind;
+  choices?: readonly string[];
+  placeholder?: string;
+  note?: string;
+}
+
+const SPOOF_FIELD_SPECS = [
+  // CPU
+  { id: "sp_cpu_enabled", label: "CPU enabled", group: "cpu", field: "enabled", kind: "toggle", note: "spoof /proc/cpuinfo, sysfs topology/cache/freq, CPUID" },
+  { id: "sp_cpu_brand", label: "CPU brand", group: "cpu", field: "brand", kind: "text", placeholder: "auto (from seed)" },
+  { id: "sp_cpu_vendor", label: "CPU vendor", group: "cpu", field: "vendor", kind: "choice", choices: ["auto", "GenuineIntel", "AuthenticAMD"] },
+  { id: "sp_cpu_cores", label: "CPU cores", group: "cpu", field: "cores", kind: "number", placeholder: "auto" },
+  { id: "sp_cpu_threads", label: "CPU threads", group: "cpu", field: "threads", kind: "number", placeholder: "auto" },
+  { id: "sp_cpu_mhz", label: "CPU MHz", group: "cpu", field: "mhz", kind: "number", placeholder: "auto" },
+  // Memory
+  { id: "sp_memory_enabled", label: "Memory enabled", group: "memory", field: "enabled", kind: "toggle", note: "meminfo, sysfs memory/node, SMBIOS Type 16/17" },
+  { id: "sp_memory_totalMb", label: "Memory total MB", group: "memory", field: "totalMb", kind: "number", placeholder: "auto" },
+  { id: "sp_memory_type", label: "Memory type", group: "memory", field: "type", kind: "choice", choices: ["auto", "DDR3", "DDR4", "DDR5"] },
+  { id: "sp_memory_speedMhz", label: "Memory speed MHz", group: "memory", field: "speedMhz", kind: "number", placeholder: "auto" },
+  { id: "sp_memory_modules", label: "Memory modules", group: "memory", field: "modules", kind: "number", placeholder: "auto" },
+  { id: "sp_memory_manufacturer", label: "Memory vendor", group: "memory", field: "manufacturer", kind: "text", placeholder: "auto" },
+  { id: "sp_memory_partNumber", label: "Memory part", group: "memory", field: "partNumber", kind: "text", placeholder: "auto" },
+  { id: "sp_memory_serial", label: "Memory serial", group: "memory", field: "serial", kind: "text", placeholder: "auto" },
+  { id: "sp_memory_formFactor", label: "Memory form", group: "memory", field: "formFactor", kind: "choice", choices: ["auto", "DIMM", "SODIMM"] },
+  // DMI
+  { id: "sp_dmi_enabled", label: "DMI enabled", group: "dmi", field: "enabled", kind: "toggle", note: "sysfs DMI + SMBIOS tables (dmidecode)" },
+  { id: "sp_dmi_sysVendor", label: "DMI system vendor", group: "dmi", field: "sysVendor", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_product", label: "DMI product", group: "dmi", field: "product", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_serial", label: "DMI system serial", group: "dmi", field: "serial", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_uuid", label: "DMI UUID", group: "dmi", field: "uuid", kind: "text", placeholder: "auto (UUID)" },
+  { id: "sp_dmi_boardVendor", label: "DMI board vendor", group: "dmi", field: "boardVendor", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_boardName", label: "DMI board name", group: "dmi", field: "boardName", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_boardSerial", label: "DMI board serial", group: "dmi", field: "boardSerial", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_chassisType", label: "DMI chassis type", group: "dmi", field: "chassisType", kind: "number", placeholder: "auto (3 desktop / 10 laptop)" },
+  { id: "sp_dmi_biosVendor", label: "DMI BIOS vendor", group: "dmi", field: "biosVendor", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_biosVersion", label: "DMI BIOS version", group: "dmi", field: "biosVersion", kind: "text", placeholder: "auto" },
+  { id: "sp_dmi_biosDate", label: "DMI BIOS date", group: "dmi", field: "biosDate", kind: "text", placeholder: "auto (MM/DD/YYYY)" },
+  // Disks
+  { id: "sp_disks_enabled", label: "Disks enabled", group: "disks", field: "enabled", kind: "toggle", note: "/sys/block, by-id/uuid/label, mounts, df, SG_IO block" },
+  { id: "sp_disks_model", label: "Disk model", group: "disks", field: "model", kind: "text", placeholder: "auto" },
+  { id: "sp_disks_serial", label: "Disk serial", group: "disks", field: "serial", kind: "text", placeholder: "auto" },
+  { id: "sp_disks_wwn", label: "Disk WWN", group: "disks", field: "wwn", kind: "text", placeholder: "auto" },
+  { id: "sp_disks_sizeGb", label: "Disk size GB", group: "disks", field: "sizeGb", kind: "number", placeholder: "auto" },
+  { id: "sp_disks_rotational", label: "Disk rotational", group: "disks", field: "rotational", kind: "tristate" },
+  { id: "sp_disks_volumeUuid", label: "Disk volume UUID", group: "disks", field: "volumeUuid", kind: "text", placeholder: "auto (UUID)" },
+  { id: "sp_disks_volumeLabel", label: "Disk label", group: "disks", field: "volumeLabel", kind: "text", placeholder: "auto" },
+  // GPU
+  { id: "sp_gpu_enabled", label: "GPU enabled", group: "gpu", field: "enabled", kind: "toggle", note: "fake PCI/DRM; /dev/dri is not passed" },
+  { id: "sp_gpu_mode", label: "GPU mode", group: "gpu", field: "mode", kind: "choice", choices: ["virtual", "none"] },
+  { id: "sp_gpu_model", label: "GPU model", group: "gpu", field: "model", kind: "text", placeholder: "auto" },
+  { id: "sp_gpu_vendorId", label: "GPU vendor ID", group: "gpu", field: "vendorId", kind: "text", placeholder: "auto (4 hex)" },
+  { id: "sp_gpu_deviceId", label: "GPU device ID", group: "gpu", field: "deviceId", kind: "text", placeholder: "auto (4 hex)" },
+  { id: "sp_gpu_vramMb", label: "GPU VRAM MB", group: "gpu", field: "vramMb", kind: "number", placeholder: "auto" },
+  // Network
+  { id: "sp_network_enabled", label: "Net enabled", group: "network", field: "enabled", kind: "toggle", note: "fake /sys/class/net; managed netns iface/MTU (namespace) · MAC из seed (microVM)" },
+  { id: "sp_network_iface", label: "Net iface", group: "network", field: "iface", kind: "text", placeholder: "auto (eth0/tap0)" },
+  { id: "sp_network_type", label: "Net link type", group: "network", field: "type", kind: "choice", choices: ["ethernet", "wifi"] },
+  { id: "sp_network_speedMb", label: "Net speed Mbps", group: "network", field: "speedMb", kind: "number", placeholder: "auto" },
+  { id: "sp_network_mtu", label: "Net MTU", group: "network", field: "mtu", kind: "number", placeholder: "auto" },
+  // Monitors
+  { id: "sp_monitors_enabled", label: "Monitors enabled", group: "monitors", field: "enabled", kind: "toggle", note: "nested Wayland wl_output; X11 disabled" },
+  { id: "sp_monitors_make", label: "Monitor make", group: "monitors", field: "make", kind: "text", placeholder: "auto" },
+  { id: "sp_monitors_model", label: "Monitor model", group: "monitors", field: "model", kind: "text", placeholder: "auto" },
+  { id: "sp_monitors_serial", label: "Monitor serial", group: "monitors", field: "serial", kind: "text", placeholder: "auto" },
+  { id: "sp_monitors_width", label: "Monitor width px", group: "monitors", field: "width", kind: "number", placeholder: "auto" },
+  { id: "sp_monitors_height", label: "Monitor height px", group: "monitors", field: "height", kind: "number", placeholder: "auto" },
+  { id: "sp_monitors_refresh", label: "Monitor Hz", group: "monitors", field: "refresh", kind: "number", placeholder: "auto" },
+  { id: "sp_monitors_scale", label: "Monitor scale", group: "monitors", field: "scale", kind: "number", placeholder: "auto (1)" },
+  { id: "sp_monitors_widthMm", label: "Monitor width mm", group: "monitors", field: "widthMm", kind: "number", placeholder: "auto" },
+  { id: "sp_monitors_heightMm", label: "Monitor height mm", group: "monitors", field: "heightMm", kind: "number", placeholder: "auto" },
+  // Input
+  { id: "sp_input_enabled", label: "Input enabled", group: "input", field: "enabled", kind: "toggle", note: "/proc/bus/input/devices + /sys/class/input" },
+  { id: "sp_input_keyboard", label: "Input keyboard", group: "input", field: "keyboard", kind: "text", placeholder: "auto" },
+  { id: "sp_input_mouse", label: "Input mouse", group: "input", field: "mouse", kind: "text", placeholder: "auto" },
+  // Audio
+  { id: "sp_audio_enabled", label: "Audio enabled", group: "audio", field: "enabled", kind: "toggle", note: "/proc/asound + /sys/class/sound (PA/PW names — PLAN)" },
+  { id: "sp_audio_card", label: "Audio card", group: "audio", field: "card", kind: "text", placeholder: "auto" },
+  // USB / PCI
+  { id: "sp_usb_enabled", label: "USB enabled", group: "usb", field: "enabled", kind: "toggle", note: "fake /sys/bus/usb/devices" },
+  { id: "sp_pci_enabled", label: "PCI enabled", group: "pci", field: "enabled", kind: "toggle", note: "fake /sys/bus/pci/devices + /proc/bus/pci/devices" },
+  // OS
+  { id: "sp_os_enabled", label: "OS enabled", group: "os", field: "enabled", kind: "toggle", note: "uname, /proc/version, os-release, uptime, boot_id, TZ/LANG" },
+  { id: "sp_os_sysname", label: "OS sysname", group: "os", field: "sysname", kind: "text", placeholder: "Linux" },
+  { id: "sp_os_release", label: "OS release", group: "os", field: "release", kind: "text", placeholder: "auto (kernel release)" },
+  { id: "sp_os_version", label: "OS version", group: "os", field: "version", kind: "text", placeholder: "auto (kernel version)" },
+  { id: "sp_os_osName", label: "OS name", group: "os", field: "osName", kind: "text", placeholder: "auto" },
+  { id: "sp_os_osVersion", label: "OS distro version", group: "os", field: "osVersion", kind: "text", placeholder: "auto" },
+  { id: "sp_os_osId", label: "OS ID", group: "os", field: "osId", kind: "text", placeholder: "auto (ubuntu/debian/fedora)" },
+  { id: "sp_os_timezone", label: "OS timezone", group: "os", field: "timezone", kind: "text", placeholder: "UTC" },
+  { id: "sp_os_locale", label: "OS locale", group: "os", field: "locale", kind: "text", placeholder: "C.UTF-8" },
+  { id: "sp_os_desktop", label: "OS desktop", group: "os", field: "desktop", kind: "text", placeholder: "GNOME" },
+  // Sensors
+  { id: "sp_sensors_enabled", label: "Sensors enabled", group: "sensors", field: "enabled", kind: "toggle", note: "hwmon/thermal/power_supply; UPower hidden in D-Bus filter" },
+  { id: "sp_sensors_battery", label: "Battery", group: "sensors", field: "battery", kind: "tristate", note: "auto = profile default" },
+  { id: "sp_sensors_model", label: "Battery model", group: "sensors", field: "model", kind: "text", placeholder: "auto" },
+  { id: "sp_sensors_serial", label: "Battery serial", group: "sensors", field: "serial", kind: "text", placeholder: "auto" },
+  { id: "sp_sensors_capacity", label: "Battery capacity mWh", group: "sensors", field: "capacity", kind: "number", placeholder: "auto" },
+  // TCP
+  { id: "sp_tcp_enabled", label: "TCP enabled", group: "tcp", field: "enabled", kind: "toggle", note: "managed netns sysctl + nft MSS clamp" },
+  { id: "sp_tcp_profile", label: "TCP profile", group: "tcp", field: "profile", kind: "choice", choices: ["linux", "windows", "macos"] },
+  { id: "sp_tcp_ttl", label: "TCP TTL", group: "tcp", field: "ttl", kind: "number", placeholder: "auto (profile)" },
+  { id: "sp_tcp_mss", label: "TCP MSS", group: "tcp", field: "mss", kind: "number", placeholder: "auto (profile)" },
+  { id: "sp_tcp_timestamps", label: "TCP timestamps", group: "tcp", field: "timestamps", kind: "tristate" },
+  { id: "sp_tcp_sack", label: "TCP SACK", group: "tcp", field: "sack", kind: "tristate" },
+  // Anti-VM
+  { id: "sp_antiVm_enabled", label: "AntiVM enabled", group: "antiVm", field: "enabled", kind: "toggle", note: "anti-VM признаки" },
+  { id: "sp_antiVm_hideHypervisor", label: "AntiVM hide hypervisor", group: "antiVm", field: "hideHypervisor", kind: "toggle", note: "namespace: скрыть hypervisor bit в CPUID (нужна группа CPU)" },
+  { id: "sp_antiVm_smbios", label: "AntiVM SMBIOS", group: "antiVm", field: "smbios", kind: "toggle", note: "microVM: пока отклоняется (QEMU microvm не отдаёт SMBIOS)" },
+  { id: "sp_antiVm_diskSerial", label: "AntiVM disk serial", group: "antiVm", field: "diskSerial", kind: "toggle", note: "microVM: serial virtio-blk" },
+] as const satisfies readonly SpoofFieldSpec[];
+
+type SpoofFieldId = (typeof SPOOF_FIELD_SPECS)[number]["id"];
+const SPOOF_FIELD_IDS: SpoofFieldId[] = SPOOF_FIELD_SPECS.map((spec) => spec.id);
+const SPOOF_GROUP_ENABLED_IDS: SpoofFieldId[] = SPOOF_GROUP_KEYS.map((g) => `sp_${g}_enabled` as SpoofFieldId);
+const SPOOF_SPEC_BY_ID = new Map<string, SpoofFieldSpec>(SPOOF_FIELD_SPECS.map((spec) => [spec.id, spec]));
+
+function spoofSpecById(id: string): SpoofFieldSpec | undefined {
+  return SPOOF_SPEC_BY_ID.get(id);
+}
+
+function spoofDefaultValue(spec: SpoofFieldSpec): string | boolean {
+  if (spec.kind === "toggle") return spec.id === "sp_antiVm_diskSerial";
+  if (spec.kind === "choice") return spec.choices?.[0] ?? "";
+  if (spec.kind === "tristate") return "auto";
+  return "";
+}
+
+type SpoofSignal = [() => string | boolean, (v: string | boolean) => void];
+
+function createSpoofSignals(): Map<SpoofFieldId, SpoofSignal> {
+  const map = new Map<SpoofFieldId, SpoofSignal>();
+  for (const spec of SPOOF_FIELD_SPECS) {
+    const [get, set] = createSignal<string | boolean>(spoofDefaultValue(spec));
+    map.set(spec.id, [get, set]);
+  }
+  return map;
+}
+
+function setAllSpoofGroups(map: Map<SpoofFieldId, SpoofSignal>, on: boolean): void {
+  for (const id of SPOOF_GROUP_ENABLED_IDS) {
+    const pair = map.get(id);
+    pair?.[1](on);
+  }
+}
+
+function loadSpoofSignals(map: Map<SpoofFieldId, SpoofSignal>, sp: SpoofingConfig | undefined): void {
+  for (const spec of SPOOF_FIELD_SPECS) {
+    const pair = map.get(spec.id);
+    if (!pair) continue;
+    const grp = (sp as unknown as Record<string, Record<string, unknown>> | undefined)?.[spec.group] ?? {};
+    let value: string | boolean = spoofDefaultValue(spec);
+    if (spec.field === "enabled") {
+      value = Boolean(grp.enabled);
+    } else if (spec.kind === "toggle") {
+      const raw = grp[spec.field];
+      value = raw === undefined ? Boolean(spoofDefaultValue(spec)) : Boolean(raw);
+    } else if (spec.kind === "tristate") {
+      const raw = grp[spec.field];
+      value = raw === true ? "yes" : raw === false ? "no" : "auto";
+    } else if (spec.kind === "choice") {
+      const raw = grp[spec.field];
+      if (raw === undefined || raw === null || raw === "") {
+        value = (spec.choices as readonly string[] | undefined)?.includes("auto") ? "auto" : spoofDefaultValue(spec);
+      } else {
+        value = String(raw);
+      }
+    } else {
+      const raw = grp[spec.field];
+      value = raw === undefined || raw === null ? "" : String(raw);
+    }
+    pair[1](value);
+  }
+}
+
+function buildSpoofingFromSignals(
+  get: (id: SpoofFieldId) => string | boolean,
+  enabled: boolean,
+  profile: string,
+  consistency: string,
+  seed: string,
+  jsonText: string,
+): SpoofingConfig {
+  const raw: Record<string, unknown> = {
+    enabled,
+    profile: profile === "generic-laptop" ? "generic-laptop" : "generic-desktop",
+    consistency: consistency === "best-effort" ? "best-effort" : "strict",
+    seed: seed.trim(),
+  };
+  for (const g of SPOOF_GROUP_KEYS) {
+    raw[g] = { enabled: Boolean(get(`sp_${g}_enabled` as SpoofFieldId)) };
+  }
+  for (const spec of SPOOF_FIELD_SPECS) {
+    if (spec.field === "enabled") continue;
+    const value = get(spec.id);
+    const grp = raw[spec.group] as Record<string, unknown>;
+    if (spec.kind === "toggle") {
+      grp[spec.field] = Boolean(value);
+    } else if (spec.kind === "tristate") {
+      const v = String(value);
+      if (v === "yes") grp[spec.field] = true;
+      else if (v === "no") grp[spec.field] = false;
+    } else if (spec.kind === "number") {
+      const text = String(value).trim();
+      if (text !== "") {
+        const n = Number(text);
+        if (!Number.isFinite(n)) throw new Error(`${spec.label}: expected a number`);
+        grp[spec.field] = n;
+      }
+    } else if (spec.kind === "choice") {
+      const v = String(value);
+      if (v !== "" && !((spec.choices as readonly string[] | undefined)?.includes("auto") && v === "auto")) grp[spec.field] = v;
+    } else {
+      const text = String(value).trim();
+      if (text !== "") grp[spec.field] = text;
+    }
+  }
+  let cfg = normalizeSpoofingConfig(raw as unknown as Parameters<typeof normalizeSpoofingConfig>[0]);
+  const rawJson = jsonText.trim();
+  if (rawJson) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch (error) {
+      throw new Error(`Spoofing JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Spoofing JSON must be an object");
+    cfg = mergeSpoofingConfig(cfg, parsed as Parameters<typeof mergeSpoofingConfig>[1]);
+  }
+  return cfg;
+}
+
 const FORM_FIELDS = [
   "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
   "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
@@ -81,6 +337,7 @@ const FORM_FIELDS = [
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "spoofEnabled", "spoofProfile", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
   "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
@@ -88,7 +345,7 @@ const FORM_FIELDS = [
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
   "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
 ] as const;
-type FormField = (typeof FORM_FIELDS)[number];
+type FormField = (typeof FORM_FIELDS)[number] | SpoofFieldId;
 const EDIT_FIELDS = [
   "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
   "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
@@ -101,6 +358,7 @@ const EDIT_FIELDS = [
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "spoofEnabled", "spoofProfile", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
   "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
@@ -108,7 +366,7 @@ const EDIT_FIELDS = [
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
   "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
 ] as const;
-type EditField = (typeof EDIT_FIELDS)[number];
+type EditField = (typeof EDIT_FIELDS)[number] | SpoofFieldId;
 
 function presetComparisonCopyText(): string {
   const yesNo = (v: boolean) => (v ? "YES" : "NO");
@@ -156,6 +414,22 @@ function truncate(s: string, max: number): string {
   return s.slice(0, Math.max(0, max - 1)) + "…";
 }
 
+function truncateLeft(s: string, max: number): string {
+  if (s.length <= max) return s;
+  if (max <= 1) return s.slice(-Math.max(0, max));
+  return "…" + s.slice(-(max - 1));
+}
+
+const FORM_LABEL_WIDTH = 22;
+
+function formModalWidthFor(termW: number): number {
+  return Math.max(40, termW - 4);
+}
+
+function formInnerWidthFor(termW: number): number {
+  return Math.max(24, formModalWidthFor(termW) - 6);
+}
+
 const EDIT_TOGGLES = [
   "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
   "network", "netMode", "netBackend", "proxyMode", "dnsEnabled", "dnsMode", "incoming",
@@ -163,6 +437,7 @@ const EDIT_TOGGLES = [
   "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "spoofEnabled", "spoofProfile", "spoofConsistency",
   "privileged", "isolationBackend", "audit", "trace",
 ] as const;
 const NEW_TOGGLES = [
@@ -172,10 +447,20 @@ const NEW_TOGGLES = [
   "security", "seccomp", "seccompMode", "dropCaps", "confidential",
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
+  "spoofEnabled", "spoofProfile", "spoofConsistency",
   "privileged", "isolationBackend", "audit", "trace",
 ] as const;
 
-type GroupId = "network" | "gui" | "protect" | "hardening" | "privacy" | "triggers" | "programs" | "privileged" | "isolation" | "audit" | "limits";
+type SpoofSubgroupId = `spoofing:${(typeof SPOOF_GROUP_KEYS)[number]}`;
+type NestedGroupId =
+  | "network:mode" | "network:dns" | "network:rules"
+  | "hardening:strict" | "hardening:seccomp" | "hardening:landlock"
+  | "privacy:mask" | "privacy:fingerprint"
+  | SpoofSubgroupId;
+type GroupId =
+  | "network" | "gui" | "protect" | "hardening" | "privacy" | "spoofing"
+  | "triggers" | "programs" | "privileged" | "isolation" | "microvm" | "audit" | "limits"
+  | NestedGroupId;
 type GroupKey = `group:${GroupId}`;
 type AllFormField = FormField | EditField;
 type FormNode = AllFormField | GroupKey;
@@ -185,58 +470,152 @@ interface VisibleFormRow {
   depth: number;
 }
 
+const SPOOF_SUBGROUP_IDS: SpoofSubgroupId[] = SPOOF_GROUP_KEYS.map((g) => `spoofing:${g}` as SpoofSubgroupId);
+const SPOOF_SUBGROUP_LABELS: Record<SpoofSubgroupId, string> = {
+  "spoofing:cpu": "CPU",
+  "spoofing:memory": "Memory",
+  "spoofing:dmi": "DMI",
+  "spoofing:disks": "Disks",
+  "spoofing:gpu": "GPU",
+  "spoofing:network": "Network",
+  "spoofing:monitors": "Monitors",
+  "spoofing:input": "Input",
+  "spoofing:audio": "Audio",
+  "spoofing:usb": "USB",
+  "spoofing:pci": "PCI",
+  "spoofing:os": "OS",
+  "spoofing:sensors": "Sensors",
+  "spoofing:tcp": "TCP",
+  "spoofing:antiVm": "AntiVM",
+};
+const SPOOF_SUBGROUP_CHILDREN = Object.fromEntries(
+  SPOOF_GROUP_KEYS.map((g) => {
+    const gid = `spoofing:${g}`;
+    const children: FormNode[] = [
+      `sp_${g}_enabled` as SpoofFieldId,
+      ...SPOOF_FIELD_SPECS.filter((spec) => spec.group === g && spec.field !== "enabled").map((spec) => spec.id as SpoofFieldId),
+    ];
+    return [gid, children];
+  }),
+) as Record<SpoofSubgroupId, FormNode[]>;
+
 const GROUP_LABELS: Record<GroupId, string> = {
   network: "Network",
+  "network:mode": "Mode & proxy",
+  "network:dns": "DNS",
+  "network:rules": "Rules & ports",
   gui: "Desktop",
   protect: "Protect",
   hardening: "Hardening",
+  "hardening:strict": "Strict / conf",
+  "hardening:seccomp": "Seccomp / caps",
+  "hardening:landlock": "Landlock",
   privacy: "Privacy",
+  "privacy:mask": "Masking",
+  "privacy:fingerprint": "Fingerprint",
+  spoofing: "Spoofing",
+  ...SPOOF_SUBGROUP_LABELS,
   triggers: "Triggers",
   programs: "Programs",
   privileged: "Privileged",
   isolation: "Isolation",
+  microvm: "MicroVM",
   audit: "Audit",
   limits: "Limits",
 };
 
-const GROUP_CHILDREN: Record<GroupId, FormNode[]> = {
-  network: [
-    "network", "netMode", "netBackend", "proxy", "proxyMode",
-    "dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers",
-    "rules", "ports", "staticIp", "staticMac", "incoming",
-  ],
+const GROUP_CHILDREN = {
+  network: ["group:network:mode", "group:network:dns", "group:network:rules"],
+  "network:mode": ["network", "netMode", "netBackend", "proxy", "proxyMode"],
+  "network:dns": ["dnsEnabled", "dnsMode", "dnsAllow", "dnsDeny", "dnsServers"],
+  "network:rules": ["rules", "ports", "staticIp", "staticMac", "incoming"],
   gui: ["wayland", "x11", "audio", "gpu", "dbus"],
   protect: ["protect", "dbusFilter", "dbusAllow", "dbusDeny", "nestedWayland", "clipboard", "pulseOnly"],
-  hardening: [
-    "security", "seccomp", "seccompMode", "dropCaps", "confidential",
+  hardening: ["group:hardening:strict", "group:hardening:seccomp", "group:hardening:landlock"],
+  "hardening:strict": ["security", "confidential"],
+  "hardening:seccomp": ["seccomp", "seccompMode", "dropCaps"],
+  "hardening:landlock": [
     "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
     "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   ],
-  privacy: ["maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp"],
+  privacy: ["group:privacy:mask", "group:privacy:fingerprint"],
+  "privacy:mask": ["maskSecrets", "maskPaths"],
+  "privacy:fingerprint": ["antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp"],
+  spoofing: [
+    "spoofEnabled", "spoofProfile", "spoofConsistency", "spoofSeed",
+    ...SPOOF_SUBGROUP_IDS.map((gid) => `group:${gid}` as GroupKey),
+    "spoofJson",
+  ],
+  ...SPOOF_SUBGROUP_CHILDREN,
   triggers: ["triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout"],
   programs: ["programForce", "programStart", "cmdlineRules"],
   privileged: ["privileged", "privUid", "privGid"],
-  isolation: ["isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel"],
+  isolation: ["vmCpus", "vmMemory", "vmDisk", "vmKernel"],
+  microvm: ["vmCpus", "vmMemory", "vmDisk", "vmKernel"],
   audit: ["audit", "trace"],
   limits: [
     "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
     "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
   ],
-};
+} as Record<GroupId, FormNode[]>;
 
 const NEW_TREE: FormNode[] = [
   "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
-  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
-  "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy",
-  "group:triggers", "group:programs", "group:privileged", "group:isolation", "group:limits", "group:audit",
+  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset", "isolationBackend",
+  "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy", "group:spoofing",
+  "group:triggers", "group:programs", "group:privileged", "group:limits", "group:audit",
 ];
 
 const EDIT_TREE: FormNode[] = [
   "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
-  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
-  "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy",
-  "group:triggers", "group:programs", "group:privileged", "group:isolation", "group:limits", "group:audit",
+  "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset", "isolationBackend",
+  "group:network", "group:gui", "group:protect", "group:hardening", "group:privacy", "group:spoofing",
+  "group:triggers", "group:programs", "group:privileged", "group:limits", "group:audit",
 ];
+
+const MICROVM_TREE_FIELDS: FormNode[] = [
+  "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
+  "filesystem", "preset", "isolationBackend", "group:microvm", "group:network", "group:privacy",
+  "group:spoofing", "group:triggers", "group:programs", "group:privileged", "group:limits",
+];
+
+function isolationBackendLabel(value: string): string {
+  return value === "microvm" ? "MicroVM (KVM)" : "Namespace (seccomp)";
+}
+
+function formTreeFor(mode: "new" | "edit", backend: string): FormNode[] {
+  if (backend === "microvm") {
+    return mode === "new" ? MICROVM_TREE_FIELDS : MICROVM_TREE_FIELDS.filter((f) => f !== "name");
+  }
+  return mode === "new" ? NEW_TREE : EDIT_TREE;
+}
+
+function childrenFor(gid: GroupId, backend: string): FormNode[] {
+  if (backend === "microvm") {
+    switch (gid) {
+      case "network":
+        return ["network", "netMode", "proxy", "proxyMode", "ports", "staticMac"];
+      case "privacy:fingerprint":
+        return ["antiFingerprint", "fpMachineId"];
+      case "spoofing":
+        return ["spoofEnabled", "spoofSeed", "group:spoofing:antiVm", "group:spoofing:network"];
+      case "spoofing:antiVm":
+        return ["sp_antiVm_enabled", "sp_antiVm_diskSerial"];
+      case "spoofing:network":
+        return ["sp_network_enabled"];
+      case "programs":
+        return ["programForce", "programStart"];
+      case "privileged":
+        return ["privUid", "privGid"];
+      case "limits":
+        return ["memory", "pids", "cpu", "memoryHigh", "swapMax", "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems"];
+      default:
+        return GROUP_CHILDREN[gid] ?? [];
+    }
+  }
+  if (gid === "spoofing:antiVm") return ["sp_antiVm_enabled", "sp_antiVm_hideHypervisor"];
+  return GROUP_CHILDREN[gid] ?? [];
+}
 
 function isGroupKey(id: string): id is GroupKey {
   return id.startsWith("group:");
@@ -246,14 +625,14 @@ function groupIdFromKey(key: GroupKey): GroupId {
   return key.slice(6) as GroupId;
 }
 
-function visibleFormRows(tree: FormNode[], expanded: Set<GroupId>): VisibleFormRow[] {
+function visibleFormRows(tree: FormNode[], expanded: Set<GroupId>, backend = "namespace"): VisibleFormRow[] {
   const out: VisibleFormRow[] = [];
   const walk = (nodes: FormNode[], depth: number) => {
     for (const node of nodes) {
       out.push({ id: node, depth });
       if (isGroupKey(node)) {
         const gid = groupIdFromKey(node);
-        if (expanded.has(gid)) walk(GROUP_CHILDREN[gid], depth + 1);
+        if (expanded.has(gid)) walk(childrenFor(gid, backend), depth + 1);
       }
     }
   };
@@ -267,13 +646,13 @@ interface SearchableField {
   groups: GroupId[];
 }
 
-function allFormFields(tree: FormNode[]): SearchableField[] {
+function allFormFields(tree: FormNode[], backend = "namespace"): SearchableField[] {
   const out: SearchableField[] = [];
   const walk = (nodes: FormNode[], depth: number, groups: GroupId[]) => {
     for (const node of nodes) {
       if (isGroupKey(node)) {
         const gid = groupIdFromKey(node);
-        walk(GROUP_CHILDREN[gid], depth + 1, [...groups, gid]);
+        walk(childrenFor(gid, backend), depth + 1, [...groups, gid]);
       } else {
         out.push({ id: node, depth, groups });
       }
@@ -424,6 +803,12 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   fpPasswd: "FP passwd",
   fpMac: "FP MAC",
   fpIp: "FP IP",
+  spoofEnabled: "Spoofing",
+  spoofProfile: "Spoof profile",
+  spoofConsistency: "Spoof consistency",
+  spoofGroups: "Spoof groups",
+  spoofSeed: "Spoof seed",
+  spoofJson: "Spoof overrides JSON",
   triggerInit: "Trigger init",
   triggerStart: "Trigger start",
   triggerStop: "Trigger stop",
@@ -436,7 +821,7 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   privileged: "Privileged mode",
   privUid: "Privileged UID",
   privGid: "Privileged GID",
-  isolationBackend: "Isolation backend",
+  isolationBackend: "Execution mode",
   vmCpus: "VM vCPUs",
   vmMemory: "VM memory MB",
   vmDisk: "VM disk MB",
@@ -571,10 +956,10 @@ function parseTriggerTimeoutField(value: string): number {
   return n;
 }
 
-function formatLimitsSummary(v: Record<string, string>): string {
+function formatLimitsSummary(v: Record<string, string>, opts?: { omitProcessMemory?: boolean }): string {
   const parts = [
     v.memory?.trim() ? `mem:${v.memory.trim()}MB` : null,
-    v.processMemory?.trim() ? `proc:${v.processMemory.trim()}MB` : null,
+    !opts?.omitProcessMemory && v.processMemory?.trim() ? `proc:${v.processMemory.trim()}MB` : null,
     v.memoryHigh?.trim() ? `high:${v.memoryHigh.trim()}MB` : null,
     v.swapMax?.trim() ? `swap:${v.swapMax.trim()}MB` : null,
     v.pids?.trim() ? `pids:${v.pids.trim()}` : null,
@@ -736,6 +1121,12 @@ export function App() {
   const [fFpPasswd, setFFpPasswd] = createSignal(false);
   const [fFpMac, setFFpMac] = createSignal(false);
   const [fFpIp, setFFpIp] = createSignal(false);
+  const [fSpoofEnabled, setFSpoofEnabled] = createSignal(false);
+  const [fSpoofProfile, setFSpoofProfile] = createSignal<(typeof SPOOF_PROFILES)[number]>("generic-desktop");
+  const [fSpoofConsistency, setFSpoofConsistency] = createSignal<(typeof SPOOF_CONSISTENCY)[number]>("strict");
+  const [fSpoofGroups, setFSpoofGroups] = createSignal(SPOOF_ALL_GROUPS);
+  const [fSpoofSeed, setFSpoofSeed] = createSignal("");
+  const [fSpoofJson, setFSpoofJson] = createSignal("");
   const [fPreset, setFPreset] = createSignal("none");
   const [fTrigInit, setFTrigInit] = createSignal("");
   const [fTrigStart, setFTrigStart] = createSignal("");
@@ -829,6 +1220,14 @@ export function App() {
   const [eFpPasswd, setEFpPasswd] = createSignal(false);
   const [eFpMac, setEFpMac] = createSignal(false);
   const [eFpIp, setEFpIp] = createSignal(false);
+  const [eSpoofEnabled, setESpoofEnabled] = createSignal(false);
+  const [eSpoofProfile, setESpoofProfile] = createSignal<(typeof SPOOF_PROFILES)[number]>("generic-desktop");
+  const [eSpoofConsistency, setESpoofConsistency] = createSignal<(typeof SPOOF_CONSISTENCY)[number]>("strict");
+  const [eSpoofGroups, setESpoofGroups] = createSignal(SPOOF_ALL_GROUPS);
+  const [eSpoofSeed, setESpoofSeed] = createSignal("");
+  const [eSpoofJson, setESpoofJson] = createSignal("");
+  const spoofNewSignals = createSpoofSignals();
+  const spoofEditSignals = createSpoofSignals();
   const [ePreset, setEPreset] = createSignal("none");
   const [eTrigInit, setETrigInit] = createSignal("");
   const [eTrigStart, setETrigStart] = createSignal("");
@@ -917,8 +1316,14 @@ export function App() {
     return terminalScreen.snapshot(theme.text, theme.bg, theme.accent);
   });
 
-  const newVisibleRows = createMemo(() => visibleFormRows(NEW_TREE, fExpanded()));
-  const editVisibleRows = createMemo(() => visibleFormRows(EDIT_TREE, eExpanded()));
+  const newVisibleRows = createMemo(() => {
+    const backend = fIsolationBackend();
+    return visibleFormRows(formTreeFor("new", backend), fExpanded(), backend);
+  });
+  const editVisibleRows = createMemo(() => {
+    const backend = eIsolationBackend();
+    return visibleFormRows(formTreeFor("edit", backend), eExpanded(), backend);
+  });
 
   function setFGroupOpen(gid: GroupId, open: boolean) {
     setFExpanded((prev) => {
@@ -953,9 +1358,100 @@ export function App() {
     });
   }
 
+  function nestedGroupSummary(gid: GroupId, isEdit: boolean): string {
+    const pick = <T,>(n: () => T, e: () => T): T => (isEdit ? e() : n());
+    const g = String(gid);
+    if (g.startsWith("spoofing:")) {
+      const key = g.slice("spoofing:".length);
+      const enabledId = `sp_${key}_enabled` as SpoofFieldId;
+      if (!Boolean(spoofGet(enabledId, isEdit))) return "off";
+      if (pick(fIsolationBackend, eIsolationBackend) === "microvm") {
+        if (key === "network") return "on · MAC из seed";
+        if (key === "antiVm") return "on · disk serial";
+      }
+      const specs = SPOOF_FIELD_SPECS.filter((spec) => spec.group === key && spec.field !== "enabled");
+      let overrides = 0;
+      for (const spec of specs) {
+        const val = spoofGet(spec.id as SpoofFieldId, isEdit);
+        if (spec.kind === "tristate") {
+          if (String(val) !== "auto") overrides++;
+        } else if (spec.kind === "choice") {
+          if (String(val) !== (spec.choices?.[0] ?? "")) overrides++;
+        } else if (spec.kind === "number" || spec.kind === "text") {
+          if (String(val).trim() !== "") overrides++;
+        } else if (spec.kind === "toggle") {
+          if (Boolean(val) !== spoofDefaultValue(spec)) overrides++;
+        }
+      }
+      return overrides > 0 ? `on · ${overrides} override${overrides === 1 ? "" : "s"}` : "on · auto";
+    }
+    switch (gid) {
+      case "network:mode": {
+        const mode = pick(fNetMode, eNetMode);
+        const backend = pick(fNetBackend, eNetBackend);
+        const proxy = pick(fProxy, eProxy).trim();
+        const proxyMode = pick(fProxyMode, eProxyMode);
+        const bits: string[] = [mode];
+        if (mode === "managed") bits.push(backend);
+        if (proxy) bits.push(`proxy:${proxyMode}`);
+        return bits.join(" · ");
+      }
+      case "network:dns": {
+        const enabled = pick(fDnsEnabled, eDnsEnabled);
+        const mode = pick(fDnsMode, eDnsMode);
+        const allow = splitCsvList(pick(fDnsAllow, eDnsAllow)).length;
+        const deny = splitCsvList(pick(fDnsDeny, eDnsDeny)).length;
+        const servers = splitCsvList(pick(fDnsServers, eDnsServers)).length;
+        return `dns:${enabled ? mode : "off"}${allow ? ` · allow:${allow}` : ""}${deny ? ` · deny:${deny}` : ""}${servers ? ` · srv:${servers}` : ""}`;
+      }
+      case "network:rules": {
+        const rules = pick(fRules, eRules).split(";").filter((x) => x.trim()).length;
+        const ports = pick(fPorts, ePorts).split(",").filter((x) => x.trim()).length;
+        const incoming = pick(fIncoming, eIncoming);
+        const bits = [`rules:${rules}`, `ports:${ports}`, incoming];
+        if (pick(fStaticIp, eStaticIp).trim() || pick(fStaticMac, eStaticMac).trim()) bits.push("static");
+        return bits.join(" · ");
+      }
+      case "hardening:strict":
+        return `${pick(fStrict, eStrict) ? "strict" : "compat"} · conf:${pick(fConfidential, eConfidential) ? "on" : "off"}`;
+      case "hardening:seccomp":
+        return `seccomp:${pick(fSeccomp, eSeccomp) ? pick(fSeccompMode, eSeccompMode) : "off"} · caps:${pick(fDropCaps, eDropCaps) ? "drop" : "keep"}`;
+      case "hardening:landlock": {
+        if (!pick(fLandlock, eLandlock)) return "off";
+        const allow = splitCsvList(pick(fLandlockAllow, eLandlockAllow)).length;
+        const deny = splitCsvList(pick(fLandlockDeny, eLandlockDeny)).length;
+        return `${pick(fLandlockMode, eLandlockMode)}${pick(fLandlockNet, eLandlockNet) ? "+net" : ""}${allow ? ` · allow:${allow}` : ""}${deny ? ` · deny:${deny}` : ""}`;
+      }
+      case "privacy:mask": {
+        const secrets = pick(fMaskSecrets, eMaskSecrets);
+        const paths = splitCsvList(pick(fMaskPaths, eMaskPaths)).length;
+        return `${secrets ? "secrets" : "no-secrets"}${paths ? ` · paths:${paths}` : ""}`;
+      }
+      case "privacy:fingerprint": {
+        const fp = [
+          pick(fFpMachineId, eFpMachineId) ? "id" : null,
+          pick(fFpPasswd, eFpPasswd) ? "passwd" : null,
+          pick(fFpMac, eFpMac) ? "mac" : null,
+          pick(fFpIp, eFpIp) ? "ip" : null,
+        ].filter(Boolean);
+        return pick(fAntiFingerprint, eAntiFingerprint) ? `fp(${fp.join("/") || "on"})` : "off";
+      }
+      default:
+        return "";
+    }
+  }
+
   function newGroupSummary(gid: GroupId): string {
     switch (gid) {
       case "network": {
+        if (fIsolationBackend() === "microvm") {
+          const bits: string[] = [fNetMode()];
+          if (fProxy().trim()) bits.push(`proxy:${fProxyMode()}`);
+          const portCount = fPorts().split(",").filter((x) => x.trim()).length;
+          if (portCount) bits.push(`ports:${portCount}`);
+          if (fStaticMac().trim()) bits.push("mac");
+          return bits.join(" · ");
+        }
         const bits: string[] = [fNetMode()];
         if (fNetMode() !== "isolated") {
           bits.push(fNetBackend());
@@ -984,9 +1480,21 @@ export function App() {
       case "hardening":
         return `seccomp:${fSeccomp() ? fSeccompMode() : "off"}${fDropCaps() ? "" : " · caps:keep"}${fConfidential() ? " · conf" : ""} · landlock:${fLandlock() ? `${fLandlockMode()}${fLandlockNet() ? "+net" : ""}` : "off"} · ${fStrict() ? "strict" : "compat"}`;
       case "privacy": {
+        if (fIsolationBackend() === "microvm") {
+          return [fMaskSecrets() ? "secrets" : null, fMaskPaths().trim() ? `paths:${splitCsvList(fMaskPaths()).length}` : null, fAntiFingerprint() ? `machine-id:${fFpMachineId() ? "on" : "off"}` : null].filter(Boolean).join(" · ") || "off";
+        }
         const fp = [fFpMachineId() ? "id" : null, fFpPasswd() ? "passwd" : null, fFpMac() ? "mac" : null, fFpIp() ? "ip" : null].filter(Boolean);
         return [fMaskSecrets() ? "secrets" : null, fMaskPaths().trim() ? `paths:${splitCsvList(fMaskPaths()).length}` : null, fAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
       }
+      case "spoofing":
+        if (fIsolationBackend() === "microvm") {
+          return fSpoofEnabled()
+            ? `on · antiVm ${spoofGet("sp_antiVm_enabled" as SpoofFieldId, false) ? "on" : "off"} · MAC ${spoofGet("sp_network_enabled" as SpoofFieldId, false) ? "on" : "off"}`
+            : "off";
+        }
+        return fSpoofEnabled()
+          ? `${fSpoofProfile()} · ${fSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, false))).length}`
+          : "off";
       case "triggers": {
         const parts = [
           splitCmdList(fTrigInit()).length ? `init:${splitCmdList(fTrigInit()).length}` : null,
@@ -1002,11 +1510,15 @@ export function App() {
         const parts = [
           splitCmdList(fProgramForce()).length ? `force:${splitCmdList(fProgramForce()).length}` : null,
           splitCmdList(fProgramStart()).length ? `start:${splitCmdList(fProgramStart()).length}` : null,
-          fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
+          fIsolationBackend() !== "microvm" && fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${fCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
         ].filter(Boolean);
         return parts.length ? parts.join(" · ") : "off";
       }
       case "privileged":
+        if (fIsolationBackend() === "microvm") {
+          const ids = [fPrivUid().trim() ? `uid ${fPrivUid().trim()}` : null, fPrivGid().trim() ? `gid ${fPrivGid().trim()}` : null].filter(Boolean);
+          return ids.length ? ids.join(" · ") : "default (root)";
+        }
         return fPrivileged()
           ? `on${fPrivUid().trim() ? ` · uid ${fPrivUid().trim()}` : ""}${fPrivGid().trim() ? ` · gid ${fPrivGid().trim()}` : ""}`
           : "off";
@@ -1014,6 +1526,8 @@ export function App() {
         return fIsolationBackend() === "microvm"
           ? `microvm · ${fVmCpus() || "2"} vCPU · ${fVmMemory() || "1024"} MB`
           : "namespace (shared host kernel)";
+      case "microvm":
+        return `${fVmCpus() || "2"} vCPU · ${fVmMemory() || "1024"} MB · ${fVmDisk() || "2048"} MB`;
       case "audit":
         return [fAudit() ? "audit" : null, fTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
@@ -1021,13 +1535,23 @@ export function App() {
           memory: fMem(), pids: fPids(), cpu: fCpu(), processMemory: fProcessMem(), memoryHigh: fMemoryHigh(),
           swapMax: fSwapMax(), cpuWeight: fCpuWeight(), ioWeight: fIoWeight(), ioMax: fIoMax(),
           cpusetCpus: fCpusetCpus(), cpusetMems: fCpusetMems(),
-        });
+        }, { omitProcessMemory: fIsolationBackend() === "microvm" });
+      default:
+        return nestedGroupSummary(gid, false);
     }
   }
 
   function editGroupSummary(gid: GroupId): string {
     switch (gid) {
       case "network": {
+        if (eIsolationBackend() === "microvm") {
+          const bits: string[] = [eNetMode()];
+          if (eProxy().trim()) bits.push(`proxy:${eProxyMode()}`);
+          const portCount = ePorts().split(",").filter((x) => x.trim()).length;
+          if (portCount) bits.push(`ports:${portCount}`);
+          if (eStaticMac().trim()) bits.push("mac");
+          return bits.join(" · ");
+        }
         const bits: string[] = [eNetMode()];
         if (eNetMode() !== "isolated") {
           bits.push(eNetBackend());
@@ -1056,9 +1580,21 @@ export function App() {
       case "hardening":
         return `seccomp:${eSeccomp() ? eSeccompMode() : "off"}${eDropCaps() ? "" : " · caps:keep"}${eConfidential() ? " · conf" : ""} · landlock:${eLandlock() ? `${eLandlockMode()}${eLandlockNet() ? "+net" : ""}` : "off"} · ${eStrict() ? "strict" : "compat"}`;
       case "privacy": {
+        if (eIsolationBackend() === "microvm") {
+          return [eMaskSecrets() ? "secrets" : null, eMaskPaths().trim() ? `paths:${splitCsvList(eMaskPaths()).length}` : null, eAntiFingerprint() ? `machine-id:${eFpMachineId() ? "on" : "off"}` : null].filter(Boolean).join(" · ") || "off";
+        }
         const fp = [eFpMachineId() ? "id" : null, eFpPasswd() ? "passwd" : null, eFpMac() ? "mac" : null, eFpIp() ? "ip" : null].filter(Boolean);
         return [eMaskSecrets() ? "secrets" : null, eMaskPaths().trim() ? `paths:${splitCsvList(eMaskPaths()).length}` : null, eAntiFingerprint() ? `fp(${fp.join("/") || "on"})` : null].filter(Boolean).join(" · ") || "off";
       }
+      case "spoofing":
+        if (eIsolationBackend() === "microvm") {
+          return eSpoofEnabled()
+            ? `on · antiVm ${spoofGet("sp_antiVm_enabled" as SpoofFieldId, true) ? "on" : "off"} · MAC ${spoofGet("sp_network_enabled" as SpoofFieldId, true) ? "on" : "off"}`
+            : "off";
+        }
+        return eSpoofEnabled()
+          ? `${eSpoofProfile()} · ${eSpoofConsistency()} · groups:${SPOOF_GROUP_ENABLED_IDS.filter((id) => Boolean(spoofGet(id, true))).length}`
+          : "off";
       case "triggers": {
         const parts = [
           splitCmdList(eTrigInit()).length ? `init:${splitCmdList(eTrigInit()).length}` : null,
@@ -1074,11 +1610,15 @@ export function App() {
         const parts = [
           splitCmdList(eProgramForce()).length ? `force:${splitCmdList(eProgramForce()).length}` : null,
           splitCmdList(eProgramStart()).length ? `start:${splitCmdList(eProgramStart()).length}` : null,
-          eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
+          eIsolationBackend() !== "microvm" && eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length ? `cmdline:${eCmdlineRules().split(/\r?\n/).filter((x) => x.trim()).length}` : null,
         ].filter(Boolean);
         return parts.length ? parts.join(" · ") : "off";
       }
       case "privileged":
+        if (eIsolationBackend() === "microvm") {
+          const ids = [ePrivUid().trim() ? `uid ${ePrivUid().trim()}` : null, ePrivGid().trim() ? `gid ${ePrivGid().trim()}` : null].filter(Boolean);
+          return ids.length ? ids.join(" · ") : "default (root)";
+        }
         return ePrivileged()
           ? `on${ePrivUid().trim() ? ` · uid ${ePrivUid().trim()}` : ""}${ePrivGid().trim() ? ` · gid ${ePrivGid().trim()}` : ""}`
           : "off";
@@ -1086,6 +1626,8 @@ export function App() {
         return eIsolationBackend() === "microvm"
           ? `microvm · ${eVmCpus() || "2"} vCPU · ${eVmMemory() || "1024"} MB`
           : "namespace (shared host kernel)";
+      case "microvm":
+        return `${eVmCpus() || "2"} vCPU · ${eVmMemory() || "1024"} MB · ${eVmDisk() || "2048"} MB`;
       case "audit":
         return [eAudit() ? "audit" : null, eTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
@@ -1093,7 +1635,9 @@ export function App() {
           memory: eMem(), pids: ePids(), cpu: eCpu(), processMemory: eProcessMem(), memoryHigh: eMemoryHigh(),
           swapMax: eSwapMax(), cpuWeight: eCpuWeight(), ioWeight: eIoWeight(), ioMax: eIoMax(),
           cpusetCpus: eCpusetCpus(), cpusetMems: eCpusetMems(),
-        });
+        }, { omitProcessMemory: eIsolationBackend() === "microvm" });
+      default:
+        return nestedGroupSummary(gid, true);
     }
   }
 
@@ -1194,6 +1738,7 @@ Keys:
   y            copy active tab content (log / files / net)
   n            create new sandbox
   d            delete selected sandbox
+  Shift+D      restart daemon (reconnect TUI)
   Shift+R      refresh now
   Ctrl+F       search boxes or settings in the current form
   p            preset comparison (y copies table)
@@ -1438,6 +1983,243 @@ Esc clears the selection.
     return out;
   }
 
+  function spoofGet(id: SpoofFieldId, isEdit: boolean): string | boolean {
+    const map = isEdit ? spoofEditSignals : spoofNewSignals;
+    const pair = map.get(id);
+    return pair ? pair[0]() : "";
+  }
+
+  function spoofSet(id: SpoofFieldId, value: string | boolean, isEdit: boolean): void {
+    const map = isEdit ? spoofEditSignals : spoofNewSignals;
+    map.get(id)?.[1](value);
+  }
+
+  function handleSpoofFieldKey(spec: SpoofFieldSpec, name: string, key: any, isEdit: boolean): boolean {
+    const val = spoofGet(spec.id as SpoofFieldId, isEdit);
+    if (spec.kind === "toggle") {
+      if (name === "left" || name === "right" || name === "space") {
+        const next = !Boolean(val);
+        spoofSet(spec.id as SpoofFieldId, next, isEdit);
+        if (next && spec.field === "enabled") {
+          if (isEdit) setESpoofEnabled(true);
+          else setFSpoofEnabled(true);
+        }
+        return true;
+      }
+      if (name === "return" || name === "enter") {
+        if (isEdit) cycleEditField(1);
+        else cycleField(1);
+        return true;
+      }
+      return false;
+    }
+    if (spec.kind === "choice" || spec.kind === "tristate") {
+      const choices: readonly string[] = spec.kind === "tristate" ? TRISTATE_CHOICES : (spec.choices ?? []);
+      if (name === "left" || name === "right" || name === "space") {
+        const idx = choices.indexOf(String(val));
+        const delta = name === "left" ? -1 : 1;
+        const next = choices[(idx + delta + choices.length) % choices.length] ?? choices[0] ?? "";
+        spoofSet(spec.id as SpoofFieldId, next, isEdit);
+        return true;
+      }
+      if (name === "return" || name === "enter") {
+        if (isEdit) cycleEditField(1);
+        else cycleField(1);
+        return true;
+      }
+      return false;
+    }
+    if (name === "left" || name === "right") return true;
+    if (name === "backspace") {
+      spoofSet(spec.id as SpoofFieldId, String(val).slice(0, -1), isEdit);
+      return true;
+    }
+    if (
+      name === "space" || name === " " || key?.sequence === " " ||
+      (key?.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32)
+    ) {
+      const ch = name === "space" || name === " " || key?.sequence === " " ? " " : String(key?.sequence ?? "");
+      if (!ch) return false;
+      if (spec.kind === "number" && !/[0-9.\-]/.test(ch)) return true;
+      spoofSet(spec.id as SpoofFieldId, String(val) + ch, isEdit);
+      return true;
+    }
+    return false;
+  }
+
+  function renderSpoofRow(spec: SpoofFieldSpec, indent: number, isEdit: boolean) {
+    const id = spec.id as SpoofFieldId;
+    const focused = () => (isEdit ? eField() === id : field() === id);
+    const val = () => spoofGet(id, isEdit);
+    const compat = () => (isEdit ? editCompat(id) : newCompat(id));
+    const microvm = () => (isEdit ? eIsolationBackend() : fIsolationBackend()) === "microvm";
+    const label = () => (microvm() && id === "sp_network_enabled" ? "Network MAC" : spec.label);
+    const note = () => {
+      if (id === "sp_antiVm_enabled") return microvm() ? "disk serial + сетевой MAC" : "скрыть hypervisor bit в CPUID";
+      if (id === "sp_network_enabled") return microvm() ? "MAC из seed для virtio-net (если Static MAC пуст)" : spec.note;
+      return spec.note;
+    };
+    if (spec.kind === "toggle") {
+      return <ToggleRow indent={indent} label={label()} focused={focused()} on={Boolean(val())} note={note()} compat={compat()} innerWidth={formInnerWidth()} />;
+    }
+    if (spec.kind === "choice" || spec.kind === "tristate") {
+      return <ChoiceRow indent={indent} label={label()} value={String(val())} focused={focused()} note={note()} compat={compat()} innerWidth={formInnerWidth()} />;
+    }
+    return <FormTextRow indent={indent} label={label()} value={String(val())} focused={focused()} placeholder={spec.placeholder} compat={compat()} innerWidth={formInnerWidth()} />;
+  }
+
+  function buildCompatSnapshot(isEdit: boolean): CompatSnapshot {
+    const pick = <T,>(n: () => T, e: () => T): T => (isEdit ? e() : n());
+    const spoof: Record<string, string | boolean> = {};
+    for (const spec of SPOOF_FIELD_SPECS) spoof[spec.id] = spoofGet(spec.id as SpoofFieldId, isEdit);
+    return {
+      isEdit,
+      existingEncryptionEnabled: isEdit ? Boolean(selectedBox()?.config.encryption?.enabled) : false,
+      isolationBackend: pick(fIsolationBackend, eIsolationBackend),
+      encryptionEnabled: pick(fEncrypt, eEncrypt),
+      rootProtection: pick(fRootProtection, eRootProtection),
+      autoLock: pick(fAutoLock, eAutoLock),
+      encryptSnapshots: pick(fEncryptSnapshots, eEncryptSnapshots),
+      wayland: pick(fWayland, eWayland),
+      x11: pick(fX11, eX11),
+      audio: pick(fAudio, eAudio),
+      gpu: pick(fGpu, eGpu),
+      dbus: pick(fDbus, eDbus),
+      nestedWayland: pick(fNestedWayland, eNestedWayland),
+      clipboard: pick(fClipboard, eClipboard),
+      pulseOnly: pick(fPulseOnly, ePulseOnly),
+      dbusFilter: pick(fDbusFilter, eDbusFilter),
+      protect: pick(fProtect, eProtect),
+      netMode: pick(fNetMode, eNetMode),
+      netBackend: pick(fNetBackend, eNetBackend),
+      proxy: pick(fProxy, eProxy),
+      proxyMode: pick(fProxyMode, eProxyMode),
+      dnsEnabled: pick(fDnsEnabled, eDnsEnabled),
+      dnsMode: pick(fDnsMode, eDnsMode),
+      dnsAllow: pick(fDnsAllow, eDnsAllow),
+      dnsDeny: pick(fDnsDeny, eDnsDeny),
+      dnsServers: pick(fDnsServers, eDnsServers),
+      rules: pick(fRules, eRules),
+      ports: pick(fPorts, ePorts),
+      staticIp: pick(fStaticIp, eStaticIp),
+      staticMac: pick(fStaticMac, eStaticMac),
+      incoming: pick(fIncoming, eIncoming),
+      seccomp: pick(fSeccomp, eSeccomp),
+      seccompMode: pick(fSeccompMode, eSeccompMode),
+      landlock: pick(fLandlock, eLandlock),
+      landlockMode: pick(fLandlockMode, eLandlockMode),
+      landlockAllow: pick(fLandlockAllow, eLandlockAllow),
+      spoofEnabled: pick(fSpoofEnabled, eSpoofEnabled),
+      spoof,
+      filesystemMode: pick(fMode, eMode),
+      antiFingerprint: pick(fAntiFingerprint, eAntiFingerprint),
+      fpMachineId: pick(fFpMachineId, eFpMachineId),
+      vmMemory: pick(fVmMemory, eVmMemory),
+      limitsMemory: pick(fMem, eMem),
+    };
+  }
+
+  const newCompatMap = createMemo(() => computeCompat(buildCompatSnapshot(false)));
+  const editCompatMap = createMemo(() => computeCompat(buildCompatSnapshot(true)));
+
+  function newCompat(id: string): CompatInfo | undefined {
+    return newCompatMap().get(id);
+  }
+  function editCompat(id: string): CompatInfo | undefined {
+    return editCompatMap().get(id);
+  }
+
+  function applyForcedCompat(map: Map<string, CompatInfo>, isEdit: boolean): void {
+    for (const [id, info] of map) {
+      if (info.force === undefined) continue;
+      if (id.startsWith("sp_")) {
+        const fid = id as SpoofFieldId;
+        if (spoofGet(fid, isEdit) !== info.force) spoofSet(fid, info.force, isEdit);
+        continue;
+      }
+      const f = info.force;
+      const bool = Boolean(f);
+      const str = String(f);
+      const setB = (get: () => boolean, set: (v: boolean) => void) => {
+        if (get() !== bool) set(bool);
+      };
+      const setS = (get: () => string, set: (v: string) => void) => {
+        if (get() !== str) set(str);
+      };
+      if (isEdit) {
+        switch (id) {
+          case "isolationBackend": if (eIsolationBackend() !== str) setEIsolationBackend(str as IsolationBackend); break;
+          case "encrypt": setB(eEncrypt, setEEncrypt); break;
+          case "rootProtection": setB(eRootProtection, setERootProtection); break;
+          case "wayland": setB(eWayland, setEWayland); break;
+          case "x11": setB(eX11, setEX11); break;
+          case "audio": setB(eAudio, setEAudio); break;
+          case "gpu": setB(eGpu, setEGpu); break;
+          case "dbus": setB(eDbus, setEDbus); break;
+          case "nestedWayland": setB(eNestedWayland, setENestedWayland); break;
+          case "netMode":
+            if (eNetMode() !== str) setENetMode(str as typeof NET_MODES[number]);
+            if (eNet() !== (str !== "isolated")) setENet(str !== "isolated");
+            break;
+          case "netBackend": if (eNetBackend() !== str) setENetBackend(str as typeof NET_BACKENDS[number]); break;
+          case "proxyMode": if (eProxyMode() !== str) setEProxyMode(str as typeof PROXY_MODES[number]); break;
+          case "dnsEnabled": setB(eDnsEnabled, setEDnsEnabled); break;
+          case "dnsMode": if (eDnsMode() !== str) setEDnsMode(str as typeof DNS_MODES[number]); break;
+          case "dnsAllow": setS(eDnsAllow, setEDnsAllow); break;
+          case "dnsDeny": setS(eDnsDeny, setEDnsDeny); break;
+          case "dnsServers": setS(eDnsServers, setEDnsServers); break;
+          case "rules": setS(eRules, setERules); break;
+          case "ports": setS(ePorts, setEPorts); break;
+          case "staticIp": setS(eStaticIp, setEStaticIp); break;
+          case "staticMac": setS(eStaticMac, setEStaticMac); break;
+          case "incoming": if (eIncoming() !== str) setEIncoming(str as typeof INCOMING_MODES[number]); break;
+        }
+      } else {
+        switch (id) {
+          case "isolationBackend": if (fIsolationBackend() !== str) setFIsolationBackend(str as IsolationBackend); break;
+          case "encrypt": setB(fEncrypt, setFEncrypt); break;
+          case "rootProtection": setB(fRootProtection, setFRootProtection); break;
+          case "wayland": setB(fWayland, setFWayland); break;
+          case "x11": setB(fX11, setFX11); break;
+          case "audio": setB(fAudio, setFAudio); break;
+          case "gpu": setB(fGpu, setFGpu); break;
+          case "dbus": setB(fDbus, setFDbus); break;
+          case "nestedWayland": setB(fNestedWayland, setFNestedWayland); break;
+          case "netMode":
+            if (fNetMode() !== str) setFNetMode(str as typeof NET_MODES[number]);
+            if (fNet() !== (str !== "isolated")) setFNet(str !== "isolated");
+            break;
+          case "netBackend": if (fNetBackend() !== str) setFNetBackend(str as typeof NET_BACKENDS[number]); break;
+          case "proxyMode": if (fProxyMode() !== str) setFProxyMode(str as typeof PROXY_MODES[number]); break;
+          case "dnsEnabled": setB(fDnsEnabled, setFDnsEnabled); break;
+          case "dnsMode": if (fDnsMode() !== str) setFDnsMode(str as typeof DNS_MODES[number]); break;
+          case "dnsAllow": setS(fDnsAllow, setFDnsAllow); break;
+          case "dnsDeny": setS(fDnsDeny, setFDnsDeny); break;
+          case "dnsServers": setS(fDnsServers, setFDnsServers); break;
+          case "rules": setS(fRules, setFRules); break;
+          case "ports": setS(fPorts, setFPorts); break;
+          case "staticIp": setS(fStaticIp, setFStaticIp); break;
+          case "staticMac": setS(fStaticMac, setFStaticMac); break;
+          case "incoming": if (fIncoming() !== str) setFIncoming(str as typeof INCOMING_MODES[number]); break;
+        }
+      }
+    }
+  }
+
+  createEffect(() => {
+    applyForcedCompat(newCompatMap(), false);
+  });
+  createEffect(() => {
+    applyForcedCompat(editCompatMap(), true);
+  });
+
+  function firstCompatError(map: Map<string, CompatInfo>): string | null {
+    for (const [id, info] of map) {
+      if (info.tone === "error" && info.reason) return info.reason;
+    }
+    return null;
+  }
+
   function resetForm() {
     setField("name");
     setFExpanded(new Set<GroupId>());
@@ -1500,6 +2282,13 @@ Esc clears the selection.
     setFFpPasswd(false);
     setFFpMac(false);
     setFFpIp(false);
+    setFSpoofEnabled(false);
+    setFSpoofProfile("generic-desktop");
+    setFSpoofConsistency("strict");
+    setFSpoofGroups(SPOOF_ALL_GROUPS);
+    setFSpoofSeed("");
+    setFSpoofJson("");
+    loadSpoofSignals(spoofNewSignals, undefined);
     setFPreset("none");
     setFTrigInit("");
     setFTrigStart("");
@@ -1534,6 +2323,12 @@ Esc clears the selection.
   }
 
   async function createBox() {
+    for (let i = 0; i < 3; i++) applyForcedCompat(newCompatMap(), false);
+    const compatErr = firstCompatError(newCompatMap());
+    if (compatErr) {
+      showToast("error", compatErr);
+      return;
+    }
     const name = fName().trim();
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(name)) {
       showToast("error", "Name: [a-zA-Z0-9][a-zA-Z0-9._-]{0,47}");
@@ -1561,6 +2356,16 @@ Esc clears the selection.
         swapMax: fSwapMax(), cpuWeight: fCpuWeight(), ioWeight: fIoWeight(), ioMax: fIoMax(),
         cpusetCpus: fCpusetCpus(), cpusetMems: fCpusetMems(),
       });
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : String(error));
+      return;
+    }
+    const microvm = fIsolationBackend() === "microvm";
+    let spoofingInput: SpoofingConfig | undefined;
+    try {
+      spoofingInput = fSpoofEnabled()
+        ? buildSpoofingFromSignals((id) => spoofGet(id, false), fSpoofEnabled(), fSpoofProfile(), fSpoofConsistency(), fSpoofSeed(), microvm ? "" : fSpoofJson())
+        : undefined;
     } catch (error) {
       showToast("error", error instanceof Error ? error.message : String(error));
       return;
@@ -1674,11 +2479,12 @@ Esc clears the selection.
             antiFingerprint: fAntiFingerprint(),
             fingerprint: {
               machineId: fFpMachineId(),
-              passwd: fFpPasswd(),
-              mac: fFpMac(),
-              ip: fFpIp(),
+              passwd: microvm ? false : fFpPasswd(),
+              mac: microvm ? false : fFpMac(),
+              ip: microvm ? false : fFpIp(),
             },
           },
+          spoofing: spoofingInput,
           limits: limitsInput,
           audit: fAudit(),
           trace: fTrace(),
@@ -1762,6 +2568,12 @@ Esc clears the selection.
     setEFpPasswd(Boolean(c.privacy.fingerprint?.passwd));
     setEFpMac(Boolean(c.privacy.fingerprint?.mac));
     setEFpIp(Boolean(c.privacy.fingerprint?.ip));
+    setESpoofEnabled(Boolean(c.spoofing?.enabled));
+    setESpoofProfile(c.spoofing?.profile === "generic-laptop" ? "generic-laptop" : "generic-desktop");
+    setESpoofConsistency(c.spoofing?.consistency === "best-effort" ? "best-effort" : "strict");
+    setESpoofSeed(c.spoofing?.seed ?? "");
+    setESpoofJson("");
+    loadSpoofSignals(spoofEditSignals, c.spoofing);
     const resolvedPreset = c.preset ? resolvePresetName(c.preset) : "";
     setEPreset(resolvedPreset && (PRESET_NAMES as readonly string[]).includes(resolvedPreset) ? resolvedPreset : "none");
     setETrigInit(joinCmdList(c.triggers?.init));
@@ -2015,6 +2827,12 @@ Esc clears the selection.
   async function saveEdit() {
     const box = selectedBox();
     if (!box) return;
+    for (let i = 0; i < 3; i++) applyForcedCompat(editCompatMap(), true);
+    const compatErr = firstCompatError(editCompatMap());
+    if (compatErr) {
+      showToast("error", compatErr);
+      return;
+    }
     let containerPassword: string | undefined;
     if (eEncrypt() && !box.config.encryption.enabled) {
       const pw = await askPassword("Container password", `Encrypt container for "${box.config.name}"`);
@@ -2038,6 +2856,10 @@ Esc clears the selection.
         swapMax: eSwapMax(), cpuWeight: eCpuWeight(), ioWeight: eIoWeight(), ioMax: eIoMax(),
         cpusetCpus: eCpusetCpus(), cpusetMems: eCpusetMems(),
       });
+      const microvm = eIsolationBackend() === "microvm";
+      const spoofingInput = buildSpoofingFromSignals(
+        (id) => spoofGet(id, true), eSpoofEnabled(), eSpoofProfile(), eSpoofConsistency(), eSpoofSeed(), microvm ? "" : eSpoofJson(),
+      );
       const gui: GuiConfig = {
         ...box.config.gui,
         enabled: eWayland() || eX11() || eAudio() || eGpu() || eDbus(),
@@ -2118,11 +2940,12 @@ Esc clears the selection.
           antiFingerprint: eAntiFingerprint(),
           fingerprint: {
             machineId: eFpMachineId(),
-            passwd: eFpPasswd(),
-            mac: eFpMac(),
-            ip: eFpIp(),
+            passwd: microvm ? false : eFpPasswd(),
+            mac: microvm ? false : eFpMac(),
+            ip: microvm ? false : eFpIp(),
           },
         },
+        spoofing: spoofingInput,
         triggers: {
           init: splitCmdList(eTrigInit()),
           start: splitCmdList(eTrigStart()),
@@ -2326,6 +3149,90 @@ Esc clears the selection.
       showToast("info", `Stopped "${box.config.name}"`);
     } catch (error) {
       showToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restartDaemonUI() {
+    setView("main");
+    setBusy(true);
+    try {
+      const running = boxes().filter((b) => b.runtime.status === "running").map((b) => b.config.name);
+      for (const name of running) {
+        await rpcCall("boxes.stop", { name });
+      }
+      let oldPid: number | undefined;
+      try {
+        const pong = await rpcCall<{ pid: number }>("ping", undefined, 1500);
+        oldPid = pong?.pid;
+      } catch {
+        oldPid = undefined;
+      }
+      if (eventStream) {
+        eventStream.close();
+        eventStream = null;
+      }
+      setConnected(false);
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      lastFilterKey = "";
+      if (oldPid) {
+        try {
+          process.kill(oldPid, "SIGTERM");
+        } catch {
+          /* already stopped */
+        }
+        const deadline = Date.now() + 5000;
+        let alive = true;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(oldPid, 0);
+            alive = true;
+          } catch {
+            alive = false;
+          }
+          if (!alive) break;
+          await Bun.sleep(100);
+        }
+        if (alive) {
+          try {
+            process.kill(oldPid, "SIGKILL");
+          } catch {
+            /* ignore */
+          }
+          await Bun.sleep(300);
+        }
+        const sockDeadline = Date.now() + 2500;
+        while (Date.now() < sockDeadline) {
+          if (!(await isDaemonAlive())) break;
+          await Bun.sleep(100);
+        }
+      }
+      await ensureDaemon();
+      await connectEvents();
+      await refresh(false);
+      let newPid: number | undefined;
+      try {
+        newPid = (await rpcCall<{ pid: number }>("ping", undefined, 1500))?.pid;
+      } catch {
+        newPid = undefined;
+      }
+      showToast(
+        "success",
+        oldPid && newPid
+          ? `Daemon restarted: pid ${oldPid} → ${newPid}`
+          : "Daemon restarted",
+      );
+    } catch (error) {
+      showToast("error", `Daemon restart failed: ${error instanceof Error ? error.message : String(error)}`);
+      try {
+        await connectEvents();
+      } catch {
+        /* scheduleReconnect in connectEvents handles retries */
+      }
     } finally {
       setBusy(false);
     }
@@ -2716,6 +3623,12 @@ Esc clears the selection.
         return { get: fLandlockBindPorts, set: setFLandlockBindPorts };
       case "maskPaths":
         return { get: fMaskPaths, set: setFMaskPaths };
+      case "spoofGroups":
+        return { get: fSpoofGroups, set: setFSpoofGroups };
+      case "spoofSeed":
+        return { get: fSpoofSeed, set: setFSpoofSeed };
+      case "spoofJson":
+        return { get: fSpoofJson, set: setFSpoofJson };
       case "triggerTimeout":
         return { get: fTrigTimeout, set: setFTrigTimeout };
       case "memory":
@@ -2829,6 +3742,12 @@ Esc clears the selection.
         return { get: eLandlockBindPorts, set: setELandlockBindPorts };
       case "maskPaths":
         return { get: eMaskPaths, set: setEMaskPaths };
+      case "spoofGroups":
+        return { get: eSpoofGroups, set: setESpoofGroups };
+      case "spoofSeed":
+        return { get: eSpoofSeed, set: setESpoofSeed };
+      case "spoofJson":
+        return { get: eSpoofJson, set: setESpoofJson };
       case "triggerTimeout":
         return { get: eTrigTimeout, set: setETrigTimeout };
       case "processMemory":
@@ -3018,6 +3937,12 @@ Esc clears the selection.
       return;
     }
 
+    if (view() === "confirm-restart") {
+      if (name === "y") void restartDaemonUI();
+      else if (name === "n" || name === "escape") setView("main");
+      return;
+    }
+
     if (view() === "snapshots") {
       const list = snapshots();
       if (name === "up" || name === "k") {
@@ -3175,6 +4100,23 @@ Esc clears the selection.
         }
         return;
       }
+      {
+        const ci = editCompatMap().get(String(eField()));
+        if (ci?.locked) {
+          if (
+            name === "space" || name === "return" || name === "enter" || name === "left" ||
+            name === "right" || name === "backspace" ||
+            (key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32)
+          ) {
+            showToast("info", `Locked: ${ci.reason ?? "incompatible setting"}`);
+          }
+          return;
+        }
+      }
+      {
+        const spSpec = spoofSpecById(String(eField()));
+        if (spSpec && handleSpoofFieldKey(spSpec, name, key, true)) return;
+      }
       if (name === "left" || name === "right" || name === "space") {
         switch (eField()) {
           case "ramDisk":
@@ -3215,19 +4157,23 @@ Esc clears the selection.
             setEMode(FS_MODES[(idx + delta + FS_MODES.length) % FS_MODES.length]);
             return;
           }
-          case "network":
+          case "network": {
+            const microvm = eIsolationBackend() === "microvm";
             if (eNetMode() === "isolated") {
-              setENetMode("managed");
+              setENetMode(microvm ? "host" : "managed");
               setENet(true);
             } else {
               setENetMode("isolated");
               setENet(false);
             }
             return;
+          }
           case "netMode": {
-            const idx = NET_MODES.indexOf(eNetMode());
+            const allowed = editCompatMap().get("netMode")?.allowedValues ?? NET_MODES;
+            const choices = NET_MODES.filter((m) => allowed.includes(m));
+            const idx = choices.indexOf(eNetMode());
             const delta = name === "left" ? -1 : 1;
-            const next = NET_MODES[(idx + delta + NET_MODES.length) % NET_MODES.length];
+            const next = choices[(idx + delta + choices.length) % choices.length] ?? choices[0] ?? "isolated";
             setENetMode(next);
             setENet(next !== "isolated");
             return;
@@ -3239,9 +4185,11 @@ Esc clears the selection.
             return;
           }
           case "proxyMode": {
-            const idx = PROXY_MODES.indexOf(eProxyMode());
+            const allowed = editCompatMap().get("proxyMode")?.allowedValues ?? PROXY_MODES;
+            const choices = PROXY_MODES.filter((m) => allowed.includes(m));
+            const idx = choices.indexOf(eProxyMode());
             const delta = name === "left" ? -1 : 1;
-            setEProxyMode(PROXY_MODES[(idx + delta + PROXY_MODES.length) % PROXY_MODES.length]);
+            setEProxyMode(choices[(idx + delta + choices.length) % choices.length] ?? choices[0] ?? "off");
             return;
           }
           case "dnsEnabled":
@@ -3319,6 +4267,24 @@ Esc clears the selection.
           case "confidential":
             setEConfidential(!eConfidential());
             return;
+          case "spoofEnabled": {
+            const next = !eSpoofEnabled();
+            setESpoofEnabled(next);
+            if (next) setAllSpoofGroups(spoofEditSignals, true);
+            return;
+          }
+          case "spoofProfile": {
+            const idx = SPOOF_PROFILES.indexOf(eSpoofProfile());
+            const delta = name === "left" ? -1 : 1;
+            setESpoofProfile(SPOOF_PROFILES[(idx + delta + SPOOF_PROFILES.length) % SPOOF_PROFILES.length]);
+            return;
+          }
+          case "spoofConsistency": {
+            const idx = SPOOF_CONSISTENCY.indexOf(eSpoofConsistency());
+            const delta = name === "left" ? -1 : 1;
+            setESpoofConsistency(SPOOF_CONSISTENCY[(idx + delta + SPOOF_CONSISTENCY.length) % SPOOF_CONSISTENCY.length]);
+            return;
+          }
           case "landlock":
             setELandlock(!eLandlock());
             return;
@@ -3438,6 +4404,23 @@ Esc clears the selection.
         }
         return;
       }
+      {
+        const ci = newCompatMap().get(String(field()));
+        if (ci?.locked) {
+          if (
+            name === "space" || name === "return" || name === "enter" || name === "left" ||
+            name === "right" || name === "backspace" ||
+            (key.sequence && key.sequence.length === 1 && key.sequence.charCodeAt(0) >= 32)
+          ) {
+            showToast("info", `Locked: ${ci.reason ?? "incompatible setting"}`);
+          }
+          return;
+        }
+      }
+      {
+        const spSpec = spoofSpecById(String(field()));
+        if (spSpec && handleSpoofFieldKey(spSpec, name, key, false)) return;
+      }
       if (name === "left" || name === "right" || name === "space") {
         switch (field()) {
           case "ramDisk":
@@ -3478,19 +4461,23 @@ Esc clears the selection.
             setFMode(FS_MODES[(idx + delta + FS_MODES.length) % FS_MODES.length]);
             return;
           }
-          case "network":
+          case "network": {
+            const microvm = fIsolationBackend() === "microvm";
             if (fNetMode() === "isolated") {
-              setFNetMode("managed");
+              setFNetMode(microvm ? "host" : "managed");
               setFNet(true);
             } else {
               setFNetMode("isolated");
               setFNet(false);
             }
             return;
+          }
           case "netMode": {
-            const idx = NET_MODES.indexOf(fNetMode());
+            const allowed = newCompatMap().get("netMode")?.allowedValues ?? NET_MODES;
+            const choices = NET_MODES.filter((m) => allowed.includes(m));
+            const idx = choices.indexOf(fNetMode());
             const delta = name === "left" ? -1 : 1;
-            const next = NET_MODES[(idx + delta + NET_MODES.length) % NET_MODES.length];
+            const next = choices[(idx + delta + choices.length) % choices.length] ?? choices[0] ?? "isolated";
             setFNetMode(next);
             setFNet(next !== "isolated");
             return;
@@ -3502,9 +4489,11 @@ Esc clears the selection.
             return;
           }
           case "proxyMode": {
-            const idx = PROXY_MODES.indexOf(fProxyMode());
+            const allowed = newCompatMap().get("proxyMode")?.allowedValues ?? PROXY_MODES;
+            const choices = PROXY_MODES.filter((m) => allowed.includes(m));
+            const idx = choices.indexOf(fProxyMode());
             const delta = name === "left" ? -1 : 1;
-            setFProxyMode(PROXY_MODES[(idx + delta + PROXY_MODES.length) % PROXY_MODES.length]);
+            setFProxyMode(choices[(idx + delta + choices.length) % choices.length] ?? choices[0] ?? "off");
             return;
           }
           case "dnsEnabled":
@@ -3582,6 +4571,24 @@ Esc clears the selection.
           case "confidential":
             setFConfidential(!fConfidential());
             return;
+          case "spoofEnabled": {
+            const next = !fSpoofEnabled();
+            setFSpoofEnabled(next);
+            if (next) setAllSpoofGroups(spoofNewSignals, true);
+            return;
+          }
+          case "spoofProfile": {
+            const idx = SPOOF_PROFILES.indexOf(fSpoofProfile());
+            const delta = name === "left" ? -1 : 1;
+            setFSpoofProfile(SPOOF_PROFILES[(idx + delta + SPOOF_PROFILES.length) % SPOOF_PROFILES.length]);
+            return;
+          }
+          case "spoofConsistency": {
+            const idx = SPOOF_CONSISTENCY.indexOf(fSpoofConsistency());
+            const delta = name === "left" ? -1 : 1;
+            setFSpoofConsistency(SPOOF_CONSISTENCY[(idx + delta + SPOOF_CONSISTENCY.length) % SPOOF_CONSISTENCY.length]);
+            return;
+          }
           case "landlock":
             setFLandlock(!fLandlock());
             return;
@@ -3713,6 +4720,10 @@ Esc clears the selection.
       setView("new");
       return;
     }
+    if (name === "d" && key.shift) {
+      setView("confirm-restart");
+      return;
+    }
     if (name === "r" && key.shift) {
       void refresh(false);
       return;
@@ -3825,6 +4836,8 @@ Esc clears the selection.
 
   const termWidth = () => dimensions().width;
   const termHeight = () => dimensions().height;
+  const formModalWidth = () => formModalWidthFor(termWidth());
+  const formInnerWidth = () => formInnerWidthFor(termWidth());
   const presetComparisonLines = () => {
     const modalW = Math.max(64, Math.min(termWidth() - 6, 104));
     const inner = modalW - 6;
@@ -3867,7 +4880,7 @@ Esc clears the selection.
     lines.push("Apply: sandbox create <name> --preset <preset> | sandbox update <name> --preset <preset>");
     return lines.map((l) => truncate(l, inner));
   };
-  const formMaxRows = () => Math.max(8, termHeight() - 8);
+  const formMaxRows = () => Math.max(8, termHeight() - 10);
   const editFormView = () => {
     const rows = editVisibleRows();
     const h = formMaxRows();
@@ -4018,6 +5031,8 @@ Esc clears the selection.
     const isNew = mode === "new";
     const b = (v: boolean) => (v ? "true" : "false");
     const pick = <T,>(a: () => T, e: () => T) => (isNew ? a() : e());
+    const spSpec = spoofSpecById(String(field));
+    if (spSpec) return String(spoofGet(spSpec.id as SpoofFieldId, !isNew));
     switch (field) {
       case "name": return isNew ? fName() : "";
       case "description": return pick(fDesc, eDesc);
@@ -4079,6 +5094,12 @@ Esc clears the selection.
       case "fpPasswd": return b(pick(fFpPasswd, eFpPasswd));
       case "fpMac": return b(pick(fFpMac, eFpMac));
       case "fpIp": return b(pick(fFpIp, eFpIp));
+      case "spoofEnabled": return b(pick(fSpoofEnabled, eSpoofEnabled));
+      case "spoofProfile": return pick(fSpoofProfile, eSpoofProfile);
+      case "spoofConsistency": return pick(fSpoofConsistency, eSpoofConsistency);
+      case "spoofGroups": return pick(fSpoofGroups, eSpoofGroups);
+      case "spoofSeed": return pick(fSpoofSeed, eSpoofSeed);
+      case "spoofJson": return pick(fSpoofJson, eSpoofJson);
       case "triggerInit": return pick(fTrigInit, eTrigInit);
       case "triggerStart": return pick(fTrigStart, eTrigStart);
       case "triggerStop": return pick(fTrigStop, eTrigStop);
@@ -4109,6 +5130,7 @@ Esc clears the selection.
       case "ioMax": return pick(fIoMax, eIoMax);
       case "cpusetCpus": return pick(fCpusetCpus, eCpusetCpus);
       case "cpusetMems": return pick(fCpusetMems, eCpusetMems);
+      default: return "";
     }
   }
 
@@ -4125,15 +5147,23 @@ Esc clears the selection.
         .filter((r) => !q || r.text.includes(q));
     }
     const mode = searchMode() === "new" ? "new" : "edit";
-    const tree = mode === "new" ? NEW_TREE : EDIT_TREE;
-    return allFormFields(tree)
-      .map((f) => ({
-        kind: "field" as const,
-        field: f,
-        label: FIELD_LABELS[f.id] ?? f.id,
-        value: searchFieldValue(f.id, mode),
-        path: f.groups.map((g) => GROUP_LABELS[g]).join(" › "),
-      }))
+    const backend = mode === "new" ? fIsolationBackend() : eIsolationBackend();
+    const tree = formTreeFor(mode, backend);
+    return allFormFields(tree, backend)
+      .map((f) => {
+        const sp = spoofSpecById(String(f.id));
+        const label =
+          sp && backend === "microvm" && f.id === "sp_network_enabled"
+            ? "Network MAC"
+            : sp?.label ?? FIELD_LABELS[f.id] ?? f.id;
+        return {
+          kind: "field" as const,
+          field: f,
+          label,
+          value: searchFieldValue(f.id, mode),
+          path: f.groups.map((g) => GROUP_LABELS[g]).join(" › "),
+        };
+      })
       .filter((r) => !q || `${r.label} ${r.path} ${r.value}`.toLowerCase().includes(q));
   });
 
@@ -4191,36 +5221,40 @@ Esc clears the selection.
         />
       );
     }
+    {
+      const spSpec = spoofSpecById(String(row.id));
+      if (spSpec) return renderSpoofRow(spSpec, indent, false);
+    }
     switch (row.id) {
       case "name":
-        return <FormTextRow indent={indent} label="Name" value={fName()} focused={field() === "name"} placeholder="my-sandbox" />;
+        return <FormTextRow indent={indent} label="Name" value={fName()} focused={field() === "name"} compat={newCompat("name")} innerWidth={formInnerWidth()} placeholder="my-sandbox" />;
       case "description":
-        return <FormTextRow indent={indent} label="Description" value={fDesc()} focused={field() === "description"} placeholder="optional" />;
+        return <FormTextRow indent={indent} label="Description" value={fDesc()} focused={field() === "description"} compat={newCompat("description")} innerWidth={formInnerWidth()} placeholder="optional" />;
       case "command":
-        return <FormTextRow indent={indent} label="Command" value={fCommand()} focused={field() === "command"} placeholder="default shell command" />;
+        return <FormTextRow indent={indent} label="Command" value={fCommand()} focused={field() === "command"} compat={newCompat("command")} innerWidth={formInnerWidth()} placeholder="default shell command" />;
       case "dataDir":
         return (
           <FormTextRow
             indent={indent}
             label="Data dir"
             value={fDataDir()}
-            focused={field() === "dataDir"}
+            focused={field() === "dataDir"} compat={newCompat("dataDir")} innerWidth={formInnerWidth()}
             placeholder="default (~/.local/share/sandbox/boxes/<name>)"
           />
         );
       case "ramDisk":
-        return <ToggleRow indent={indent} label="RAM disk" focused={field() === "ramDisk"} on={fRamDisk()} note="tmpfs data path (/dev/shm)" />;
+        return <ToggleRow indent={indent} label="RAM disk" focused={field() === "ramDisk"} compat={newCompat("ramDisk")} innerWidth={formInnerWidth()} on={fRamDisk()} note="tmpfs data path (/dev/shm)" />;
       case "encrypt":
-        return <ToggleRow indent={indent} label="Encrypt" focused={field() === "encrypt"} on={fEncrypt()} note="encrypted container (asks password)" />;
+        return <ToggleRow indent={indent} label="Encrypt" focused={field() === "encrypt"} compat={newCompat("encrypt")} innerWidth={formInnerWidth()} on={fEncrypt()} note="encrypted container (asks password)" />;
       case "rootProtection":
-        return <ToggleRow indent={indent} label="Root protect" focused={field() === "rootProtection"} on={fRootProtection()} note="FUSE upper; plaintext only in private tmpfs" />;
+        return <ToggleRow indent={indent} label="Root protect" focused={field() === "rootProtection"} compat={newCompat("rootProtection")} innerWidth={formInnerWidth()} on={fRootProtection()} note="FUSE upper; plaintext only in private tmpfs" />;
       case "preset":
         return (
           <ChoiceRow
             indent={indent}
             label="Preset"
             value={fPreset()}
-            focused={field() === "preset"}
+            focused={field() === "preset"} compat={newCompat("preset")} innerWidth={formInnerWidth()}
             note={truncate(PRESETS.find((p) => p.name === fPreset())?.description ?? "manual settings", 34)}
           />
         );
@@ -4235,15 +5269,15 @@ Esc clears the selection.
           </box>
         );
       case "network":
-        return <ToggleRow indent={indent} label="Network" focused={field() === "network"} on={fNet()} note="isolated netns when false" />;
+        return <ToggleRow indent={indent} label="Network" focused={field() === "network"} compat={newCompat("network")} innerWidth={formInnerWidth()} on={fNet()} note={fIsolationBackend() === "microvm" ? "QEMU user-net when on (isolated when off)" : "isolated netns when false"} />;
       case "netMode":
         return (
           <ChoiceRow
             indent={indent}
             label="Net mode"
             value={fNetMode()}
-            focused={field() === "netMode"}
-            note={fNetMode() === "managed" ? "netns + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
+            focused={field() === "netMode"} compat={newCompat("netMode")} innerWidth={formInnerWidth()}
+            note={fIsolationBackend() === "microvm" ? (fNetMode() === "host" ? "QEMU user-net (10.0.2.15)" : "no NIC") : fNetMode() === "managed" ? "netns + nftables" : fNetMode() === "host" ? "shared host netns" : "no network"}
           />
         );
       case "netBackend":
@@ -4252,64 +5286,64 @@ Esc clears the selection.
             indent={indent}
             label="Net backend"
             value={fNetBackend()}
-            focused={field() === "netBackend"}
+            focused={field() === "netBackend"} compat={newCompat("netBackend")} innerWidth={formInnerWidth()}
             note={fNetBackend() === "auto" ? "pasta → slirp4netns" : fNetBackend() === "veth" ? "privileged helper + bridge" : fNetBackend()}
           />
         );
       case "proxy":
-        return <FormTextRow indent={indent} label="Proxy" value={fProxy()} focused={field() === "proxy"} placeholder="socks5://127.0.0.1:9050" />;
+        return <FormTextRow indent={indent} label="Proxy" value={fProxy()} focused={field() === "proxy"} compat={newCompat("proxy")} innerWidth={formInnerWidth()} placeholder={fIsolationBackend() === "microvm" ? "socks5://10.0.2.2:9050 (reachable from guest)" : "socks5://127.0.0.1:9050"} />;
       case "proxyMode":
         return (
           <ChoiceRow
             indent={indent}
             label="Proxy mode"
             value={fProxyMode()}
-            focused={field() === "proxyMode"}
+            focused={field() === "proxyMode"} compat={newCompat("proxyMode")} innerWidth={formInnerWidth()}
             note={fProxyMode() === "transparent" || fProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
           />
         );
       case "wayland":
-        return <ToggleRow indent={indent} label="Wayland" focused={field() === "wayland"} on={fWayland()} note="wayland socket" />;
+        return <ToggleRow indent={indent} label="Wayland" focused={field() === "wayland"} compat={newCompat("wayland")} innerWidth={formInnerWidth()} on={fWayland()} note="wayland socket" />;
       case "x11":
-        return <ToggleRow indent={indent} label="X11" focused={field() === "x11"} on={fX11()} note="weakens isolation" />;
+        return <ToggleRow indent={indent} label="X11" focused={field() === "x11"} compat={newCompat("x11")} innerWidth={formInnerWidth()} on={fX11()} note="weakens isolation" />;
       case "audio":
-        return <ToggleRow indent={indent} label="Audio" focused={field() === "audio"} on={fAudio()} note="pipewire / pulse" />;
+        return <ToggleRow indent={indent} label="Audio" focused={field() === "audio"} compat={newCompat("audio")} innerWidth={formInnerWidth()} on={fAudio()} note="pipewire / pulse" />;
       case "gpu":
-        return <ToggleRow indent={indent} label="GPU" focused={field() === "gpu"} on={fGpu()} note="/dev/dri/renderD*" />;
+        return <ToggleRow indent={indent} label="GPU" focused={field() === "gpu"} compat={newCompat("gpu")} innerWidth={formInnerWidth()} on={fGpu()} note="/dev/dri/renderD*" />;
       case "dbus":
-        return <ToggleRow indent={indent} label="D-Bus" focused={field() === "dbus"} on={fDbus()} note="session bus socket" />;
+        return <ToggleRow indent={indent} label="D-Bus" focused={field() === "dbus"} compat={newCompat("dbus")} innerWidth={formInnerWidth()} on={fDbus()} note="session bus socket" />;
       case "protect":
         return (
           <ToggleRow
             indent={indent}
             label="Portal deny"
-            focused={field() === "protect"}
+            focused={field() === "protect"} compat={newCompat("protect")} innerWidth={formInnerWidth()}
             on={fProtect()}
             note="preset: nested · clip · pulse · dbus · X11 off"
           />
         );
       case "dbusFilter":
-        return <ToggleRow indent={indent} label="D-Bus filter" focused={field() === "dbusFilter"} on={fDbusFilter()} note="allow-list proxy; blocks secrets" />;
+        return <ToggleRow indent={indent} label="D-Bus filter" focused={field() === "dbusFilter"} compat={newCompat("dbusFilter")} innerWidth={formInnerWidth()} on={fDbusFilter()} note="allow-list proxy; blocks secrets" />;
       case "nestedWayland":
-        return <ToggleRow indent={indent} label="Nested WL" focused={field() === "nestedWayland"} on={fNestedWayland()} note="private compositor; no screencopy/data-control" />;
+        return <ToggleRow indent={indent} label="Nested WL" focused={field() === "nestedWayland"} compat={newCompat("nestedWayland")} innerWidth={formInnerWidth()} on={fNestedWayland()} note="private compositor; no screencopy/data-control" />;
       case "clipboard":
         return (
           <ChoiceRow
             indent={indent}
             label="Clipboard"
             value={fClipboard()}
-            focused={field() === "clipboard"}
+            focused={field() === "clipboard"} compat={newCompat("clipboard")} innerWidth={formInnerWidth()}
             note={fClipboard() === "host" ? "shared with host" : fClipboard() === "private" ? "in-sandbox only" : "disabled"}
           />
         );
       case "pulseOnly":
-        return <ToggleRow indent={indent} label="Pulse only" focused={field() === "pulseOnly"} on={fPulseOnly()} note="no PipeWire (PulseAudio only)" />;
+        return <ToggleRow indent={indent} label="Pulse only" focused={field() === "pulseOnly"} compat={newCompat("pulseOnly")} innerWidth={formInnerWidth()} on={fPulseOnly()} note="no PipeWire (PulseAudio only)" />;
       case "security":
         return (
           <ToggleRow
             indent={indent}
             label="Strict"
-            focused={field() === "security"}
+            focused={field() === "security"} compat={newCompat("security")} innerWidth={formInnerWidth()}
             on={fStrict()}
             onText="strict"
             offText="compat"
@@ -4317,183 +5351,211 @@ Esc clears the selection.
           />
         );
       case "seccomp":
-        return <ToggleRow indent={indent} label="Seccomp" focused={field() === "seccomp"} on={fSeccomp()} note="syscall filter" />;
+        return <ToggleRow indent={indent} label="Seccomp" focused={field() === "seccomp"} compat={newCompat("seccomp")} innerWidth={formInnerWidth()} on={fSeccomp()} note="syscall filter" />;
       case "confidential":
-        return <ToggleRow indent={indent} label="Confidential" focused={field() === "confidential"} on={fConfidential()} note="dumpable=0 + private supervisor (same-UID host)" />;
+        return <ToggleRow indent={indent} label="Confidential" focused={field() === "confidential"} compat={newCompat("confidential")} innerWidth={formInnerWidth()} on={fConfidential()} note="dumpable=0 + private supervisor (same-UID host)" />;
       case "seccompMode":
         return (
           <ChoiceRow
             indent={indent}
             label="Seccomp mode"
             value={fSeccompMode()}
-            focused={field() === "seccompMode"}
+            focused={field() === "seccompMode"} compat={newCompat("seccompMode")} innerWidth={formInnerWidth()}
             note={fSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
           />
         );
       case "landlock":
-        return <ToggleRow indent={indent} label="Landlock" focused={field() === "landlock"} on={fLandlock()} note="deny ~/.ssh, ~/.gnupg, keyrings" />;
+        return <ToggleRow indent={indent} label="Landlock" focused={field() === "landlock"} compat={newCompat("landlock")} innerWidth={formInnerWidth()} on={fLandlock()} note="deny ~/.ssh, ~/.gnupg, keyrings" />;
       case "maskSecrets":
-        return <ToggleRow indent={indent} label="Mask secrets" focused={field() === "maskSecrets"} on={fMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
+        return <ToggleRow indent={indent} label="Mask secrets" focused={field() === "maskSecrets"} compat={newCompat("maskSecrets")} innerWidth={formInnerWidth()} on={fMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
       case "antiFingerprint":
-        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={field() === "antiFingerprint"} on={fAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
+        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={field() === "antiFingerprint"} compat={newCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={fAntiFingerprint()} note={fIsolationBackend() === "microvm" ? "machine-id гостя (детерминирован)" : "machine-id · passwd · MAC/IP"} />;
+      case "spoofEnabled":
+        return <ToggleRow indent={indent} label="Spoofing" focused={field() === "spoofEnabled"} compat={newCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={fSpoofEnabled()} note={fIsolationBackend() === "microvm" ? "microVM: anti-VM disk serial + MAC из seed" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
+      case "spoofProfile":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Profile"
+            value={fSpoofProfile()}
+            focused={field() === "spoofProfile"} compat={newCompat("spoofProfile")} innerWidth={formInnerWidth()}
+            note={fSpoofProfile() === "generic-laptop" ? "laptop + battery" : "desktop, no battery"}
+          />
+        );
+      case "spoofConsistency":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Consistency"
+            value={fSpoofConsistency()}
+            focused={field() === "spoofConsistency"} compat={newCompat("spoofConsistency")} innerWidth={formInnerWidth()}
+            note={fSpoofConsistency() === "strict" ? "fail on unsupported combos" : "skip unavailable groups"}
+          />
+        );
+      case "spoofGroups":
+        return <FormTextRow indent={indent} label="Groups" value={fSpoofGroups()} focused={field() === "spoofGroups"} compat={newCompat("spoofGroups")} innerWidth={formInnerWidth()} placeholder={SPOOF_ALL_GROUPS} />;
+      case "spoofSeed":
+        return <FormTextRow indent={indent} label="Seed" value={fSpoofSeed()} focused={field() === "spoofSeed"} compat={newCompat("spoofSeed")} innerWidth={formInnerWidth()} placeholder="auto (empty = random on create)" />;
+      case "spoofJson":
+        return <FormTextRow indent={indent} label="Overrides" value={fSpoofJson()} focused={field() === "spoofJson"} compat={newCompat("spoofJson")} innerWidth={formInnerWidth()} placeholder='{"cpu":{"brand":"..."},"tcp":{"profile":"windows"}}' />;
       case "triggerInit":
-        return <FormTextRow indent={indent} label="Init cmd" value={fTrigInit()} focused={field() === "triggerInit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Init cmd" value={fTrigInit()} focused={field() === "triggerInit"} compat={newCompat("triggerInit")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerStart":
-        return <FormTextRow indent={indent} label="Start cmd" value={fTrigStart()} focused={field() === "triggerStart"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Start cmd" value={fTrigStart()} focused={field() === "triggerStart"} compat={newCompat("triggerStart")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerStop":
-        return <FormTextRow indent={indent} label="Stop cmd" value={fTrigStop()} focused={field() === "triggerStop"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Stop cmd" value={fTrigStop()} focused={field() === "triggerStop"} compat={newCompat("triggerStop")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerExit":
-        return <FormTextRow indent={indent} label="Exit cmd" value={fTrigExit()} focused={field() === "triggerExit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Exit cmd" value={fTrigExit()} focused={field() === "triggerExit"} compat={newCompat("triggerExit")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerRecovery":
-        return <FormTextRow indent={indent} label="Recovery" value={fTrigRecovery()} focused={field() === "triggerRecovery"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Recovery" value={fTrigRecovery()} focused={field() === "triggerRecovery"} compat={newCompat("triggerRecovery")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "programForce":
-        return <FormTextRow indent={indent} label="Force cmds" value={fProgramForce()} focused={field() === "programForce"} placeholder="firefox ;; code (patterns)" />;
+        return <FormTextRow indent={indent} label="Force cmds" value={fProgramForce()} focused={field() === "programForce"} compat={newCompat("programForce")} innerWidth={formInnerWidth()} placeholder="firefox ;; code (patterns)" />;
       case "programStart":
-        return <FormTextRow indent={indent} label="Start cmds" value={fProgramStart()} focused={field() === "programStart"} placeholder="firefox ;; xterm (in box)" />;
+        return <FormTextRow indent={indent} label="Start cmds" value={fProgramStart()} focused={field() === "programStart"} compat={newCompat("programStart")} innerWidth={formInnerWidth()} placeholder="firefox ;; xterm (in box)" />;
       case "cmdlineRules":
-        return <FormTextRow indent={indent} label="Cmdline rules" value={fCmdlineRules()} focused={field() === "cmdlineRules"} placeholder="exe=echo;action=add;args=--x (one per line)" />;
+        return <FormTextRow indent={indent} label="Cmdline rules" value={fCmdlineRules()} focused={field() === "cmdlineRules"} compat={newCompat("cmdlineRules")} innerWidth={formInnerWidth()} placeholder="exe=echo;action=add;args=--x (one per line)" />;
       case "privileged":
-        return <ToggleRow indent={indent} label="Enabled" focused={field() === "privileged"} on={fPrivileged()} note="helper relays for ports <1024 / privileged mode" />;
+        return <ToggleRow indent={indent} label="Enabled" focused={field() === "privileged"} compat={newCompat("privileged")} innerWidth={formInnerWidth()} on={fPrivileged()} note="helper relays for ports <1024 / privileged mode" />;
       case "privUid":
-        return <FormTextRow indent={indent} label="UID" value={fPrivUid()} focused={field() === "privUid"} placeholder="default (in-sandbox uid)" />;
+        return <FormTextRow indent={indent} label="UID" value={fPrivUid()} focused={field() === "privUid"} compat={newCompat("privUid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox uid)" />;
       case "privGid":
-        return <FormTextRow indent={indent} label="GID" value={fPrivGid()} focused={field() === "privGid"} placeholder="default (in-sandbox gid)" />;
+        return <FormTextRow indent={indent} label="GID" value={fPrivGid()} focused={field() === "privGid"} compat={newCompat("privGid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox gid)" />;
       case "isolationBackend":
         return (
           <ChoiceRow
             indent={indent}
-            label="Backend"
-            value={fIsolationBackend()}
-            focused={field() === "isolationBackend"}
-            note={fIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel" : "namespaces (shared host kernel)"}
+            label="Mode"
+            value={isolationBackendLabel(fIsolationBackend())}
+            focused={field() === "isolationBackend"} compat={newCompat("isolationBackend")} innerWidth={formInnerWidth()}
+            note={fIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel · только VM-совместимые настройки" : "namespace + seccomp: полный набор настроек"}
           />
         );
       case "vmCpus":
-        return <FormTextRow indent={indent} label="vCPUs" value={fVmCpus()} focused={field() === "vmCpus"} placeholder="2" />;
+        return <FormTextRow indent={indent} label="vCPUs" value={fVmCpus()} focused={field() === "vmCpus"} compat={newCompat("vmCpus")} innerWidth={formInnerWidth()} placeholder="2" />;
       case "vmMemory":
-        return <FormTextRow indent={indent} label="Memory MB" value={fVmMemory()} focused={field() === "vmMemory"} placeholder="1024" />;
+        return <FormTextRow indent={indent} label="Memory MB" value={fVmMemory()} focused={field() === "vmMemory"} compat={newCompat("vmMemory")} innerWidth={formInnerWidth()} placeholder="1024" />;
       case "vmDisk":
-        return <FormTextRow indent={indent} label="Disk MB" value={fVmDisk()} focused={field() === "vmDisk"} placeholder="2048" />;
+        return <FormTextRow indent={indent} label="Disk MB" value={fVmDisk()} focused={field() === "vmDisk"} compat={newCompat("vmDisk")} innerWidth={formInnerWidth()} placeholder="2048" note="only overlay · размер фиксируется при создании root.img" />;
       case "vmKernel":
-        return <FormTextRow indent={indent} label="Kernel" value={fVmKernel()} focused={field() === "vmKernel"} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
+        return <FormTextRow indent={indent} label="Kernel" value={fVmKernel()} focused={field() === "vmKernel"} compat={newCompat("vmKernel")} innerWidth={formInnerWidth()} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
       case "audit":
-        return <ToggleRow indent={indent} label="Audit" focused={field() === "audit"} on={fAudit()} note="write-only LD_PRELOAD shim" />;
+        return <ToggleRow indent={indent} label="Audit" focused={field() === "audit"} compat={newCompat("audit")} innerWidth={formInnerWidth()} on={fAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
-        return <ToggleRow indent={indent} label="Trace" focused={field() === "trace"} on={fTrace()} note="reads/sockets/dns/exec → files & net" />;
+        return <ToggleRow indent={indent} label="Trace" focused={field() === "trace"} compat={newCompat("trace")} innerWidth={formInnerWidth()} on={fTrace()} note="reads/sockets/dns/exec → files & net" />;
       case "hostname":
-        return <FormTextRow indent={indent} label="Hostname" value={fHostname()} focused={field() === "hostname"} placeholder="box name" />;
+        return <FormTextRow indent={indent} label="Hostname" value={fHostname()} focused={field() === "hostname"} compat={newCompat("hostname")} innerWidth={formInnerWidth()} placeholder="box name" />;
       case "workingDir":
-        return <FormTextRow indent={indent} label="Work dir" value={fWorkingDir()} focused={field() === "workingDir"} placeholder="default ($HOME)" />;
+        return <FormTextRow indent={indent} label="Work dir" value={fWorkingDir()} focused={field() === "workingDir"} compat={newCompat("workingDir")} innerWidth={formInnerWidth()} placeholder="default ($HOME)" />;
       case "autoLock":
-        return <ToggleRow indent={indent} label="Auto-lock" focused={field() === "autoLock"} on={fAutoLock()} note="lock encrypted container on stop/exit" />;
+        return <ToggleRow indent={indent} label="Auto-lock" focused={field() === "autoLock"} compat={newCompat("autoLock")} innerWidth={formInnerWidth()} on={fAutoLock()} note="lock encrypted container on stop/exit" />;
       case "encryptSnapshots":
-        return <ToggleRow indent={indent} label="Encrypt snaps" focused={field() === "encryptSnapshots"} on={fEncryptSnapshots()} note="encrypt snapshots by default" />;
+        return <ToggleRow indent={indent} label="Encrypt snaps" focused={field() === "encryptSnapshots"} compat={newCompat("encryptSnapshots")} innerWidth={formInnerWidth()} on={fEncryptSnapshots()} note="encrypt snapshots by default" />;
       case "dnsEnabled":
-        return <ToggleRow indent={indent} label="DNS enabled" focused={field() === "dnsEnabled"} on={fDnsEnabled()} note="per-box DNS resolver in managed netns" />;
+        return <ToggleRow indent={indent} label="DNS enabled" focused={field() === "dnsEnabled"} compat={newCompat("dnsEnabled")} innerWidth={formInnerWidth()} on={fDnsEnabled()} note="per-box DNS resolver in managed netns" />;
       case "dnsMode":
         return (
           <ChoiceRow
             indent={indent}
             label="DNS mode"
             value={fDnsMode()}
-            focused={field() === "dnsMode"}
+            focused={field() === "dnsMode"} compat={newCompat("dnsMode")} innerWidth={formInnerWidth()}
             note={fDnsMode() === "any" ? "allow all (except deny)" : fDnsMode() === "allow" ? "allow-list only; deny wins" : "deny-list"}
           />
         );
       case "dnsAllow":
-        return <FormTextRow indent={indent} label="DNS allow" value={fDnsAllow()} focused={field() === "dnsAllow"} placeholder="example.com, *.example.org" />;
+        return <FormTextRow indent={indent} label="DNS allow" value={fDnsAllow()} focused={field() === "dnsAllow"} compat={newCompat("dnsAllow")} innerWidth={formInnerWidth()} placeholder="example.com, *.example.org" />;
       case "dnsDeny":
-        return <FormTextRow indent={indent} label="DNS deny" value={fDnsDeny()} focused={field() === "dnsDeny"} placeholder="ads.example.com, *.tracker.net" />;
+        return <FormTextRow indent={indent} label="DNS deny" value={fDnsDeny()} focused={field() === "dnsDeny"} compat={newCompat("dnsDeny")} innerWidth={formInnerWidth()} placeholder="ads.example.com, *.tracker.net" />;
       case "dnsServers":
-        return <FormTextRow indent={indent} label="DNS servers" value={fDnsServers()} focused={field() === "dnsServers"} placeholder="1.1.1.1, 9.9.9.9" />;
+        return <FormTextRow indent={indent} label="DNS servers" value={fDnsServers()} focused={field() === "dnsServers"} compat={newCompat("dnsServers")} innerWidth={formInnerWidth()} placeholder="1.1.1.1, 9.9.9.9" />;
       case "rules":
-        return <FormTextRow indent={indent} label="Rules" value={fRules()} focused={field() === "rules"} placeholder="allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8" />;
+        return <FormTextRow indent={indent} label="Rules" value={fRules()} focused={field() === "rules"} compat={newCompat("rules")} innerWidth={formInnerWidth()} placeholder="allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8" />;
       case "ports":
-        return <FormTextRow indent={indent} label="Ports" value={fPorts()} focused={field() === "ports"} placeholder="8080:80, 5353:53/udp" />;
+        return <FormTextRow indent={indent} label="Ports" value={fPorts()} focused={field() === "ports"} compat={newCompat("ports")} innerWidth={formInnerWidth()} placeholder="8080:80, 5353:53/udp" />;
       case "staticIp":
-        return <FormTextRow indent={indent} label="Static IP" value={fStaticIp()} focused={field() === "staticIp"} placeholder="10.0.2.55/24" />;
+        return <FormTextRow indent={indent} label="Static IP" value={fStaticIp()} focused={field() === "staticIp"} compat={newCompat("staticIp")} innerWidth={formInnerWidth()} placeholder="10.0.2.55/24" />;
       case "staticMac":
-        return <FormTextRow indent={indent} label="Static MAC" value={fStaticMac()} focused={field() === "staticMac"} placeholder="02:42:0a:00:02:37" />;
+        return <FormTextRow indent={indent} label="Static MAC" value={fStaticMac()} focused={field() === "staticMac"} compat={newCompat("staticMac")} innerWidth={formInnerWidth()} placeholder="02:42:0a:00:02:37" />;
       case "incoming":
         return (
           <ChoiceRow
             indent={indent}
             label="Incoming"
             value={fIncoming()}
-            focused={field() === "incoming"}
+            focused={field() === "incoming"} compat={newCompat("incoming")} innerWidth={formInnerWidth()}
             note={fIncoming() === "deny" ? "deny except published ports" : "allow all incoming"}
           />
         );
       case "dbusAllow":
-        return <FormTextRow indent={indent} label="D-Bus allow" value={fDbusAllow()} focused={field() === "dbusAllow"} placeholder="org.example.App, org.freedesktop.portal.*" />;
+        return <FormTextRow indent={indent} label="D-Bus allow" value={fDbusAllow()} focused={field() === "dbusAllow"} compat={newCompat("dbusAllow")} innerWidth={formInnerWidth()} placeholder="org.example.App, org.freedesktop.portal.*" />;
       case "dbusDeny":
-        return <FormTextRow indent={indent} label="D-Bus deny" value={fDbusDeny()} focused={field() === "dbusDeny"} placeholder="org.example.Bad" />;
+        return <FormTextRow indent={indent} label="D-Bus deny" value={fDbusDeny()} focused={field() === "dbusDeny"} compat={newCompat("dbusDeny")} innerWidth={formInnerWidth()} placeholder="org.example.Bad" />;
       case "dropCaps":
-        return <ToggleRow indent={indent} label="Drop caps" focused={field() === "dropCaps"} on={fDropCaps()} note="cap-drop ALL; off weakens isolation" />;
+        return <ToggleRow indent={indent} label="Drop caps" focused={field() === "dropCaps"} compat={newCompat("dropCaps")} innerWidth={formInnerWidth()} on={fDropCaps()} note="cap-drop ALL; off weakens isolation" />;
       case "landlockMode":
         return (
           <ChoiceRow
             indent={indent}
             label="LL mode"
             value={fLandlockMode()}
-            focused={field() === "landlockMode"}
+            focused={field() === "landlockMode"} compat={newCompat("landlockMode")} innerWidth={formInnerWidth()}
             note={fLandlockMode() === "denylist" ? "allow all except deny paths" : "only allow paths allowed"}
           />
         );
       case "landlockAllow":
-        return <FormTextRow indent={indent} label="LL allow" value={fLandlockAllow()} focused={field() === "landlockAllow"} placeholder="/usr, /etc, ~/work" />;
+        return <FormTextRow indent={indent} label="LL allow" value={fLandlockAllow()} focused={field() === "landlockAllow"} compat={newCompat("landlockAllow")} innerWidth={formInnerWidth()} placeholder="/usr, /etc, ~/work" />;
       case "landlockDeny":
-        return <FormTextRow indent={indent} label="LL deny" value={fLandlockDeny()} focused={field() === "landlockDeny"} placeholder="~/.ssh, ~/.gnupg" />;
+        return <FormTextRow indent={indent} label="LL deny" value={fLandlockDeny()} focused={field() === "landlockDeny"} compat={newCompat("landlockDeny")} innerWidth={formInnerWidth()} placeholder="~/.ssh, ~/.gnupg" />;
       case "landlockAccess":
         return (
           <ChoiceRow
             indent={indent}
             label="LL access"
             value={fLandlockAccess()}
-            focused={field() === "landlockAccess"}
+            focused={field() === "landlockAccess"} compat={newCompat("landlockAccess")} innerWidth={formInnerWidth()}
             note="access level for allowlist paths"
           />
         );
       case "landlockNet":
-        return <ToggleRow indent={indent} label="LL net" focused={field() === "landlockNet"} on={fLandlockNet()} note="restrict TCP connect/bind ports" />;
+        return <ToggleRow indent={indent} label="LL net" focused={field() === "landlockNet"} compat={newCompat("landlockNet")} innerWidth={formInnerWidth()} on={fLandlockNet()} note="restrict TCP connect/bind ports" />;
       case "landlockConnectPorts":
-        return <FormTextRow indent={indent} label="Conn ports" value={fLandlockConnectPorts()} focused={field() === "landlockConnectPorts"} placeholder="443, 80" />;
+        return <FormTextRow indent={indent} label="Conn ports" value={fLandlockConnectPorts()} focused={field() === "landlockConnectPorts"} compat={newCompat("landlockConnectPorts")} innerWidth={formInnerWidth()} placeholder="443, 80" />;
       case "landlockBindPorts":
-        return <FormTextRow indent={indent} label="Bind ports" value={fLandlockBindPorts()} focused={field() === "landlockBindPorts"} placeholder="8080" />;
+        return <FormTextRow indent={indent} label="Bind ports" value={fLandlockBindPorts()} focused={field() === "landlockBindPorts"} compat={newCompat("landlockBindPorts")} innerWidth={formInnerWidth()} placeholder="8080" />;
       case "maskPaths":
-        return <FormTextRow indent={indent} label="Mask paths" value={fMaskPaths()} focused={field() === "maskPaths"} placeholder="~/.aws, ~/.kube" />;
+        return <FormTextRow indent={indent} label="Mask paths" value={fMaskPaths()} focused={field() === "maskPaths"} compat={newCompat("maskPaths")} innerWidth={formInnerWidth()} placeholder="~/.aws, ~/.kube" />;
       case "fpMachineId":
-        return <ToggleRow indent={indent} label="FP machine-id" focused={field() === "fpMachineId"} on={fFpMachineId()} note="spoof /etc/machine-id" />;
+        return <ToggleRow indent={indent} label="FP machine-id" focused={field() === "fpMachineId"} compat={newCompat("fpMachineId")} innerWidth={formInnerWidth()} on={fFpMachineId()} note="spoof /etc/machine-id" />;
       case "fpPasswd":
-        return <ToggleRow indent={indent} label="FP passwd" focused={field() === "fpPasswd"} on={fFpPasswd()} note="minimal /etc/passwd, /etc/group" />;
+        return <ToggleRow indent={indent} label="FP passwd" focused={field() === "fpPasswd"} compat={newCompat("fpPasswd")} innerWidth={formInnerWidth()} on={fFpPasswd()} note="minimal /etc/passwd, /etc/group" />;
       case "fpMac":
-        return <ToggleRow indent={indent} label="FP MAC" focused={field() === "fpMac"} on={fFpMac()} note="spoof MAC in managed netns" />;
+        return <ToggleRow indent={indent} label="FP MAC" focused={field() === "fpMac"} compat={newCompat("fpMac")} innerWidth={formInnerWidth()} on={fFpMac()} note="spoof MAC in managed netns" />;
       case "fpIp":
-        return <ToggleRow indent={indent} label="FP IP" focused={field() === "fpIp"} on={fFpIp()} note="spoof IP in managed netns" />;
+        return <ToggleRow indent={indent} label="FP IP" focused={field() === "fpIp"} compat={newCompat("fpIp")} innerWidth={formInnerWidth()} on={fFpIp()} note="spoof IP in managed netns" />;
       case "triggerTimeout":
-        return <FormTextRow indent={indent} label="Timeout ms" value={fTrigTimeout()} focused={field() === "triggerTimeout"} placeholder="10000" />;
+        return <FormTextRow indent={indent} label="Timeout ms" value={fTrigTimeout()} focused={field() === "triggerTimeout"} compat={newCompat("triggerTimeout")} innerWidth={formInnerWidth()} placeholder="10000" />;
       case "memory":
-        return <FormTextRow indent={indent} label="Memory MB" value={fMem()} focused={field() === "memory"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="Memory MB" value={fMem()} focused={field() === "memory"} compat={newCompat("memory")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "pids":
-        return <FormTextRow indent={indent} label="PIDs max" value={fPids()} focused={field() === "pids"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="PIDs max" value={fPids()} focused={field() === "pids"} compat={newCompat("pids")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "cpu":
-        return <FormTextRow indent={indent} label="CPU %" value={fCpu()} focused={field() === "cpu"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="CPU %" value={fCpu()} focused={field() === "cpu"} compat={newCompat("cpu")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "processMemory":
-        return <FormTextRow indent={indent} label="Proc mem MB" value={fProcessMem()} focused={field() === "processMemory"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="Proc mem MB" value={fProcessMem()} focused={field() === "processMemory"} compat={newCompat("processMemory")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "memoryHigh":
-        return <FormTextRow indent={indent} label="Mem high MB" value={fMemoryHigh()} focused={field() === "memoryHigh"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="Mem high MB" value={fMemoryHigh()} focused={field() === "memoryHigh"} compat={newCompat("memoryHigh")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "swapMax":
-        return <FormTextRow indent={indent} label="Swap max MB" value={fSwapMax()} focused={field() === "swapMax"} placeholder="0 = no swap" />;
+        return <FormTextRow indent={indent} label="Swap max MB" value={fSwapMax()} focused={field() === "swapMax"} compat={newCompat("swapMax")} innerWidth={formInnerWidth()} placeholder="0 = no swap" />;
       case "cpuWeight":
-        return <FormTextRow indent={indent} label="CPU weight" value={fCpuWeight()} focused={field() === "cpuWeight"} placeholder="1..10000" />;
+        return <FormTextRow indent={indent} label="CPU weight" value={fCpuWeight()} focused={field() === "cpuWeight"} compat={newCompat("cpuWeight")} innerWidth={formInnerWidth()} placeholder="1..10000" />;
       case "ioWeight":
-        return <FormTextRow indent={indent} label="IO weight" value={fIoWeight()} focused={field() === "ioWeight"} placeholder="1..10000" />;
+        return <FormTextRow indent={indent} label="IO weight" value={fIoWeight()} focused={field() === "ioWeight"} compat={newCompat("ioWeight")} innerWidth={formInnerWidth()} placeholder="1..10000" />;
       case "ioMax":
-        return <FormTextRow indent={indent} label="IO max" value={fIoMax()} focused={field() === "ioMax"} placeholder="8:0 rbps=1048576 wbps=524288" />;
+        return <FormTextRow indent={indent} label="IO max" value={fIoMax()} focused={field() === "ioMax"} compat={newCompat("ioMax")} innerWidth={formInnerWidth()} placeholder="8:0 rbps=1048576 wbps=524288" />;
       case "cpusetCpus":
-        return <FormTextRow indent={indent} label="CPUs" value={fCpusetCpus()} focused={field() === "cpusetCpus"} placeholder="0-3" />;
+        return <FormTextRow indent={indent} label="CPUs" value={fCpusetCpus()} focused={field() === "cpusetCpus"} compat={newCompat("cpusetCpus")} innerWidth={formInnerWidth()} placeholder="0-3" />;
       case "cpusetMems":
-        return <FormTextRow indent={indent} label="Mems" value={fCpusetMems()} focused={field() === "cpusetMems"} placeholder="0" />;
+        return <FormTextRow indent={indent} label="Mems" value={fCpusetMems()} focused={field() === "cpusetMems"} compat={newCompat("cpusetMems")} innerWidth={formInnerWidth()} placeholder="0" />;
       default:
         return null;
     }
@@ -4513,32 +5575,36 @@ Esc clears the selection.
         />
       );
     }
+    {
+      const spSpec = spoofSpecById(String(row.id));
+      if (spSpec) return renderSpoofRow(spSpec, indent, true);
+    }
     switch (row.id) {
       case "description":
-        return <FormTextRow indent={indent} label="Description" value={eDesc()} focused={eField() === "description"} placeholder="optional" />;
+        return <FormTextRow indent={indent} label="Description" value={eDesc()} focused={eField() === "description"} compat={editCompat("description")} innerWidth={formInnerWidth()} placeholder="optional" />;
       case "command":
-        return <FormTextRow indent={indent} label="Command" value={eCommand()} focused={eField() === "command"} placeholder="default command" />;
+        return <FormTextRow indent={indent} label="Command" value={eCommand()} focused={eField() === "command"} compat={editCompat("command")} innerWidth={formInnerWidth()} placeholder="default command" />;
       case "hostname":
-        return <FormTextRow indent={indent} label="Hostname" value={eHostname()} focused={eField() === "hostname"} placeholder="box name" />;
+        return <FormTextRow indent={indent} label="Hostname" value={eHostname()} focused={eField() === "hostname"} compat={editCompat("hostname")} innerWidth={formInnerWidth()} placeholder="box name" />;
       case "dataDir":
         return (
           <FormTextRow
             indent={indent}
             label="Data dir"
             value={eDataDir()}
-            focused={eField() === "dataDir"}
+            focused={eField() === "dataDir"} compat={editCompat("dataDir")} innerWidth={formInnerWidth()}
             placeholder={selectedBox()?.paths.root ?? "default path"}
           />
         );
       case "ramDisk":
-        return <ToggleRow indent={indent} label="RAM disk" focused={eField() === "ramDisk"} on={eRamDisk()} note="tmpfs data path (/dev/shm)" />;
+        return <ToggleRow indent={indent} label="RAM disk" focused={eField() === "ramDisk"} compat={editCompat("ramDisk")} innerWidth={formInnerWidth()} on={eRamDisk()} note="tmpfs data path (/dev/shm)" />;
       case "preset":
         return (
           <ChoiceRow
             indent={indent}
             label="Preset"
             value={ePreset()}
-            focused={eField() === "preset"}
+            focused={eField() === "preset"} compat={editCompat("preset")} innerWidth={formInnerWidth()}
             note={truncate(PRESETS.find((p) => p.name === ePreset())?.description ?? "manual settings", 34)}
           />
         );
@@ -4553,15 +5619,15 @@ Esc clears the selection.
           </box>
         );
       case "network":
-        return <ToggleRow indent={indent} label="Network" focused={eField() === "network"} on={eNet()} note="isolated netns when false" />;
+        return <ToggleRow indent={indent} label="Network" focused={eField() === "network"} compat={editCompat("network")} innerWidth={formInnerWidth()} on={eNet()} note={eIsolationBackend() === "microvm" ? "QEMU user-net when on (isolated when off)" : "isolated netns when false"} />;
       case "netMode":
         return (
           <ChoiceRow
             indent={indent}
             label="Net mode"
             value={eNetMode()}
-            focused={eField() === "netMode"}
-            note={eNetMode() === "managed" ? "netns + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
+            focused={eField() === "netMode"} compat={editCompat("netMode")} innerWidth={formInnerWidth()}
+            note={eIsolationBackend() === "microvm" ? (eNetMode() === "host" ? "QEMU user-net (10.0.2.15)" : "no NIC") : eNetMode() === "managed" ? "netns + nftables" : eNetMode() === "host" ? "shared host netns" : "no network"}
           />
         );
       case "netBackend":
@@ -4570,64 +5636,64 @@ Esc clears the selection.
             indent={indent}
             label="Net backend"
             value={eNetBackend()}
-            focused={eField() === "netBackend"}
+            focused={eField() === "netBackend"} compat={editCompat("netBackend")} innerWidth={formInnerWidth()}
             note={eNetBackend() === "auto" ? "pasta → slirp4netns" : eNetBackend() === "veth" ? "privileged helper + bridge" : eNetBackend()}
           />
         );
       case "proxy":
-        return <FormTextRow indent={indent} label="Proxy" value={eProxy()} focused={eField() === "proxy"} placeholder="socks5://127.0.0.1:9050" />;
+        return <FormTextRow indent={indent} label="Proxy" value={eProxy()} focused={eField() === "proxy"} compat={editCompat("proxy")} innerWidth={formInnerWidth()} placeholder={eIsolationBackend() === "microvm" ? "socks5://10.0.2.2:9050 (reachable from guest)" : "socks5://127.0.0.1:9050"} />;
       case "proxyMode":
         return (
           <ChoiceRow
             indent={indent}
             label="Proxy mode"
             value={eProxyMode()}
-            focused={eField() === "proxyMode"}
+            focused={eField() === "proxyMode"} compat={editCompat("proxyMode")} innerWidth={formInnerWidth()}
             note={eProxyMode() === "transparent" || eProxyMode() === "both" ? "redirects TCP/UDP (managed)" : "env vars only"}
           />
         );
       case "wayland":
-        return <ToggleRow indent={indent} label="Wayland" focused={eField() === "wayland"} on={eWayland()} note="wayland socket" />;
+        return <ToggleRow indent={indent} label="Wayland" focused={eField() === "wayland"} compat={editCompat("wayland")} innerWidth={formInnerWidth()} on={eWayland()} note="wayland socket" />;
       case "x11":
-        return <ToggleRow indent={indent} label="X11" focused={eField() === "x11"} on={eX11()} note="weakens isolation" />;
+        return <ToggleRow indent={indent} label="X11" focused={eField() === "x11"} compat={editCompat("x11")} innerWidth={formInnerWidth()} on={eX11()} note="weakens isolation" />;
       case "audio":
-        return <ToggleRow indent={indent} label="Audio" focused={eField() === "audio"} on={eAudio()} note="pipewire / pulse" />;
+        return <ToggleRow indent={indent} label="Audio" focused={eField() === "audio"} compat={editCompat("audio")} innerWidth={formInnerWidth()} on={eAudio()} note="pipewire / pulse" />;
       case "gpu":
-        return <ToggleRow indent={indent} label="GPU" focused={eField() === "gpu"} on={eGpu()} note="/dev/dri/renderD*" />;
+        return <ToggleRow indent={indent} label="GPU" focused={eField() === "gpu"} compat={editCompat("gpu")} innerWidth={formInnerWidth()} on={eGpu()} note="/dev/dri/renderD*" />;
       case "dbus":
-        return <ToggleRow indent={indent} label="D-Bus" focused={eField() === "dbus"} on={eDbus()} note="session bus socket" />;
+        return <ToggleRow indent={indent} label="D-Bus" focused={eField() === "dbus"} compat={editCompat("dbus")} innerWidth={formInnerWidth()} on={eDbus()} note="session bus socket" />;
       case "protect":
         return (
           <ToggleRow
             indent={indent}
             label="Portal deny"
-            focused={eField() === "protect"}
+            focused={eField() === "protect"} compat={editCompat("protect")} innerWidth={formInnerWidth()}
             on={eProtect()}
             note="preset: nested · clip · pulse · dbus · X11 off"
           />
         );
       case "dbusFilter":
-        return <ToggleRow indent={indent} label="D-Bus filter" focused={eField() === "dbusFilter"} on={eDbusFilter()} note="allow-list proxy; blocks secrets" />;
+        return <ToggleRow indent={indent} label="D-Bus filter" focused={eField() === "dbusFilter"} compat={editCompat("dbusFilter")} innerWidth={formInnerWidth()} on={eDbusFilter()} note="allow-list proxy; blocks secrets" />;
       case "nestedWayland":
-        return <ToggleRow indent={indent} label="Nested WL" focused={eField() === "nestedWayland"} on={eNestedWayland()} note="private compositor; no screencopy/data-control" />;
+        return <ToggleRow indent={indent} label="Nested WL" focused={eField() === "nestedWayland"} compat={editCompat("nestedWayland")} innerWidth={formInnerWidth()} on={eNestedWayland()} note="private compositor; no screencopy/data-control" />;
       case "clipboard":
         return (
           <ChoiceRow
             indent={indent}
             label="Clipboard"
             value={eClipboard()}
-            focused={eField() === "clipboard"}
+            focused={eField() === "clipboard"} compat={editCompat("clipboard")} innerWidth={formInnerWidth()}
             note={eClipboard() === "host" ? "shared with host" : eClipboard() === "private" ? "in-sandbox only" : "disabled"}
           />
         );
       case "pulseOnly":
-        return <ToggleRow indent={indent} label="Pulse only" focused={eField() === "pulseOnly"} on={ePulseOnly()} note="no PipeWire (PulseAudio only)" />;
+        return <ToggleRow indent={indent} label="Pulse only" focused={eField() === "pulseOnly"} compat={editCompat("pulseOnly")} innerWidth={formInnerWidth()} on={ePulseOnly()} note="no PipeWire (PulseAudio only)" />;
       case "security":
         return (
           <ToggleRow
             indent={indent}
             label="Strict"
-            focused={eField() === "security"}
+            focused={eField() === "security"} compat={editCompat("security")} innerWidth={formInnerWidth()}
             on={eStrict()}
             onText="strict"
             offText="compat"
@@ -4635,185 +5701,213 @@ Esc clears the selection.
           />
         );
       case "seccomp":
-        return <ToggleRow indent={indent} label="Seccomp" focused={eField() === "seccomp"} on={eSeccomp()} note="syscall filter" />;
+        return <ToggleRow indent={indent} label="Seccomp" focused={eField() === "seccomp"} compat={editCompat("seccomp")} innerWidth={formInnerWidth()} on={eSeccomp()} note="syscall filter" />;
       case "confidential":
-        return <ToggleRow indent={indent} label="Confidential" focused={eField() === "confidential"} on={eConfidential()} note="dumpable=0 + private supervisor (same-UID host)" />;
+        return <ToggleRow indent={indent} label="Confidential" focused={eField() === "confidential"} compat={editCompat("confidential")} innerWidth={formInnerWidth()} on={eConfidential()} note="dumpable=0 + private supervisor (same-UID host)" />;
       case "seccompMode":
         return (
           <ChoiceRow
             indent={indent}
             label="Seccomp mode"
             value={eSeccompMode()}
-            focused={eField() === "seccompMode"}
+            focused={eField() === "seccompMode"} compat={editCompat("seccompMode")} innerWidth={formInnerWidth()}
             note={eSeccompMode() === "allowlist" ? "allow-list only (untrusted)" : "deny-list (compat)"}
           />
         );
       case "landlock":
-        return <ToggleRow indent={indent} label="Landlock" focused={eField() === "landlock"} on={eLandlock()} note="deny ~/.ssh, ~/.gnupg, keyrings" />;
+        return <ToggleRow indent={indent} label="Landlock" focused={eField() === "landlock"} compat={editCompat("landlock")} innerWidth={formInnerWidth()} on={eLandlock()} note="deny ~/.ssh, ~/.gnupg, keyrings" />;
       case "maskSecrets":
-        return <ToggleRow indent={indent} label="Mask secrets" focused={eField() === "maskSecrets"} on={eMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
+        return <ToggleRow indent={indent} label="Mask secrets" focused={eField() === "maskSecrets"} compat={editCompat("maskSecrets")} innerWidth={formInnerWidth()} on={eMaskSecrets()} note="~/.ssh · ~/.gnupg · keyrings" />;
       case "antiFingerprint":
-        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={eField() === "antiFingerprint"} on={eAntiFingerprint()} note="machine-id · passwd · MAC/IP" />;
+        return <ToggleRow indent={indent} label="Anti-fingerprint" focused={eField() === "antiFingerprint"} compat={editCompat("antiFingerprint")} innerWidth={formInnerWidth()} on={eAntiFingerprint()} note={eIsolationBackend() === "microvm" ? "machine-id гостя (детерминирован)" : "machine-id · passwd · MAC/IP"} />;
+      case "spoofEnabled":
+        return <ToggleRow indent={indent} label="Spoofing" focused={eField() === "spoofEnabled"} compat={editCompat("spoofEnabled")} innerWidth={formInnerWidth()} on={eSpoofEnabled()} note={eIsolationBackend() === "microvm" ? "microVM: anti-VM disk serial + MAC из seed" : "virtual hardware profile (sysfs/procfs/DMI/CPUID/TCP)"} />;
+      case "spoofProfile":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Profile"
+            value={eSpoofProfile()}
+            focused={eField() === "spoofProfile"} compat={editCompat("spoofProfile")} innerWidth={formInnerWidth()}
+            note={eSpoofProfile() === "generic-laptop" ? "laptop + battery" : "desktop, no battery"}
+          />
+        );
+      case "spoofConsistency":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Consistency"
+            value={eSpoofConsistency()}
+            focused={eField() === "spoofConsistency"} compat={editCompat("spoofConsistency")} innerWidth={formInnerWidth()}
+            note={eSpoofConsistency() === "strict" ? "fail on unsupported combos" : "skip unavailable groups"}
+          />
+        );
+      case "spoofGroups":
+        return <FormTextRow indent={indent} label="Groups" value={eSpoofGroups()} focused={eField() === "spoofGroups"} compat={editCompat("spoofGroups")} innerWidth={formInnerWidth()} placeholder={SPOOF_ALL_GROUPS} />;
+      case "spoofSeed":
+        return <FormTextRow indent={indent} label="Seed" value={eSpoofSeed()} focused={eField() === "spoofSeed"} compat={editCompat("spoofSeed")} innerWidth={formInnerWidth()} placeholder="empty = reseed on save" />;
+      case "spoofJson":
+        return <FormTextRow indent={indent} label="Overrides" value={eSpoofJson()} focused={eField() === "spoofJson"} compat={editCompat("spoofJson")} innerWidth={formInnerWidth()} placeholder='{"cpu":{"brand":"..."},"tcp":{"profile":"windows"}}' />;
       case "triggerInit":
-        return <FormTextRow indent={indent} label="Init cmd" value={eTrigInit()} focused={eField() === "triggerInit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Init cmd" value={eTrigInit()} focused={eField() === "triggerInit"} compat={editCompat("triggerInit")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerStart":
-        return <FormTextRow indent={indent} label="Start cmd" value={eTrigStart()} focused={eField() === "triggerStart"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Start cmd" value={eTrigStart()} focused={eField() === "triggerStart"} compat={editCompat("triggerStart")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerStop":
-        return <FormTextRow indent={indent} label="Stop cmd" value={eTrigStop()} focused={eField() === "triggerStop"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Stop cmd" value={eTrigStop()} focused={eField() === "triggerStop"} compat={editCompat("triggerStop")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerExit":
-        return <FormTextRow indent={indent} label="Exit cmd" value={eTrigExit()} focused={eField() === "triggerExit"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Exit cmd" value={eTrigExit()} focused={eField() === "triggerExit"} compat={editCompat("triggerExit")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "triggerRecovery":
-        return <FormTextRow indent={indent} label="Recovery" value={eTrigRecovery()} focused={eField() === "triggerRecovery"} placeholder="host shell command (cmd1 ;; cmd2)" />;
+        return <FormTextRow indent={indent} label="Recovery" value={eTrigRecovery()} focused={eField() === "triggerRecovery"} compat={editCompat("triggerRecovery")} innerWidth={formInnerWidth()} placeholder="host shell command (cmd1 ;; cmd2)" />;
       case "programForce":
-        return <FormTextRow indent={indent} label="Force cmds" value={eProgramForce()} focused={eField() === "programForce"} placeholder="firefox ;; code (patterns)" />;
+        return <FormTextRow indent={indent} label="Force cmds" value={eProgramForce()} focused={eField() === "programForce"} compat={editCompat("programForce")} innerWidth={formInnerWidth()} placeholder="firefox ;; code (patterns)" />;
       case "programStart":
-        return <FormTextRow indent={indent} label="Start cmds" value={eProgramStart()} focused={eField() === "programStart"} placeholder="firefox ;; xterm (in box)" />;
+        return <FormTextRow indent={indent} label="Start cmds" value={eProgramStart()} focused={eField() === "programStart"} compat={editCompat("programStart")} innerWidth={formInnerWidth()} placeholder="firefox ;; xterm (in box)" />;
       case "cmdlineRules":
-        return <FormTextRow indent={indent} label="Cmdline rules" value={eCmdlineRules()} focused={eField() === "cmdlineRules"} placeholder="exe=echo;action=add;args=--x (one per line)" />;
+        return <FormTextRow indent={indent} label="Cmdline rules" value={eCmdlineRules()} focused={eField() === "cmdlineRules"} compat={editCompat("cmdlineRules")} innerWidth={formInnerWidth()} placeholder="exe=echo;action=add;args=--x (one per line)" />;
       case "privileged":
-        return <ToggleRow indent={indent} label="Enabled" focused={eField() === "privileged"} on={ePrivileged()} note="helper relays for ports <1024 / privileged mode" />;
+        return <ToggleRow indent={indent} label="Enabled" focused={eField() === "privileged"} compat={editCompat("privileged")} innerWidth={formInnerWidth()} on={ePrivileged()} note="helper relays for ports <1024 / privileged mode" />;
       case "privUid":
-        return <FormTextRow indent={indent} label="UID" value={ePrivUid()} focused={eField() === "privUid"} placeholder="default (in-sandbox uid)" />;
+        return <FormTextRow indent={indent} label="UID" value={ePrivUid()} focused={eField() === "privUid"} compat={editCompat("privUid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox uid)" />;
       case "privGid":
-        return <FormTextRow indent={indent} label="GID" value={ePrivGid()} focused={eField() === "privGid"} placeholder="default (in-sandbox gid)" />;
+        return <FormTextRow indent={indent} label="GID" value={ePrivGid()} focused={eField() === "privGid"} compat={editCompat("privGid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox gid)" />;
       case "isolationBackend":
         return (
           <ChoiceRow
             indent={indent}
-            label="Backend"
-            value={eIsolationBackend()}
-            focused={eField() === "isolationBackend"}
-            note={eIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel" : "namespaces (shared host kernel)"}
+            label="Mode"
+            value={isolationBackendLabel(eIsolationBackend())}
+            focused={eField() === "isolationBackend"} compat={editCompat("isolationBackend")} innerWidth={formInnerWidth()}
+            note={eIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel · только VM-совместимые настройки" : "namespace + seccomp: полный набор настроек"}
           />
         );
       case "vmCpus":
-        return <FormTextRow indent={indent} label="vCPUs" value={eVmCpus()} focused={eField() === "vmCpus"} placeholder="2" />;
+        return <FormTextRow indent={indent} label="vCPUs" value={eVmCpus()} focused={eField() === "vmCpus"} compat={editCompat("vmCpus")} innerWidth={formInnerWidth()} placeholder="2" />;
       case "vmMemory":
-        return <FormTextRow indent={indent} label="Memory MB" value={eVmMemory()} focused={eField() === "vmMemory"} placeholder="1024" />;
+        return <FormTextRow indent={indent} label="Memory MB" value={eVmMemory()} focused={eField() === "vmMemory"} compat={editCompat("vmMemory")} innerWidth={formInnerWidth()} placeholder="1024" />;
       case "vmDisk":
-        return <FormTextRow indent={indent} label="Disk MB" value={eVmDisk()} focused={eField() === "vmDisk"} placeholder="2048" />;
+        return <FormTextRow indent={indent} label="Disk MB" value={eVmDisk()} focused={eField() === "vmDisk"} compat={editCompat("vmDisk")} innerWidth={formInnerWidth()} placeholder="2048" note="only overlay · размер фиксируется при создании root.img" />;
       case "vmKernel":
-        return <FormTextRow indent={indent} label="Kernel" value={eVmKernel()} focused={eField() === "vmKernel"} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
+        return <FormTextRow indent={indent} label="Kernel" value={eVmKernel()} focused={eField() === "vmKernel"} compat={editCompat("vmKernel")} innerWidth={formInnerWidth()} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
       case "audit":
-        return <ToggleRow indent={indent} label="Audit" focused={eField() === "audit"} on={eAudit()} note="write-only LD_PRELOAD shim" />;
+        return <ToggleRow indent={indent} label="Audit" focused={eField() === "audit"} compat={editCompat("audit")} innerWidth={formInnerWidth()} on={eAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
-        return <ToggleRow indent={indent} label="Trace" focused={eField() === "trace"} on={eTrace()} note="reads/sockets/dns/exec → files & net" />;
+        return <ToggleRow indent={indent} label="Trace" focused={eField() === "trace"} compat={editCompat("trace")} innerWidth={formInnerWidth()} on={eTrace()} note="reads/sockets/dns/exec → files & net" />;
       case "memory":
-        return <FormTextRow indent={indent} label="Memory MB" value={eMem()} focused={eField() === "memory"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="Memory MB" value={eMem()} focused={eField() === "memory"} compat={editCompat("memory")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "pids":
-        return <FormTextRow indent={indent} label="PIDs max" value={ePids()} focused={eField() === "pids"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="PIDs max" value={ePids()} focused={eField() === "pids"} compat={editCompat("pids")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "cpu":
-        return <FormTextRow indent={indent} label="CPU %" value={eCpu()} focused={eField() === "cpu"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="CPU %" value={eCpu()} focused={eField() === "cpu"} compat={editCompat("cpu")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "workingDir":
-        return <FormTextRow indent={indent} label="Work dir" value={eWorkingDir()} focused={eField() === "workingDir"} placeholder="default ($HOME)" />;
+        return <FormTextRow indent={indent} label="Work dir" value={eWorkingDir()} focused={eField() === "workingDir"} compat={editCompat("workingDir")} innerWidth={formInnerWidth()} placeholder="default ($HOME)" />;
       case "encrypt":
-        return <ToggleRow indent={indent} label="Encrypt" focused={eField() === "encrypt"} on={eEncrypt()} note="encrypted container (asks password when enabling)" />;
+        return <ToggleRow indent={indent} label="Encrypt" focused={eField() === "encrypt"} compat={editCompat("encrypt")} innerWidth={formInnerWidth()} on={eEncrypt()} note="encrypted container (asks password when enabling)" />;
       case "autoLock":
-        return <ToggleRow indent={indent} label="Auto-lock" focused={eField() === "autoLock"} on={eAutoLock()} note="lock encrypted container on stop/exit" />;
+        return <ToggleRow indent={indent} label="Auto-lock" focused={eField() === "autoLock"} compat={editCompat("autoLock")} innerWidth={formInnerWidth()} on={eAutoLock()} note="lock encrypted container on stop/exit" />;
       case "encryptSnapshots":
-        return <ToggleRow indent={indent} label="Encrypt snaps" focused={eField() === "encryptSnapshots"} on={eEncryptSnapshots()} note="encrypt snapshots by default" />;
+        return <ToggleRow indent={indent} label="Encrypt snaps" focused={eField() === "encryptSnapshots"} compat={editCompat("encryptSnapshots")} innerWidth={formInnerWidth()} on={eEncryptSnapshots()} note="encrypt snapshots by default" />;
       case "rootProtection":
-        return <ToggleRow indent={indent} label="Root protect" focused={eField() === "rootProtection"} on={eRootProtection()} note="FUSE upper; plaintext only in private tmpfs (immutable after init)" />;
+        return <ToggleRow indent={indent} label="Root protect" focused={eField() === "rootProtection"} compat={editCompat("rootProtection")} innerWidth={formInnerWidth()} on={eRootProtection()} note="FUSE upper; plaintext only in private tmpfs (immutable after init)" />;
       case "dnsEnabled":
-        return <ToggleRow indent={indent} label="DNS enabled" focused={eField() === "dnsEnabled"} on={eDnsEnabled()} note="per-box DNS resolver in managed netns" />;
+        return <ToggleRow indent={indent} label="DNS enabled" focused={eField() === "dnsEnabled"} compat={editCompat("dnsEnabled")} innerWidth={formInnerWidth()} on={eDnsEnabled()} note="per-box DNS resolver in managed netns" />;
       case "dnsMode":
         return (
           <ChoiceRow
             indent={indent}
             label="DNS mode"
             value={eDnsMode()}
-            focused={eField() === "dnsMode"}
+            focused={eField() === "dnsMode"} compat={editCompat("dnsMode")} innerWidth={formInnerWidth()}
             note={eDnsMode() === "any" ? "allow all (except deny)" : eDnsMode() === "allow" ? "allow-list only; deny wins" : "deny-list"}
           />
         );
       case "dnsAllow":
-        return <FormTextRow indent={indent} label="DNS allow" value={eDnsAllow()} focused={eField() === "dnsAllow"} placeholder="example.com, *.example.org" />;
+        return <FormTextRow indent={indent} label="DNS allow" value={eDnsAllow()} focused={eField() === "dnsAllow"} compat={editCompat("dnsAllow")} innerWidth={formInnerWidth()} placeholder="example.com, *.example.org" />;
       case "dnsDeny":
-        return <FormTextRow indent={indent} label="DNS deny" value={eDnsDeny()} focused={eField() === "dnsDeny"} placeholder="ads.example.com, *.tracker.net" />;
+        return <FormTextRow indent={indent} label="DNS deny" value={eDnsDeny()} focused={eField() === "dnsDeny"} compat={editCompat("dnsDeny")} innerWidth={formInnerWidth()} placeholder="ads.example.com, *.tracker.net" />;
       case "dnsServers":
-        return <FormTextRow indent={indent} label="DNS servers" value={eDnsServers()} focused={eField() === "dnsServers"} placeholder="1.1.1.1, 9.9.9.9" />;
+        return <FormTextRow indent={indent} label="DNS servers" value={eDnsServers()} focused={eField() === "dnsServers"} compat={editCompat("dnsServers")} innerWidth={formInnerWidth()} placeholder="1.1.1.1, 9.9.9.9" />;
       case "rules":
-        return <FormTextRow indent={indent} label="Rules" value={eRules()} focused={eField() === "rules"} placeholder="allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8" />;
+        return <FormTextRow indent={indent} label="Rules" value={eRules()} focused={eField() === "rules"} compat={editCompat("rules")} innerWidth={formInnerWidth()} placeholder="allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8" />;
       case "ports":
-        return <FormTextRow indent={indent} label="Ports" value={ePorts()} focused={eField() === "ports"} placeholder="8080:80, 5353:53/udp" />;
+        return <FormTextRow indent={indent} label="Ports" value={ePorts()} focused={eField() === "ports"} compat={editCompat("ports")} innerWidth={formInnerWidth()} placeholder="8080:80, 5353:53/udp" />;
       case "staticIp":
-        return <FormTextRow indent={indent} label="Static IP" value={eStaticIp()} focused={eField() === "staticIp"} placeholder="10.0.2.55/24" />;
+        return <FormTextRow indent={indent} label="Static IP" value={eStaticIp()} focused={eField() === "staticIp"} compat={editCompat("staticIp")} innerWidth={formInnerWidth()} placeholder="10.0.2.55/24" />;
       case "staticMac":
-        return <FormTextRow indent={indent} label="Static MAC" value={eStaticMac()} focused={eField() === "staticMac"} placeholder="02:42:0a:00:02:37" />;
+        return <FormTextRow indent={indent} label="Static MAC" value={eStaticMac()} focused={eField() === "staticMac"} compat={editCompat("staticMac")} innerWidth={formInnerWidth()} placeholder="02:42:0a:00:02:37" />;
       case "incoming":
         return (
           <ChoiceRow
             indent={indent}
             label="Incoming"
             value={eIncoming()}
-            focused={eField() === "incoming"}
+            focused={eField() === "incoming"} compat={editCompat("incoming")} innerWidth={formInnerWidth()}
             note={eIncoming() === "deny" ? "deny except published ports" : "allow all incoming"}
           />
         );
       case "dbusAllow":
-        return <FormTextRow indent={indent} label="D-Bus allow" value={eDbusAllow()} focused={eField() === "dbusAllow"} placeholder="org.example.App, org.freedesktop.portal.*" />;
+        return <FormTextRow indent={indent} label="D-Bus allow" value={eDbusAllow()} focused={eField() === "dbusAllow"} compat={editCompat("dbusAllow")} innerWidth={formInnerWidth()} placeholder="org.example.App, org.freedesktop.portal.*" />;
       case "dbusDeny":
-        return <FormTextRow indent={indent} label="D-Bus deny" value={eDbusDeny()} focused={eField() === "dbusDeny"} placeholder="org.example.Bad" />;
+        return <FormTextRow indent={indent} label="D-Bus deny" value={eDbusDeny()} focused={eField() === "dbusDeny"} compat={editCompat("dbusDeny")} innerWidth={formInnerWidth()} placeholder="org.example.Bad" />;
       case "dropCaps":
-        return <ToggleRow indent={indent} label="Drop caps" focused={eField() === "dropCaps"} on={eDropCaps()} note="cap-drop ALL; off weakens isolation" />;
+        return <ToggleRow indent={indent} label="Drop caps" focused={eField() === "dropCaps"} compat={editCompat("dropCaps")} innerWidth={formInnerWidth()} on={eDropCaps()} note="cap-drop ALL; off weakens isolation" />;
       case "landlockMode":
         return (
           <ChoiceRow
             indent={indent}
             label="LL mode"
             value={eLandlockMode()}
-            focused={eField() === "landlockMode"}
+            focused={eField() === "landlockMode"} compat={editCompat("landlockMode")} innerWidth={formInnerWidth()}
             note={eLandlockMode() === "denylist" ? "allow all except deny paths" : "only allow paths allowed"}
           />
         );
       case "landlockAllow":
-        return <FormTextRow indent={indent} label="LL allow" value={eLandlockAllow()} focused={eField() === "landlockAllow"} placeholder="/usr, /etc, ~/work" />;
+        return <FormTextRow indent={indent} label="LL allow" value={eLandlockAllow()} focused={eField() === "landlockAllow"} compat={editCompat("landlockAllow")} innerWidth={formInnerWidth()} placeholder="/usr, /etc, ~/work" />;
       case "landlockDeny":
-        return <FormTextRow indent={indent} label="LL deny" value={eLandlockDeny()} focused={eField() === "landlockDeny"} placeholder="~/.ssh, ~/.gnupg" />;
+        return <FormTextRow indent={indent} label="LL deny" value={eLandlockDeny()} focused={eField() === "landlockDeny"} compat={editCompat("landlockDeny")} innerWidth={formInnerWidth()} placeholder="~/.ssh, ~/.gnupg" />;
       case "landlockAccess":
         return (
           <ChoiceRow
             indent={indent}
             label="LL access"
             value={eLandlockAccess()}
-            focused={eField() === "landlockAccess"}
+            focused={eField() === "landlockAccess"} compat={editCompat("landlockAccess")} innerWidth={formInnerWidth()}
             note="access level for allowlist paths"
           />
         );
       case "landlockNet":
-        return <ToggleRow indent={indent} label="LL net" focused={eField() === "landlockNet"} on={eLandlockNet()} note="restrict TCP connect/bind ports" />;
+        return <ToggleRow indent={indent} label="LL net" focused={eField() === "landlockNet"} compat={editCompat("landlockNet")} innerWidth={formInnerWidth()} on={eLandlockNet()} note="restrict TCP connect/bind ports" />;
       case "landlockConnectPorts":
-        return <FormTextRow indent={indent} label="Conn ports" value={eLandlockConnectPorts()} focused={eField() === "landlockConnectPorts"} placeholder="443, 80" />;
+        return <FormTextRow indent={indent} label="Conn ports" value={eLandlockConnectPorts()} focused={eField() === "landlockConnectPorts"} compat={editCompat("landlockConnectPorts")} innerWidth={formInnerWidth()} placeholder="443, 80" />;
       case "landlockBindPorts":
-        return <FormTextRow indent={indent} label="Bind ports" value={eLandlockBindPorts()} focused={eField() === "landlockBindPorts"} placeholder="8080" />;
+        return <FormTextRow indent={indent} label="Bind ports" value={eLandlockBindPorts()} focused={eField() === "landlockBindPorts"} compat={editCompat("landlockBindPorts")} innerWidth={formInnerWidth()} placeholder="8080" />;
       case "maskPaths":
-        return <FormTextRow indent={indent} label="Mask paths" value={eMaskPaths()} focused={eField() === "maskPaths"} placeholder="~/.aws, ~/.kube" />;
+        return <FormTextRow indent={indent} label="Mask paths" value={eMaskPaths()} focused={eField() === "maskPaths"} compat={editCompat("maskPaths")} innerWidth={formInnerWidth()} placeholder="~/.aws, ~/.kube" />;
       case "fpMachineId":
-        return <ToggleRow indent={indent} label="FP machine-id" focused={eField() === "fpMachineId"} on={eFpMachineId()} note="spoof /etc/machine-id" />;
+        return <ToggleRow indent={indent} label="FP machine-id" focused={eField() === "fpMachineId"} compat={editCompat("fpMachineId")} innerWidth={formInnerWidth()} on={eFpMachineId()} note="spoof /etc/machine-id" />;
       case "fpPasswd":
-        return <ToggleRow indent={indent} label="FP passwd" focused={eField() === "fpPasswd"} on={eFpPasswd()} note="minimal /etc/passwd, /etc/group" />;
+        return <ToggleRow indent={indent} label="FP passwd" focused={eField() === "fpPasswd"} compat={editCompat("fpPasswd")} innerWidth={formInnerWidth()} on={eFpPasswd()} note="minimal /etc/passwd, /etc/group" />;
       case "fpMac":
-        return <ToggleRow indent={indent} label="FP MAC" focused={eField() === "fpMac"} on={eFpMac()} note="spoof MAC in managed netns" />;
+        return <ToggleRow indent={indent} label="FP MAC" focused={eField() === "fpMac"} compat={editCompat("fpMac")} innerWidth={formInnerWidth()} on={eFpMac()} note="spoof MAC in managed netns" />;
       case "fpIp":
-        return <ToggleRow indent={indent} label="FP IP" focused={eField() === "fpIp"} on={eFpIp()} note="spoof IP in managed netns" />;
+        return <ToggleRow indent={indent} label="FP IP" focused={eField() === "fpIp"} compat={editCompat("fpIp")} innerWidth={formInnerWidth()} on={eFpIp()} note="spoof IP in managed netns" />;
       case "triggerTimeout":
-        return <FormTextRow indent={indent} label="Timeout ms" value={eTrigTimeout()} focused={eField() === "triggerTimeout"} placeholder="10000" />;
+        return <FormTextRow indent={indent} label="Timeout ms" value={eTrigTimeout()} focused={eField() === "triggerTimeout"} compat={editCompat("triggerTimeout")} innerWidth={formInnerWidth()} placeholder="10000" />;
       case "processMemory":
-        return <FormTextRow indent={indent} label="Proc mem MB" value={eProcessMem()} focused={eField() === "processMemory"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="Proc mem MB" value={eProcessMem()} focused={eField() === "processMemory"} compat={editCompat("processMemory")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "memoryHigh":
-        return <FormTextRow indent={indent} label="Mem high MB" value={eMemoryHigh()} focused={eField() === "memoryHigh"} placeholder="unlimited" />;
+        return <FormTextRow indent={indent} label="Mem high MB" value={eMemoryHigh()} focused={eField() === "memoryHigh"} compat={editCompat("memoryHigh")} innerWidth={formInnerWidth()} placeholder="unlimited" />;
       case "swapMax":
-        return <FormTextRow indent={indent} label="Swap max MB" value={eSwapMax()} focused={eField() === "swapMax"} placeholder="0 = no swap" />;
+        return <FormTextRow indent={indent} label="Swap max MB" value={eSwapMax()} focused={eField() === "swapMax"} compat={editCompat("swapMax")} innerWidth={formInnerWidth()} placeholder="0 = no swap" />;
       case "cpuWeight":
-        return <FormTextRow indent={indent} label="CPU weight" value={eCpuWeight()} focused={eField() === "cpuWeight"} placeholder="1..10000" />;
+        return <FormTextRow indent={indent} label="CPU weight" value={eCpuWeight()} focused={eField() === "cpuWeight"} compat={editCompat("cpuWeight")} innerWidth={formInnerWidth()} placeholder="1..10000" />;
       case "ioWeight":
-        return <FormTextRow indent={indent} label="IO weight" value={eIoWeight()} focused={eField() === "ioWeight"} placeholder="1..10000" />;
+        return <FormTextRow indent={indent} label="IO weight" value={eIoWeight()} focused={eField() === "ioWeight"} compat={editCompat("ioWeight")} innerWidth={formInnerWidth()} placeholder="1..10000" />;
       case "ioMax":
-        return <FormTextRow indent={indent} label="IO max" value={eIoMax()} focused={eField() === "ioMax"} placeholder="8:0 rbps=1048576 wbps=524288" />;
+        return <FormTextRow indent={indent} label="IO max" value={eIoMax()} focused={eField() === "ioMax"} compat={editCompat("ioMax")} innerWidth={formInnerWidth()} placeholder="8:0 rbps=1048576 wbps=524288" />;
       case "cpusetCpus":
-        return <FormTextRow indent={indent} label="CPUs" value={eCpusetCpus()} focused={eField() === "cpusetCpus"} placeholder="0-3" />;
+        return <FormTextRow indent={indent} label="CPUs" value={eCpusetCpus()} focused={eField() === "cpusetCpus"} compat={editCompat("cpusetCpus")} innerWidth={formInnerWidth()} placeholder="0-3" />;
       case "cpusetMems":
-        return <FormTextRow indent={indent} label="Mems" value={eCpusetMems()} focused={eField() === "cpusetMems"} placeholder="0" />;
+        return <FormTextRow indent={indent} label="Mems" value={eCpusetMems()} focused={eField() === "cpusetMems"} compat={editCompat("cpusetMems")} innerWidth={formInnerWidth()} placeholder="0" />;
       default:
         return null;
     }
@@ -5558,9 +6652,9 @@ Esc clears the selection.
       <Show when={view() === "edit"}>
         <box
           position="absolute"
-          left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), Math.min(editVisibleRows().length, formMaxRows()) + 4)) / 2))}
-          width={78}
+          left={Math.max(1, Math.floor((termWidth() - formModalWidth()) / 2))}
+          top={Math.max(1, Math.floor((termHeight() - Math.min(termHeight() - 2, Math.min(editVisibleRows().length, formMaxRows()) + 5)) / 2))}
+          width={formModalWidth()}
           flexDirection="column"
           border
           borderStyle="rounded"
@@ -5575,13 +6669,32 @@ Esc clears the selection.
           gap={0}
         >
           <text fg={theme.muted}>
-            {`Tab/↑↓ move · Enter/→ group · ←→ toggle · Ctrl+S save · Esc${editFormView().total > formMaxRows() ? ` · ${editFormView().start + 1}-${editFormView().start + editFormView().rows.length}/${editFormView().total}` : ""}`}
+            {truncate(`Tab/↑↓ move · Enter/→ group · ←→ toggle · Ctrl+S save · Esc${editFormView().total > formMaxRows() ? ` · ${editFormView().start + 1}-${editFormView().start + editFormView().rows.length}/${editFormView().total}` : ""}`, formInnerWidthFor(termWidth()))}
           </text>
-          <box flexDirection="column" gap={0}>
+          <text
+            fg={
+              toast()?.kind === "error"
+                ? theme.error
+                : toast()?.kind === "success"
+                  ? theme.success
+                  : toast()
+                    ? theme.info
+                    : compatNoteColor(editCompat(String(eField())))
+            }
+          >
+            {truncate(
+              toast()?.text ??
+                (editCompat(String(eField()))?.reason
+                  ? `${compatMarker(editCompat(String(eField())))}${editCompat(String(eField()))?.reason}`
+                  : " "),
+              formInnerWidth(),
+            )}
+          </text>
+          <box flexDirection="column" gap={0} overflow="hidden">
             <For each={editFormView().rows}>{(row) => renderEditRow(row)}</For>
           </box>
           <box flexDirection="row" gap={2} justifyContent="space-between">
-            <text fg={theme.dim}>Apply on next start · data path moves when stopped</text>
+            <text fg={theme.dim}>{truncate("Apply on next start · data path moves when stopped", Math.max(12, formInnerWidthFor(termWidth()) - 26))}</text>
             <text fg={busy() ? theme.dim : theme.accent}>
               <strong>{busy() ? "Saving…" : "Enter / Ctrl+S save"}</strong>
             </text>
@@ -5592,9 +6705,9 @@ Esc clears the selection.
       <Show when={view() === "new"}>
         <box
           position="absolute"
-          left={Math.max(2, Math.floor((termWidth() - 78) / 2))}
-          top={Math.max(0, Math.floor((termHeight() - Math.min(termHeight(), Math.min(newVisibleRows().length, formMaxRows()) + 4)) / 2))}
-          width={78}
+          left={Math.max(1, Math.floor((termWidth() - formModalWidth()) / 2))}
+          top={Math.max(1, Math.floor((termHeight() - Math.min(termHeight() - 2, Math.min(newVisibleRows().length, formMaxRows()) + 5)) / 2))}
+          width={formModalWidth()}
           flexDirection="column"
           border
           borderStyle="rounded"
@@ -5609,9 +6722,28 @@ Esc clears the selection.
           gap={0}
         >
           <text fg={theme.muted}>
-            {`Tab/↑↓ move · Enter/→ group · ←→ toggle · Enter create · Esc${newFormView().total > formMaxRows() ? ` · ${newFormView().start + 1}-${newFormView().start + newFormView().rows.length}/${newFormView().total}` : ""}`}
+            {truncate(`Tab/↑↓ move · Enter/→ group · ←→ toggle · Enter create · Esc${newFormView().total > formMaxRows() ? ` · ${newFormView().start + 1}-${newFormView().start + newFormView().rows.length}/${newFormView().total}` : ""}`, formInnerWidthFor(termWidth()))}
           </text>
-          <box flexDirection="column" gap={0}>
+          <text
+            fg={
+              toast()?.kind === "error"
+                ? theme.error
+                : toast()?.kind === "success"
+                  ? theme.success
+                  : toast()
+                    ? theme.info
+                    : compatNoteColor(newCompat(String(field())))
+            }
+          >
+            {truncate(
+              toast()?.text ??
+                (newCompat(String(field()))?.reason
+                  ? `${compatMarker(newCompat(String(field())))}${newCompat(String(field()))?.reason}`
+                  : " "),
+              formInnerWidth(),
+            )}
+          </text>
+          <box flexDirection="column" gap={0} overflow="hidden">
             <For each={newFormView().rows}>{(row) => renderNewRow(row)}</For>
           </box>
           <box flexDirection="row" gap={2} justifyContent="flex-end">
@@ -5680,6 +6812,46 @@ Esc clears the selection.
           <box flexDirection="row" gap={2}>
             <text fg={theme.error}>
               <strong>[y]</strong> delete
+            </text>
+            <text fg={theme.muted}>
+              <strong>[n]</strong> cancel
+            </text>
+          </box>
+        </box>
+      </Show>
+
+      <Show when={view() === "confirm-restart"}>
+        <box
+          position="absolute"
+          left={Math.max(2, Math.floor((termWidth() - 62) / 2))}
+          top={Math.max(2, Math.floor(termHeight() / 2) - 3)}
+          width={62}
+          flexDirection="column"
+          border
+          borderStyle="rounded"
+          borderColor={theme.borderFocus}
+          backgroundColor={theme.panel}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          title=" Restart Daemon "
+          titleColor={theme.accent}
+          gap={1}
+        >
+          <text fg={theme.text}>
+            Restart <strong>sandboxd</strong> and reconnect TUI?
+          </text>
+          <text fg={theme.muted}>
+            {(() => {
+              const n = boxes().filter((b) => b.runtime.status === "running").length;
+              return n > 0 ? `${n} running sandbox(es) will be stopped first.` : "No running sandboxes.";
+            })()}
+          </text>
+          <text fg={theme.dim}>Logs and overlay data are kept.</text>
+          <box flexDirection="row" gap={2}>
+            <text fg={theme.accent}>
+              <strong>[y]</strong> restart
             </text>
             <text fg={theme.muted}>
               <strong>[n]</strong> cancel
@@ -5786,6 +6958,7 @@ Esc clears the selection.
             <text fg={theme.text}>y            copy active tab (log / files / net) or selection</text>
             <text fg={theme.text}>n            create new sandbox</text>
             <text fg={theme.text}>d            delete selected sandbox</text>
+            <text fg={theme.text}>Shift+D      restart daemon (reconnect TUI)</text>
             <text fg={theme.text}>Shift+R      refresh now</text>
             <text fg={theme.text}>Ctrl+F       search boxes / settings</text>
             <text fg={theme.text}>p            preset comparison</text>
@@ -6128,9 +7301,51 @@ function GroupRow(props: {
       <text fg={props.focused ? theme.accent : theme.text}>
         <strong>{props.label.padEnd(12)}</strong>
       </text>
-      <text fg={theme.dim}>{truncate(props.summary, 54)}</text>
+      <text fg={theme.dim}>{truncate(props.summary, 64)}</text>
     </box>
   );
+}
+
+function compatMarker(compat?: CompatInfo): string {
+  if (!compat) return "";
+  if (compat.tone === "error") return "✗ ";
+  if (compat.tone === "warning") return "⚠ ";
+  if (compat.locked) return compat.force !== undefined ? "↳ " : "⊘ ";
+  if (compat.tone === "forced") return "↳ ";
+  if (compat.tone === "info") return "ℹ ";
+  return "";
+}
+
+function compatNote(note: string | undefined, compat?: CompatInfo): string | undefined {
+  if (!compat?.reason) return note;
+  const suffix = `${compatMarker(compat)}${compat.reason}`;
+  return note ? `${note} · ${suffix}` : suffix;
+}
+
+function compatLabelColor(focused: boolean, compat?: CompatInfo): string {
+  if (compat?.tone === "error") return theme.error;
+  if (compat?.tone === "warning") return theme.warning;
+  if (compat?.locked) return focused ? theme.warning : theme.dim;
+  if (compat?.tone === "forced") return theme.info;
+  return focused ? theme.accent : theme.dim;
+}
+
+function compatValueColor(compat: CompatInfo | undefined, focused: boolean, normal: string): string {
+  if (compat?.tone === "error") return theme.error;
+  if (compat?.tone === "warning") return theme.warning;
+  if (compat?.locked || compat?.force !== undefined) {
+    if (focused) return compat?.force !== undefined ? theme.info : theme.warning;
+    return compat?.force !== undefined ? theme.info : theme.dim;
+  }
+  return focused ? theme.accent : normal;
+}
+
+function compatNoteColor(compat?: CompatInfo): string {
+  if (compat?.tone === "error") return theme.error;
+  if (compat?.tone === "warning") return theme.warning;
+  if (compat?.locked) return theme.dim;
+  if (compat?.tone === "forced") return theme.info;
+  return theme.dim;
 }
 
 function ToggleRow(props: {
@@ -6141,55 +7356,98 @@ function ToggleRow(props: {
   offText?: string;
   note?: string;
   indent?: number;
+  compat?: CompatInfo;
+  innerWidth?: number;
 }) {
+  const inner = () => props.innerWidth ?? 100;
+  const label = () => truncate(props.label, FORM_LABEL_WIDTH).padEnd(FORM_LABEL_WIDTH);
+  const valueText = () => (props.on ? (props.onText ?? "true") : (props.offText ?? "false"));
+  const note = () => {
+    const full = compatNote(props.note, props.compat);
+    if (!full) return "";
+    const max = Math.max(6, inner() - (props.indent ?? 0) - FORM_LABEL_WIDTH - valueText().length - 6);
+    return truncate(full, max);
+  };
   return (
     <box flexDirection="row" gap={1} paddingLeft={props.indent ?? 0}>
-      <text fg={theme.dim}>
-        {props.focused ? "▸" : " "} {props.label.padEnd(12)}
+      <text fg={compatLabelColor(props.focused, props.compat)}>
+        {props.focused ? "▸" : " "} {label()}
       </text>
-      <text fg={props.focused ? theme.accent : props.on ? theme.success : theme.warning}>
-        {props.on ? (props.onText ?? "true") : (props.offText ?? "false")}
+      <text fg={compatValueColor(props.compat, props.focused, props.on ? theme.success : theme.warning)}>
+        {valueText()}
       </text>
-      <Show when={props.note}>
-        <text fg={theme.dim}>{props.note}</text>
+      <Show when={note()}>
+        <text fg={compatNoteColor(props.compat)}>{note()}</text>
       </Show>
     </box>
   );
 }
 
-function ChoiceRow(props: { label: string; value: string; focused: boolean; note?: string; indent?: number }) {
+function ChoiceRow(props: { label: string; value: string; focused: boolean; note?: string; indent?: number; compat?: CompatInfo; innerWidth?: number }) {
+  const inner = () => props.innerWidth ?? 100;
+  const label = () => truncate(props.label, FORM_LABEL_WIDTH).padEnd(FORM_LABEL_WIDTH);
+  const valueText = () => `‹ ${truncate(props.value, 24)} ›`;
+  const note = () => {
+    const full = compatNote(props.note, props.compat);
+    if (!full) return "";
+    const max = Math.max(6, inner() - (props.indent ?? 0) - FORM_LABEL_WIDTH - valueText().length - 6);
+    return truncate(full, max);
+  };
   return (
     <box flexDirection="row" gap={1} paddingLeft={props.indent ?? 0}>
-      <text fg={theme.dim}>
-        {props.focused ? "▸" : " "} {props.label.padEnd(12)}
+      <text fg={compatLabelColor(props.focused, props.compat)}>
+        {props.focused ? "▸" : " "} {label()}
       </text>
-      <text fg={props.focused ? theme.accent : theme.text}>‹ {props.value} ›</text>
-      <Show when={props.note}>
-        <text fg={theme.dim}>{props.note}</text>
+      <text fg={compatValueColor(props.compat, props.focused, theme.text)}>{valueText()}</text>
+      <Show when={note()}>
+        <text fg={compatNoteColor(props.compat)}>{note()}</text>
       </Show>
     </box>
   );
 }
 
-function FormTextRow(props: { label: string; value: string; focused: boolean; placeholder?: string; indent?: number }) {
+function FormTextRow(props: { label: string; value: string; focused: boolean; placeholder?: string; note?: string; indent?: number; compat?: CompatInfo; innerWidth?: number }) {
+  const inner = () => props.innerWidth ?? 100;
+  const label = () => truncate(props.label, FORM_LABEL_WIDTH).padEnd(FORM_LABEL_WIDTH);
   const isPlaceholder = () => props.value.length === 0;
+  const maxValue = () => Math.max(8, inner() - (props.indent ?? 0) - FORM_LABEL_WIDTH - 5);
+  const displayValue = () => {
+    if (isPlaceholder()) return truncate(props.placeholder ?? "", maxValue());
+    return props.focused ? truncateLeft(props.value, maxValue()) : truncate(props.value, maxValue());
+  };
+  const note = () => {
+    const full = compatNote(props.note, props.compat);
+    if (!full) return "";
+    const used = isPlaceholder() && props.focused ? 0 : displayValue().length;
+    const max = Math.max(6, inner() - (props.indent ?? 0) - FORM_LABEL_WIDTH - used - 6);
+    return truncate(full, max);
+  };
   return (
     <box flexDirection="row" gap={1} paddingLeft={props.indent ?? 0}>
-      <text fg={theme.dim}>
-        {props.focused ? "▸" : " "} {props.label.padEnd(12)}
+      <text fg={compatLabelColor(props.focused, props.compat)}>
+        {props.focused ? "▸" : " "} {label()}
       </text>
       <Show
         when={!isPlaceholder() || props.focused}
-        fallback={<text fg={theme.dim}>{props.placeholder ?? ""}</text>}
+        fallback={<text fg={theme.dim}>{displayValue()}</text>}
       >
         <box flexDirection="row">
-          <text fg={isPlaceholder() ? theme.dim : props.focused ? theme.textBright : theme.text}>
-            {props.value}
+          <text
+            fg={
+              isPlaceholder()
+                ? theme.dim
+                : compatValueColor(props.compat, props.focused, theme.text)
+            }
+          >
+            {displayValue()}
           </text>
           <Show when={props.focused}>
-            <text fg={theme.accent}>▌</text>
+            <text fg={props.compat?.locked ? theme.warning : theme.accent}>▌</text>
           </Show>
         </box>
+      </Show>
+      <Show when={note()}>
+        <text fg={compatNoteColor(props.compat)}>{note()}</text>
       </Show>
     </box>
   );

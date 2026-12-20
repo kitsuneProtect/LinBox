@@ -61,6 +61,18 @@ import {
   type PrivilegedRelaySpec,
 } from "./privileged";
 import {
+  ensureSpoofingTree,
+  spoofNetworkMtu,
+  spoofShimEnv,
+  spoofTcpMss,
+  spoofTcpSysctls,
+  spoofingForcesNestedWayland,
+  spoofingMaskPaths,
+  spoofingSuppressesGpuPassthrough,
+  spoofingSuppressesX11,
+  validateSpoofingConfig,
+} from "./spoofing";
+import {
   activeIsMicroVm,
   execInMicroVm,
   isMicroVmConfig,
@@ -549,6 +561,7 @@ function needsShim(config: BoxConfig): boolean {
     config.audit ||
       config.trace ||
       config.security?.confidential ||
+      config.spoofing?.enabled ||
       (config.programs?.commandLine?.length ?? 0) > 0,
   );
 }
@@ -617,7 +630,7 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
     const waylandName =
       desktop?.wayland?.displayName ?? (gui.wayland && config.gui.wayland && !policy.nestedWayland ? gui.wayland.name : undefined);
     if (waylandName) env.WAYLAND_DISPLAY = waylandName;
-    const x11Allowed = desktop ? desktop.effectiveX11 : policy.x11;
+    const x11Allowed = (desktop ? desktop.effectiveX11 : policy.x11) && !spoofingSuppressesX11(config);
     if (x11Allowed && gui.x11Dir && gui.display) {
       env.DISPLAY = gui.display;
       if (gui.xauthority) env.XAUTHORITY = gui.xauthority;
@@ -632,6 +645,7 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
       (config.gui.dbus && gui.dbus && !policy.dbusFilter && !policy.protect ? gui.dbus.address : undefined);
     if (dbusAddress) env.DBUS_SESSION_BUS_ADDRESS = dbusAddress;
   }
+  Object.assign(env, spoofShimEnv(config));
   Object.assign(env, config.env);
   const proxyMode = config.network.proxyMode;
   if (config.network.proxy && (proxyMode === "env" || proxyMode === "both")) {
@@ -850,7 +864,11 @@ function ensureSeccompFile(name: string, config: BoxConfig): string {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "seccomp.bpf");
-  const bytes = buildSeccompFilter(config.security.disableUserns, config.security.seccompMode === "allowlist");
+  const bytes = buildSeccompFilter(
+    config.security.disableUserns,
+    config.security.seccompMode === "allowlist",
+    Boolean(config.spoofing?.enabled && config.spoofing.disks.enabled),
+  );
   let current: Uint8Array | null = null;
   try {
     current = readFileSync(file);
@@ -916,12 +934,18 @@ function buildBwrapArgs(
 
   if (config.gui.enabled) {
     const audioPolicy = desktop?.audioPolicy ?? guiPolicy.audioPolicy;
-    const x11Allowed = desktop ? desktop.effectiveX11 : guiPolicy.x11;
+    const x11Allowed = (desktop ? desktop.effectiveX11 : guiPolicy.x11) && !spoofingSuppressesX11(config);
     const clipboardHost = (desktop?.clipboard ?? guiPolicy.clipboard) === "host";
     if (config.gui.wayland) {
       if (desktop?.wayland) {
         args.push("--bind", desktop.wayland.sourcePath, desktop.wayland.insidePath);
-      } else if (gui.wayland && !guiPolicy.nestedWayland && clipboardHost && !guiPolicy.protect) {
+      } else if (
+        gui.wayland &&
+        !guiPolicy.nestedWayland &&
+        !spoofingForcesNestedWayland(config) &&
+        clipboardHost &&
+        !guiPolicy.protect
+      ) {
         args.push("--bind", gui.wayland.path, gui.wayland.path);
       }
     }
@@ -948,7 +972,7 @@ function buildBwrapArgs(
         args.push("--bind", gui.dbus.path, gui.dbus.path);
       }
     }
-    if (config.gui.gpu && existsSync("/dev/dri")) {
+    if (config.gui.gpu && !spoofingSuppressesGpuPassthrough(config) && existsSync("/dev/dri")) {
       args.push("--dir", "/dev/dri");
       try {
         for (const f of readdirSync("/dev/dri")) {
@@ -990,6 +1014,18 @@ function buildBwrapArgs(
   }
 
   applyPrivacyMounts(args, name, config);
+
+  if (config.spoofing?.enabled) {
+    const spoof = ensureSpoofingTree(name, config);
+    if (spoof) {
+      for (const mount of spoof.mounts) {
+        args.push("--ro-bind", mount.source, mount.realTarget);
+      }
+      for (const mask of spoofingMaskPaths(config)) {
+        args.push("--tmpfs", mask, "--chmod", "0555", mask);
+      }
+    }
+  }
 
   // Hide Sandbox's own state from the sandboxed process.
   if (existsSync(dataDir())) {
@@ -1144,6 +1180,7 @@ async function prepareManagedNetwork(
       transparentPort: transPort,
       udpQueue: udpTransparent,
       ipv6: ipv6Enabled,
+      tcpMss: spoofTcpMss(config) ?? undefined,
     });
   } catch (error) {
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
@@ -1223,6 +1260,12 @@ async function prepareManagedNetwork(
     seccompFile: config.security.seccomp ? ensureSeccompFile(name, config) : undefined,
     pidFile: forExec ? undefined : paths.pidFile,
     nftRuleset,
+    sysctls: spoofTcpSysctls(config),
+    ifaceRename:
+      config.spoofing?.enabled && config.spoofing.network.enabled
+        ? { to: config.spoofing.network.iface ?? (backend === "slirp4netns" ? "tap0" : "eth0") }
+        : undefined,
+    ifaceMtu: spoofNetworkMtu(config) ?? undefined,
     dns: { socketPath: paths.dnsSock, enabled: config.network.dns.enabled },
     networkSetup:
       backend === "slirp4netns"
@@ -1652,6 +1695,11 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
 }
 
 export async function startBox(name: string, config: BoxConfig, commandOverride?: string, password?: string) {
+  try {
+    validateSpoofingConfig(config.spoofing);
+  } catch (error) {
+    throw new RpcError("INVALID_ARGUMENT", error instanceof Error ? error.message : String(error));
+  }
   const current = readRuntime(name);
   if (current.status === "running" && current.pid) {
     throw new RpcError("ALREADY_RUNNING", `Box "${name}" is already running (pid ${current.pid})`);

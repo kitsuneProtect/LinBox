@@ -17,6 +17,9 @@ interface AgentConfig {
   seccompFile?: string;
   pidFile?: string;
   nftRuleset: string;
+  sysctls?: Array<{ path: string; value: string }>;
+  ifaceRename?: { to: string };
+  ifaceMtu?: number;
   dns?: { socketPath: string; enabled: boolean };
   networkSetup?: {
     backend: "pasta" | "slirp4netns" | "veth";
@@ -112,6 +115,38 @@ if (setup?.backend === "slirp4netns") {
       console.error(`netns-agent: ip ${cmd.join(" ")} failed: ${r.output}`);
       process.exit(1);
     }
+  }
+}
+
+if (config.ifaceRename?.to && /^[a-zA-Z0-9_.-]{1,15}$/.test(config.ifaceRename.to)) {
+  const list = runIp(["-o", "link", "show"]);
+  if (list.status === 0) {
+    for (const line of list.output.split("\n")) {
+      const m = /^\d+:\s+([^:@]+)(?:@[^:]*)?:/.exec(line.trim());
+      if (!m) continue;
+      const name = m[1];
+      if (name === "lo" || name === config.ifaceRename.to) continue;
+      const r = runIp(["link", "set", "dev", name, "name", config.ifaceRename.to]);
+      if (r.status !== 0) {
+        console.error(`netns-agent: rename ${name} -> ${config.ifaceRename.to} failed: ${r.output}`);
+      }
+      break;
+    }
+  }
+}
+
+if (config.ifaceMtu && config.ifaceMtu >= 576 && config.ifaceMtu <= 65535) {
+  const target = config.ifaceRename?.to || (setup?.backend === "slirp4netns" ? "tap0" : "eth0");
+  const r = runIp(["link", "set", "dev", target, "mtu", String(config.ifaceMtu)]);
+  if (r.status !== 0) console.error(`netns-agent: set mtu ${config.ifaceMtu} on ${target} failed: ${r.output}`);
+}
+
+for (const item of config.sysctls ?? []) {
+  if (!/^net\/[a-z0-9_\-/]+$/.test(item.path) || !/^[0-9]+$/.test(item.value)) continue;
+  try {
+    writeFileSync(`/proc/sys/${item.path}`, item.value + "\n");
+  } catch (error) {
+    console.error(`netns-agent: sysctl ${item.path}=${item.value} failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
