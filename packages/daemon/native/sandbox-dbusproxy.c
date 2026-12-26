@@ -264,6 +264,8 @@ struct client {
   char unique_name[128];
   bool has_unique;
   uint32_t hello_serial;
+  uint32_t fake_req_serial[4];
+  int fake_req_n;
 };
 
 static int buf_append(unsigned char **buf, size_t *len, size_t *cap, const unsigned char *data, size_t n) {
@@ -316,6 +318,14 @@ static int send_access_denied(struct client *c, const unsigned char *raw, size_t
   return rc;
 }
 
+/* fake-service forward declarations (defined below) */
+static bool is_fake_dest(const char *dest);
+static int handle_fake_call(DBusMessage *msg, int fd);
+struct prop_ctx {
+  const char *iface;
+  bool is_upower;
+};
+
 static int handle_client_message(struct client *c, const unsigned char *raw, size_t rawlen) {
   DBusError err;
   dbus_error_init(&err);
@@ -329,6 +339,12 @@ static int handle_client_message(struct client *c, const unsigned char *raw, siz
   const char *dest = dbus_message_get_destination(msg);
   const char *iface = dbus_message_get_interface(msg);
   const char *member = dbus_message_get_member(msg);
+  if (type == DBUS_MESSAGE_TYPE_METHOD_CALL && is_fake_dest(dest)) {
+    int rc = handle_fake_call(msg, c->fd);
+    dbus_message_unref(msg);
+    if (rc != 0) return rc;
+    return 0;
+  }
   bool allow = true;
   if (type == DBUS_MESSAGE_TYPE_METHOD_CALL) {
     if (!destination_allowed(dest, c->has_unique ? c->unique_name : NULL)) allow = false;
@@ -347,21 +363,393 @@ static int handle_client_message(struct client *c, const unsigned char *raw, siz
   return write_all(c->upstream_fd, raw, rawlen);
 }
 
+static int handle_upstream_message(struct client *c, const unsigned char *raw, size_t rawlen);
+
+/* ---------- Fake UPower / UDisks2 services (spoofing) ----------
+ * When spoofing is enabled the proxy synthesizes battery/disk answers
+ * instead of letting the box see the host's (or no) services. The proxy
+ * owns the well-known names on the session bus (DO_NOT_QUEUE: a real host
+ * service keeps the name and the box simply talks to it, fail-open). */
+
+static bool g_fake_upower = false;
+static bool g_fake_udisks = false;
+static char g_upower_model[128] = "BAT0";
+static double g_upower_capacity = 87.0;
+static unsigned g_upower_state = 4; /* 1 charging, 2 discharging, 4 full */
+static int g_upower_on_battery = 0;
+static char g_udisks_model[128] = "Sandbox Disk";
+static char g_udisks_serial[128] = "SBX0000001";
+static unsigned long long g_udisks_size = 512ULL * 1024 * 1024 * 1024;
+
+#define FAKE_UPOWER_ROOT "/org/freedesktop/UPower"
+#define FAKE_UPOWER_DEV "/org/freedesktop/UPower/devices/DisplayDevice"
+#define FAKE_UDISKS_MANAGER "/org/freedesktop/UDisks2/Manager"
+#define FAKE_UDISKS_BLOCK "/org/freedesktop/UDisks2/block_devices/sda"
+#define FAKE_UDISKS_DRIVE "/org/freedesktop/UDisks2/drives/spoofdisk"
+
+static bool is_fake_dest(const char *dest) {
+  if (!dest) return false;
+  if (g_fake_upower && strcmp(dest, "org.freedesktop.UPower") == 0) return true;
+  if (g_fake_udisks && strcmp(dest, "org.freedesktop.UDisks2") == 0) return true;
+  return false;
+}
+
+static int send_message_on(int fd, DBusMessage *msg) {
+  dbus_message_set_serial(msg, g_serial++);
+  char *buf = NULL;
+  int len = 0;
+  if (!dbus_message_marshal(msg, &buf, &len)) return -1;
+  int rc = write_all(fd, buf, (size_t)len);
+  dbus_free(buf);
+  return rc;
+}
+
+static int send_fake_error(DBusMessage *call, int fd, const char *errname, const char *text) {
+  DBusMessage *reply = dbus_message_new_error(call, errname, text ? text : "sandbox-dbusproxy");
+  if (!reply) return -1;
+  int rc = send_message_on(fd, reply);
+  dbus_message_unref(reply);
+  return rc;
+}
+
+static void append_variant_basic(DBusMessageIter *dict_iter, const char *key, int type, const void *value) {
+  DBusMessageIter entry, variant;
+  dbus_message_iter_open_container(dict_iter, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
+  dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+  char sig[2] = {(char)type, 0};
+  dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, sig, &variant);
+  /* string-like basic types take a char** in append_basic */
+  if (type == DBUS_TYPE_STRING || type == DBUS_TYPE_OBJECT_PATH) {
+    const char *s = (const char *)value;
+    dbus_message_iter_append_basic(&variant, type, &s);
+  } else {
+    dbus_message_iter_append_basic(&variant, type, value);
+  }
+  dbus_message_iter_close_container(&entry, &variant);
+  dbus_message_iter_close_container(dict_iter, &entry);
+}
+
+/* Build a reply whose only argument is the object produced by |fill| */
+static int send_fake_reply(DBusMessage *call, int fd, const char *contained_sig,
+                           void (*fill)(DBusMessageIter *, void *), void *ud) {
+  DBusMessage *reply = dbus_message_new_method_return(call);
+  if (!reply) return -1;
+  DBusMessageIter iter, sub;
+  dbus_message_iter_init_append(reply, &iter);
+  if (contained_sig) {
+    if (dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, contained_sig, &sub) != TRUE) {
+      dbus_message_unref(reply);
+      return -1;
+    }
+    fill(&sub, ud);
+    if (dbus_message_iter_close_container(&iter, &sub) != TRUE) {
+      dbus_message_unref(reply);
+      return -1;
+    }
+  } else {
+    fill(&iter, ud);
+  }
+  int rc = send_message_on(fd, reply);
+  dbus_message_unref(reply);
+  return rc;
+}
+
+static void append_array_of_paths(DBusMessageIter *arr, void *ud) {
+  const char *paths[4];
+  int n = 0;
+  if (strcmp((const char *)ud, "upower") == 0) paths[n++] = FAKE_UPOWER_DEV;
+  else { paths[n++] = FAKE_UDISKS_BLOCK; }
+  for (int i = 0; i < n; i++)
+    dbus_message_iter_append_basic(arr, DBUS_TYPE_OBJECT_PATH, &paths[i]);
+}
+
+/* property value lookup shared by Get and GetAll */
+static bool fake_upower_prop(const char *iface, const char *prop, int *type, const void **value,
+                             char *strbuf, size_t strbuf_n) {
+  static const dbus_bool_t btrue = TRUE, bfalse = FALSE;
+  static const double dcap = 87.0; /* overwritten below per-call via strbuf? keep simple */
+  (void)dcap;
+  if (strcmp(iface, "org.freedesktop.UPower") == 0) {
+    if (!strcmp(prop, "OnBattery")) { *type = DBUS_TYPE_BOOLEAN; *value = g_upower_on_battery ? &btrue : &bfalse; return true; }
+    if (!strcmp(prop, "LidPresent")) { *type = DBUS_TYPE_BOOLEAN; *value = &bfalse; return true; }
+    if (!strcmp(prop, "DaemonVersion")) { *type = DBUS_TYPE_STRING; snprintf(strbuf, strbuf_n, "0.99.20"); *value = strbuf; return true; }
+    if (!strcmp(prop, "DisplayDevice")) { *type = DBUS_TYPE_OBJECT_PATH; *value = FAKE_UPOWER_DEV; return true; }
+    return false;
+  }
+  if (strcmp(iface, "org.freedesktop.UPower.Device") == 0) {
+    static dbus_uint32_t utype = 2, ustate = 4;
+    static double dval = 0, dfull = 0, dvolt = 12.6;
+    static dbus_int64_t ttempty = 0;
+    utype = 2;
+    ustate = g_upower_state;
+    dval = g_upower_capacity * 0.5;      /* Energy, Wh */
+    dfull = 50.0;                        /* EnergyFull */
+    ttempty = g_upower_state == 2 ? 7200 : 0;
+    if (!strcmp(prop, "Type")) { *type = DBUS_TYPE_UINT32; *value = &utype; return true; }
+    if (!strcmp(prop, "State")) { *type = DBUS_TYPE_UINT32; *value = &ustate; return true; }
+    if (!strcmp(prop, "Percentage")) { dval = g_upower_capacity; *type = DBUS_TYPE_DOUBLE; *value = &dval; return true; }
+    if (!strcmp(prop, "Energy")) { *type = DBUS_TYPE_DOUBLE; *value = &dval; return true; }
+    if (!strcmp(prop, "EnergyFull")) { *type = DBUS_TYPE_DOUBLE; *value = &dfull; return true; }
+    if (!strcmp(prop, "EnergyRate")) { dval = g_upower_state == 2 ? 8.4 : 0; *type = DBUS_TYPE_DOUBLE; *value = &dval; return true; }
+    if (!strcmp(prop, "Voltage")) { *type = DBUS_TYPE_DOUBLE; *value = &dvolt; return true; }
+    if (!strcmp(prop, "TimeToEmpty")) { *type = DBUS_TYPE_INT64; *value = &ttempty; return true; }
+    if (!strcmp(prop, "Model")) { *type = DBUS_TYPE_STRING; *value = g_upower_model; return true; }
+    if (!strcmp(prop, "NativePath")) { *type = DBUS_TYPE_STRING; *value = "BAT0"; return true; }
+    if (!strcmp(prop, "PowerSupply")) { *type = DBUS_TYPE_BOOLEAN; *value = &btrue; return true; }
+    if (!strcmp(prop, "IsPresent")) { *type = DBUS_TYPE_BOOLEAN; *value = &btrue; return true; }
+    return false;
+  }
+  return false;
+}
+
+static bool fake_udisks_prop(const char *iface, const char *prop, int *type, const void **value,
+                             char *strbuf, size_t strbuf_n) {
+  static const dbus_bool_t btrue = TRUE, bfalse = FALSE;
+  static dbus_uint64_t size = 0;
+  size = g_udisks_size;
+  (void)strbuf; (void)strbuf_n;
+  if (strcmp(iface, "org.freedesktop.UDisks2.Block") == 0) {
+    if (!strcmp(prop, "Size")) { *type = DBUS_TYPE_UINT64; *value = &size; return true; }
+    if (!strcmp(prop, "IdLabel")) { *type = DBUS_TYPE_STRING; *value = ""; return true; }
+    if (!strcmp(prop, "IdType")) { *type = DBUS_TYPE_STRING; *value = "ext4"; return true; }
+    if (!strcmp(prop, "IdUsage")) { *type = DBUS_TYPE_STRING; *value = "filesystem"; return true; }
+    if (!strcmp(prop, "IdUUID")) { *type = DBUS_TYPE_STRING; *value = "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"; return true; }
+    if (!strcmp(prop, "Drive")) { *type = DBUS_TYPE_OBJECT_PATH; *value = FAKE_UDISKS_DRIVE; return true; }
+    if (!strcmp(prop, "ReadOnly")) { *type = DBUS_TYPE_BOOLEAN; *value = &bfalse; return true; }
+    return false;
+  }
+  if (strcmp(iface, "org.freedesktop.UDisks2.Drive") == 0) {
+    if (!strcmp(prop, "Model")) { *type = DBUS_TYPE_STRING; *value = g_udisks_model; return true; }
+    if (!strcmp(prop, "Serial")) { *type = DBUS_TYPE_STRING; *value = g_udisks_serial; return true; }
+    if (!strcmp(prop, "Vendor")) { *type = DBUS_TYPE_STRING; *value = ""; return true; }
+    if (!strcmp(prop, "Size")) { *type = DBUS_TYPE_UINT64; *value = &size; return true; }
+    if (!strcmp(prop, "Media")) { *type = DBUS_TYPE_STRING; *value = "disk"; return true; }
+    if (!strcmp(prop, "MediaAvailable")) { *type = DBUS_TYPE_BOOLEAN; *value = &btrue; return true; }
+    if (!strcmp(prop, "Removable")) { *type = DBUS_TYPE_BOOLEAN; *value = &bfalse; return true; }
+    if (!strcmp(prop, "ConnectionBus")) { *type = DBUS_TYPE_STRING; *value = "sata"; return true; }
+    return false;
+  }
+  return false;
+}
+
+static void fill_prop_dict(DBusMessageIter *dict, void *ud) {
+  struct prop_ctx *ctx = ud;
+  char strbuf[128];
+  /* known properties enumerated statically */
+  static const char *upower_root_props[] = {"OnBattery", "LidPresent", "DaemonVersion", "DisplayDevice"};
+  static const char *upower_dev_props[] = {"Type",       "State",     "Percentage", "Energy",
+                                           "EnergyFull", "EnergyRate", "Voltage",   "TimeToEmpty",
+                                           "Model",      "NativePath", "PowerSupply", "IsPresent"};
+  static const char *udisks_block_props[] = {"Size", "IdLabel", "IdType", "IdUsage", "IdUUID", "Drive", "ReadOnly"};
+  static const char *udisks_drive_props[] = {"Model", "Serial", "Vendor", "Size", "Media",
+                                             "MediaAvailable", "Removable", "ConnectionBus"};
+  const char **props = NULL;
+  int n = 0;
+  if (ctx->is_upower && strcmp(ctx->iface, "org.freedesktop.UPower") == 0) { props = upower_root_props; n = 4; }
+  else if (ctx->is_upower) { props = upower_dev_props; n = 12; }
+  else if (strcmp(ctx->iface, "org.freedesktop.UDisks2.Block") == 0) { props = udisks_block_props; n = 7; }
+  else { props = udisks_drive_props; n = 8; }
+  for (int i = 0; i < n; i++) {
+    int type = 0;
+    const void *value = NULL;
+    bool ok = ctx->is_upower ? fake_upower_prop(ctx->iface, props[i], &type, &value, strbuf, sizeof(strbuf))
+                             : fake_udisks_prop(ctx->iface, props[i], &type, &value, strbuf, sizeof(strbuf));
+    if (!ok) continue;
+    /* fake_upower_prop fills strbuf per call; copy immediately */
+    char persist[128];
+    if (type == DBUS_TYPE_STRING) snprintf(persist, sizeof(persist), "%s", (const char *)value);
+    append_variant_basic(dict, props[i], type, type == DBUS_TYPE_STRING ? (const void *)persist : value);
+  }
+}
+
+static int handle_fake_get_all(DBusMessage *call, int fd, const char *iface, bool is_upower) {
+  struct prop_ctx ctx = {iface, is_upower};
+  return send_fake_reply(call, fd, "{sv}", fill_prop_dict, &ctx);
+}
+
+static int handle_fake_get(DBusMessage *call, int fd, const char *iface, const char *prop, bool is_upower) {
+  char strbuf[128];
+  int type = 0;
+  const void *value = NULL;
+  bool ok = is_upower ? fake_upower_prop(iface, prop, &type, &value, strbuf, sizeof(strbuf))
+                      : fake_udisks_prop(iface, prop, &type, &value, strbuf, sizeof(strbuf));
+  if (!ok) return send_fake_error(call, fd, "org.freedesktop.DBus.Error.InvalidArgs", "No such property");
+  DBusMessage *reply = dbus_message_new_method_return(call);
+  if (!reply) return -1;
+  DBusMessageIter iter, variant;
+  dbus_message_iter_init_append(reply, &iter);
+  char sig[2] = {(char)type, 0};
+  dbus_message_iter_open_container(&iter, DBUS_TYPE_VARIANT, sig, &variant);
+  if (type == DBUS_TYPE_STRING || type == DBUS_TYPE_OBJECT_PATH) {
+    const char *s = (const char *)value;
+    dbus_message_iter_append_basic(&variant, type, &s);
+  } else {
+    dbus_message_iter_append_basic(&variant, type, value);
+  }
+  dbus_message_iter_close_container(&iter, &variant);
+  int rc = send_message_on(fd, reply);
+  dbus_message_unref(reply);
+  return rc;
+}
+
+static int handle_fake_managed_objects(DBusMessage *call, int fd, bool is_upower) {
+  /* a{oa{sa{sv}}} with one object and two ifaces for udisks, one for upower */
+  DBusMessage *reply = dbus_message_new_method_return(call);
+  if (!reply) return -1;
+  DBusMessageIter iter, objs, entry_obj, ifaces, entry_iface, props;
+  dbus_message_iter_init_append(reply, &iter);
+  dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{oa{sa{sv}}}", &objs);
+  dbus_message_iter_open_container(&objs, DBUS_TYPE_DICT_ENTRY, NULL, &entry_obj);
+  const char *obj = is_upower ? FAKE_UPOWER_DEV : FAKE_UDISKS_BLOCK;
+  dbus_message_iter_append_basic(&entry_obj, DBUS_TYPE_OBJECT_PATH, &obj);
+  dbus_message_iter_open_container(&entry_obj, DBUS_TYPE_ARRAY, "{sa{sv}}", &ifaces);
+  static const char *upower_ifaces[] = {"org.freedesktop.UPower", "org.freedesktop.UPower.Device"};
+  static const char *udisks_ifaces[] = {"org.freedesktop.UDisks2.Block", "org.freedesktop.UDisks2.Drive"};
+  const char **iflist = is_upower ? upower_ifaces : udisks_ifaces;
+  for (int i = 0; i < 2; i++) {
+    dbus_message_iter_open_container(&ifaces, DBUS_TYPE_DICT_ENTRY, NULL, &entry_iface);
+    dbus_message_iter_append_basic(&entry_iface, DBUS_TYPE_STRING, &iflist[i]);
+    struct prop_ctx ctx = {iflist[i], is_upower};
+    dbus_message_iter_open_container(&entry_iface, DBUS_TYPE_ARRAY, "{sv}", &props);
+    fill_prop_dict(&props, &ctx);
+    dbus_message_iter_close_container(&entry_iface, &props);
+    dbus_message_iter_close_container(&ifaces, &entry_iface);
+  }
+  dbus_message_iter_close_container(&entry_obj, &ifaces);
+  dbus_message_iter_close_container(&objs, &entry_obj);
+  dbus_message_iter_close_container(&iter, &objs);
+  int rc = send_message_on(fd, reply);
+  dbus_message_unref(reply);
+  return rc;
+}
+
+/* Handle a method call addressed to a fake service. fd is where the reply
+ * goes (client fd for box-originated calls, upstream fd for calls from
+ * other bus clients routed to the name we own). */
+static int handle_fake_call(DBusMessage *msg, int fd) {
+  const char *iface = dbus_message_get_interface(msg);
+  const char *member = dbus_message_get_member(msg);
+  bool upower = is_fake_dest("org.freedesktop.UPower") && iface &&
+                strncmp(iface, "org.freedesktop.UPower", 22) == 0;
+  if (!iface || !member) return send_fake_error(msg, fd, "org.freedesktop.DBus.Error.UnknownMethod", NULL);
+  if (strcmp(iface, "org.freedesktop.DBus.Properties") == 0) {
+    DBusError err;
+    dbus_error_init(&err);
+    char *piface = NULL, *prop = NULL;
+    bool is_get = strcmp(member, "Get") == 0;
+    bool ok;
+    if (is_get)
+      ok = dbus_message_get_args(msg, &err, DBUS_TYPE_STRING, &piface, DBUS_TYPE_STRING, &prop,
+                                 DBUS_TYPE_INVALID);
+    else
+      ok = dbus_message_get_args(msg, &err, DBUS_TYPE_STRING, &piface, DBUS_TYPE_INVALID);
+    if (!ok) { dbus_error_free(&err); return send_fake_error(msg, fd, "org.freedesktop.DBus.Error.InvalidArgs", NULL); }
+    if (is_get) {
+      if (strstr(piface, "UPower")) return handle_fake_get(msg, fd, piface, prop, true);
+      return handle_fake_get(msg, fd, piface, prop, false);
+    }
+    if (strcmp(member, "GetAll") == 0) {
+      if (strstr(piface, "UPower")) return handle_fake_get_all(msg, fd, piface, true);
+      return handle_fake_get_all(msg, fd, piface, false);
+    }
+    if (strcmp(member, "Set") == 0)
+      return send_fake_error(msg, fd, "org.freedesktop.DBus.Error.PropertyReadOnly", NULL);
+    return send_fake_error(msg, fd, "org.freedesktop.DBus.Error.UnknownMethod", NULL);
+  }
+  if (strcmp(iface, "org.freedesktop.DBus.ObjectManager") == 0) {
+    if (strcmp(member, "GetManagedObjects") == 0)
+      return handle_fake_managed_objects(msg, fd, upower);
+    return send_fake_error(msg, fd, "org.freedesktop.DBus.Error.UnknownMethod", NULL);
+  }
+  if (upower && strcmp(member, "EnumerateDevices") == 0)
+    return send_fake_reply(msg, fd, "o", append_array_of_paths, (void *)"upower");
+  if (upower && strcmp(member, "GetDisplayDevice") == 0) {
+    /* deprecated API: returns a single object path */
+    DBusMessage *reply = dbus_message_new_method_return(msg);
+    if (!reply) return -1;
+    DBusMessageIter it;
+    dbus_message_iter_init_append(reply, &it);
+    const char *p = FAKE_UPOWER_DEV;
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &p);
+    int rc = send_message_on(fd, reply);
+    dbus_message_unref(reply);
+    return rc;
+  }
+  if (upower && strcmp(member, "AboutToSleep") == 0) return 0; /* signal-ish, no reply needed */
+  if (!upower && strcmp(member, "BlockDevices") == 0)
+    return send_fake_reply(msg, fd, "o", append_array_of_paths, (void *)"udisks");
+  return send_fake_error(msg, fd, "org.freedesktop.DBus.Error.UnknownMethod", NULL);
+}
+
+static int fake_request_names(struct client *c) {
+  static const char *names[] = {"org.freedesktop.UPower", "org.freedesktop.UDisks2"};
+  bool wanted[2] = {g_fake_upower, g_fake_udisks};
+  for (int i = 0; i < 2; i++) {
+    if (!wanted[i] || c->fake_req_n >= 4) continue;
+    DBusMessage *m = dbus_message_new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                                  "org.freedesktop.DBus", "RequestName");
+    if (!m) return -1;
+    DBusMessageIter it;
+    dbus_message_iter_init_append(m, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &names[i]);
+    /* DBUS_NAME_FLAG_DO_NOT_QUEUE: never steal an existing host service */
+    dbus_uint32_t flags = DBUS_NAME_FLAG_DO_NOT_QUEUE;
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &flags);
+    c->fake_req_serial[c->fake_req_n++] = g_serial;
+    if (send_message_on(c->upstream_fd, m) != 0) {
+      dbus_message_unref(m);
+      return -1;
+    }
+    dbus_message_unref(m);
+  }
+  return 0;
+}
+
 static int handle_upstream_message(struct client *c, const unsigned char *raw, size_t rawlen) {
   DBusError err;
   dbus_error_init(&err);
   DBusMessage *msg = dbus_message_demarshal((const char *)raw, (int)rawlen, &err);
   if (msg) {
-    if (dbus_message_get_type(msg) == DBUS_MESSAGE_TYPE_METHOD_RETURN && c->hello_serial &&
+    int type = dbus_message_get_type(msg);
+    if (type == DBUS_MESSAGE_TYPE_METHOD_RETURN && c->hello_serial &&
         dbus_message_get_reply_serial(msg) == c->hello_serial) {
       const char *name = NULL;
       if (dbus_message_get_args(msg, &err, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID) && name) {
         snprintf(c->unique_name, sizeof(c->unique_name), "%s", name);
         c->has_unique = true;
+        if ((g_fake_upower || g_fake_udisks) && fake_request_names(c) != 0) {
+          dbus_message_unref(msg);
+          dbus_error_free(&err);
+          return -1;
+        }
       } else {
         dbus_error_free(&err);
       }
       c->hello_serial = 0;
+      dbus_message_unref(msg);
+      return write_all(c->fd, raw, rawlen);
+    }
+    if (type == DBUS_MESSAGE_TYPE_METHOD_RETURN && c->fake_req_n > 0) {
+      uint32_t rs = dbus_message_get_reply_serial(msg);
+      for (int i = 0; i < c->fake_req_n; i++) {
+        if (c->fake_req_serial[i] == rs) {
+          memmove(c->fake_req_serial + i, c->fake_req_serial + i + 1,
+                  (size_t)(c->fake_req_n - i - 1) * sizeof(uint32_t));
+          c->fake_req_n--;
+          dbus_message_unref(msg);
+          dbus_error_free(&err);
+          return 0; /* consume RequestName reply */
+        }
+      }
+    }
+    if (type == DBUS_MESSAGE_TYPE_METHOD_CALL) {
+      const char *dest = dbus_message_get_destination(msg);
+      if (is_fake_dest(dest)) {
+        int rc = handle_fake_call(msg, c->upstream_fd);
+        dbus_message_unref(msg);
+        dbus_error_free(&err);
+        return rc;
+      }
     }
     dbus_message_unref(msg);
   } else {
@@ -505,7 +893,8 @@ static int listen_unix(const char *path) {
 static void usage(void) {
   fprintf(stderr,
           "usage: sandbox-dbusproxy --listen <path> [--bus <address>] [--allow <pattern>]... [--deny <pattern>]...\n"
-          "       [--deny-interface <pattern>]... [--protect] [--log <file>]\n");
+          "       [--deny-interface <pattern>]... [--protect] [--log <file>]\n"
+          "       [--fake-upower] [--fake-udisks]\n");
 }
 
 int main(int argc, char **argv) {
@@ -523,6 +912,10 @@ int main(int argc, char **argv) {
       add_pattern(&g_deny_iface, &g_deny_iface_n, &g_deny_iface_cap, argv[++i]);
     } else if (strcmp(argv[i], "--protect") == 0) {
       g_protect = true;
+    } else if (strcmp(argv[i], "--fake-upower") == 0) {
+      g_fake_upower = true;
+    } else if (strcmp(argv[i], "--fake-udisks") == 0) {
+      g_fake_udisks = true;
     } else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
       g_log_path = argv[++i];
     } else {
@@ -533,6 +926,35 @@ int main(int argc, char **argv) {
   if (!listen_path) {
     usage();
     return 2;
+  }
+  /* fake-service values come from the daemon via environment */
+  if (g_fake_upower) {
+    const char *m = getenv("SANDBOX_DBUS_UPOWER_MODEL");
+    if (m && m[0]) snprintf(g_upower_model, sizeof(g_upower_model), "%s", m);
+    const char *cap = getenv("SANDBOX_DBUS_UPOWER_CAPACITY");
+    if (cap && cap[0]) {
+      double v = strtod(cap, NULL);
+      if (v >= 0.0 && v <= 100.0) g_upower_capacity = v;
+    }
+    const char *st = getenv("SANDBOX_DBUS_UPOWER_STATE");
+    if (st) {
+      if (strcmp(st, "charging") == 0) g_upower_state = 1;
+      else if (strcmp(st, "discharging") == 0) g_upower_state = 2;
+      else if (strcmp(st, "full") == 0) g_upower_state = 4;
+    }
+    const char *ob = getenv("SANDBOX_DBUS_UPOWER_ON_BATTERY");
+    g_upower_on_battery = ob && ob[0] == '1';
+  }
+  if (g_fake_udisks) {
+    const char *m = getenv("SANDBOX_DBUS_UDISKS_MODEL");
+    if (m && m[0]) snprintf(g_udisks_model, sizeof(g_udisks_model), "%s", m);
+    const char *s = getenv("SANDBOX_DBUS_UDISKS_SERIAL");
+    if (s && s[0]) snprintf(g_udisks_serial, sizeof(g_udisks_serial), "%s", s);
+    const char *gb = getenv("SANDBOX_DBUS_UDISKS_SIZE_GB");
+    if (gb && gb[0]) {
+      unsigned long long v = strtoull(gb, NULL, 10);
+      if (v > 0 && v < 1024 * 1024) g_udisks_size = v * 1024ULL * 1024 * 1024;
+    }
   }
   if (g_log_path) {
     g_log = fopen(g_log_path, "a");

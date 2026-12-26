@@ -136,6 +136,8 @@ export interface TlsHelperConfig {
   extraRootCaFile?: string;
   rules?: Array<{ action: "allow" | "deny"; cidr?: string; port?: string; protocol?: string }>;
   enforceRules?: boolean;
+  /** TCP fingerprint reshaping for upstream sockets (setsockopts applied on dial) */
+  spoofTcp?: { ttl?: number; mss?: number; rcvbuf?: number };
 }
 
 export interface BrowserTlsPlan {
@@ -735,6 +737,7 @@ export function writeTlsHelperConfig(
     mark?: number;
     rules?: Array<{ action: "allow" | "deny"; cidr?: string; port?: string; protocol?: string }>;
     enforceRules?: boolean;
+    spoofTcp?: { ttl?: number; mss?: number; rcvbuf?: number };
   },
 ): string {
   const extraRootCaFile = process.env.SANDBOX_TLS_EXTRA_CA?.trim();
@@ -755,6 +758,7 @@ export function writeTlsHelperConfig(
     extraRootCaFile: extraRootCaFile && existsSync(extraRootCaFile) ? extraRootCaFile : undefined,
     rules: opts.rules,
     enforceRules: opts.enforceRules,
+    spoofTcp: opts.spoofTcp,
   };
   writeIfChanged(plan.helperConfigPath, JSON.stringify(cfg, null, 2) + "\n", 0o600);
   return plan.helperConfigPath;

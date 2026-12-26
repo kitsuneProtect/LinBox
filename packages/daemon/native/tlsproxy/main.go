@@ -50,6 +50,13 @@ type HelperConfig struct {
 	ExtraRootCAFile    string         `json:"extraRootCaFile,omitempty"`
 	Rules              []NetworkRule  `json:"rules,omitempty"`
 	EnforceRules       bool           `json:"enforceRules,omitempty"`
+	SpoofTCP           *SpoofTCPOpts  `json:"spoofTcp,omitempty"`
+}
+
+type SpoofTCPOpts struct {
+	TTL    int `json:"ttl,omitempty"`
+	MSS    int `json:"mss,omitempty"`
+	RcvBuf int `json:"rcvbuf,omitempty"`
 }
 
 func main() {

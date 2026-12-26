@@ -1,8 +1,8 @@
 export type FilesystemMode = "overlay" | "ephemeral" | "readonly";
 
 export type NetworkMode = "isolated" | "host" | "managed";
-export type NetworkBackend = "auto" | "pasta" | "slirp4netns" | "veth";
-export type ActiveNetworkBackend = "pasta" | "slirp4netns" | "veth";
+export type NetworkBackend = "auto" | "pasta" | "slirp4netns" | "veth" | "tap";
+export type ActiveNetworkBackend = "pasta" | "slirp4netns" | "veth" | "tap";
 export type ProxyMode = "off" | "env" | "transparent" | "both";
 export type NetworkProtocol = "tcp" | "udp" | "icmp" | "any";
 export type NetworkRuleAction = "allow" | "deny";
@@ -66,6 +66,8 @@ export interface NetworkConfig {
   staticIp?: string;
   /** Static MAC address (e.g. 02:42:0a:00:02:0f); default derived from box name */
   staticMac?: string;
+  /** Host bridge for the tap backend (e.g. br0); the box tap attaches to it */
+  tapBridge?: string;
   /** Incoming connections policy in managed mode (default deny except published ports) */
   incoming: "deny" | "allow";
 }
@@ -1600,6 +1602,12 @@ export interface MicroVmConfig {
   imageMode?: "raw" | "layered";
   /** Optional guest kernel bzImage path (default: host /usr/lib/modules/<release>/vmlinuz) */
   kernel?: string;
+  /**
+   * Run QEMU inside a user namespace mapped to the sandbox subuid (opt-in):
+   * the VM process shows up on the host as the box subuser, not the daemon uid.
+   * Requires the subuid/ACL infrastructure (SANDBOX_USER with setfacl).
+   */
+  userns?: boolean;
 }
 
 export interface IsolationConfig {
@@ -1794,6 +1802,7 @@ export interface CreateBoxInput {
   ports?: PortForward[];
   staticIp?: string;
   staticMac?: string;
+  tapBridge?: string;
   incoming?: "deny" | "allow";
   gui?: Partial<GuiConfig>;
   security?: SecurityInput;
@@ -2027,7 +2036,9 @@ export function normalizeNetworkConfig(
   const mode: NetworkMode = legacyMode === "host" || legacyMode === "managed" || legacyMode === "isolated" ? legacyMode : "isolated";
   const backendRaw = raw.backend;
   const backend: NetworkBackend =
-    backendRaw === "pasta" || backendRaw === "slirp4netns" || backendRaw === "veth" ? backendRaw : "auto";
+    backendRaw === "pasta" || backendRaw === "slirp4netns" || backendRaw === "veth" || backendRaw === "tap"
+      ? backendRaw
+      : "auto";
   const proxyModeRaw = raw.proxyMode ?? (raw.proxy ? "env" : "off");
   const proxyMode: ProxyMode =
     proxyModeRaw === "off" || proxyModeRaw === "env" || proxyModeRaw === "transparent" || proxyModeRaw === "both"
@@ -2063,6 +2074,7 @@ export function normalizeNetworkConfig(
     ports,
     staticIp: raw.staticIp?.trim() || undefined,
     staticMac: raw.staticMac?.trim() || undefined,
+    tapBridge: raw.tapBridge?.trim() || undefined,
     incoming: raw.incoming === "allow" ? "allow" : "deny",
   };
 }
@@ -2219,6 +2231,7 @@ export function normalizeIsolationConfig(input?: IsolationInput | null): Isolati
       // Legacy configs stay on the raw layout; layered is opt-in.
       imageMode: vm.imageMode === "layered" ? "layered" : "raw",
       kernel: typeof vm.kernel === "string" && vm.kernel.trim() ? vm.kernel.trim() : undefined,
+      userns: vm.userns === true,
     },
   };
 }
@@ -2512,6 +2525,7 @@ export function createDefaultBoxConfig(input: CreateBoxInput): BoxConfig {
       ports: input.ports,
       staticIp: input.staticIp,
       staticMac: input.staticMac,
+      tapBridge: input.tapBridge,
       incoming: input.incoming,
     }),
     gui: normalizeGuiConfig(input.gui),

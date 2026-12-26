@@ -319,7 +319,7 @@ browser/curl ──env proxy / redirect 443──► sandbox-tlsproxy ──uTLS
 
 - **Namespace:** fake `/proc`/`/sys`/DMI/SMBIOS, hardware/OS-пресеты, Windows-очистка (package DB, NTFS, swap, `LANG`, `XCURSOR_THEME`), сеть/TCP в managed netns, nested Wayland-монитор, RDTSC, Browser/TLS/UA/JS, GPU `DRM_IOCTL_VERSION` через скрытый render-node.
 - **MicroVM:** то же внутри гостя + CPUID через QEMU, `hideHypervisor`, `smbios`, TSC-совместимый clocksource, Browser/TLS/UA/JS через host-хелпер и guest relay, гостевые nftables/DNS.
-- **Пока не реализовано полностью:** точный TCP/IP-стек (сейчас расширенные sysctl + MSS clamp), UPower/UDisks2 fake-сервисы, имена аудиокарт в PulseAudio/PipeWire, X RandR/EDID, GPU/WebGL нативные строки, статические бинарники, CPUID в namespace на AMD.
+- **Пока не реализовано полностью:** X RandR/EDID, GPU/WebGL нативные строки, серверная сторона PipeWire-протокола, CPUID/спуфинг в статических бинарниках (fake-монтирования покрывают /proc-пробы). Реализовано: CPUID в namespace на любом x86_64 (Intel — faulting, AMD и остальные — int3-эмуляция инструкций CPUID в памяти процесса), TCP-фингерпринт managed-релеев (TTL/MSS/окно setsockopt по профилю), UPower/UDisks2 fake-сервисы в D-Bus-прокси, маскирование имён аудиоклиентов (PIPEWIRE_PROPS/PULSE_PROP).
 
 ```sh
 --spoof / --no-spoof · --spoof-os-preset <id|auto> · --spoof-hardware-preset <id|auto>
@@ -352,7 +352,7 @@ QEMU -M microvm + KVM
 - **Спуфинг:** CPUID, `hideHypervisor` (`hypervisor=off,kvm=off` + `clocksource=tsc tsc_early_khz`), `smbios`, `diskSerial`, MAC, RDTSC/RDTSCP, OS/hardware/browser/TLS — в госте.
 - **Browser/TLS:** host-хелпер на loopback (`10.0.2.2:<port>`), env proxy + Chromium flags через cmdline rules, прозрачный TLS 443 через guest relay, CA/trust/NSS/JS в госте.
 - **Layered persistence (opt-in, `--vm-image-mode layered` / TUI `Image mode`):** неизменяемый `base.img` + CoW-сессия `session.img` (reflink на btrfs/xfs — мгновенно; иначе sparse-copy). `changes` — file-level diff upper'а (debugfs; для LUKS недоступен), `commit` — сессия становится новым base, снапшоты — CoW-копии образа (kind `image`), шифрование — LUKS2 (пароль на каждом старте). raw-режим и старые конфиги работают как раньше.
-- **Ограничения:** нет Wayland/X11/GPU/D-Bus/audio, `monitors` форсится off; `rootProtection` не поддерживается; `overlayPaths` игнорируются; `staticIp` фиксирован; порты `<1024` требуют privhelper. Практическое ограничение текущего QEMU/ядра: RAM `2048` MB не грузит initramfs — используйте `512–1792` MB.
+- **Ограничения:** нет Wayland/X11/GPU/D-Bus/audio, `monitors` форсится off; `rootProtection` не поддерживается; `overlayPaths` игнорируются; `staticIp` фиксирован; порты `<1024` требуют privhelper. При RAM ≥ `2048` MB QEMU автоматически использует `-M pc` (PCI virtio) вместо `-M microvm` — баг microvm-машины с 2 GB+ RAM обойдён, лимита памяти больше нет.
 
 ---
 
@@ -484,8 +484,8 @@ BoxConfig
 ## Ограничения
 
 - **Namespace** использует общее ядро хоста; kernel-level граница — только MicroVM.
-- **MicroVM** headless: нет Wayland/X11/GPU/D-Bus/audio; `rootProtection` не поддерживается; `staticIp` только `10.0.2.15/24`; порты `<1024` требуют privhelper; RAM 2048 MB упирается в initrd-баг QEMU/ядра (используйте `512–1792` MB). LUKS/changes/commit/снапшоты требуют opt-in layered-режима образа; file-level `changes` недоступны для LUKS-образов.
-- **Спуфинг:** статические бинарники обходят LD_PRELOAD shim (fake-монтирования работают); CPUID в namespace — только Intel; RDTSC — динамические бинарники; точный TCP-стек, UPower/UDisks2/audio/X RandR и нативные GPU/WebGL-строки не реализованы; Windows-пресет — косметика OS-слоя, не Windows.
+- **MicroVM** headless: нет Wayland/X11/GPU/D-Bus/audio; `rootProtection` не поддерживается; `staticIp` только `10.0.2.15/24`; порты `<1024` требуют privhelper. RAM ≥ 2048 MB — автоматом `-M pc` вместо `-M microvm` (обход микровм-бага), лимита памяти нет. LUKS/changes/commit/снапшоты требуют opt-in layered-режима образа; file-level `changes` недоступны для LUKS-образов.
+- **Спуфинг:** статические бинарники обходят LD_PRELOAD shim (fake-монтирования работают); точный TCP-стек за пределами релеев, X RandR и нативные GPU/WebGL-строки не реализованы; Windows-пресет — косметика OS-слоя, не Windows. RDTSC/RDTSCP-эмуляция включает vDSO (браузеры с `rdtsc` не падают). CPUID-спуфинг в namespace работает на любом x86_64: на Intel через CPUID faulting, на AMD/остальных — через int3-патчинг инструкций CPUID с эмуляцией в SIGTRAP (динамические бинарники). Managed-релеи подменяют TCP-фингерпринт (TTL/MSS/окно) по профилю; UPower/UDisks2 отвечают fake-сервисами из D-Bus-прокси; имена аудиоклиентов маскируются.
 - **TLS/UA/JS:** реальный ECH/pinning/mTLS — через `bypass`/`fail-open`; ECH GREASE Chromium игнорируется; JS-патч только для Chromium/Helium/Firefox (Firefox XPI/policy генерируются, runtime не проверялся на машине с Firefox).
 - **slirp4netns:** IPv4-only, фиксированный IP `10.0.2.100/24`, без `staticIp`/IPv6. **Transparent proxy + TCP hostfwd:** ответы host→box могут перехватываться; используйте `proxyMode=env`/`off`.
 - **X11** небезопасен (скриншоты/кейлоггинг/общий clipboard); используйте nested Wayland + `--protect`. **Landlock denylist** перечисляет соседей вдоль deny-пути; listing каталога может оставаться видимым.

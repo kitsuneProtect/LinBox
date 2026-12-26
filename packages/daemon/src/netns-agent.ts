@@ -22,7 +22,7 @@ interface AgentConfig {
   ifaceMtu?: number;
   dns?: { socketPath: string; enabled: boolean };
   networkSetup?: {
-    backend: "pasta" | "slirp4netns" | "veth";
+    backend: "pasta" | "slirp4netns" | "veth" | "tap";
     iface?: string;
     ipWithPrefix?: string;
     gateway?: string;

@@ -226,9 +226,13 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   (`sandbox-audit.c`, loaded when `needsShim`) adds: `uname`, `sysinfo`, `get_nprocs(_conf)`,
   `sched_getaffinity`, `statfs(64)`/`statvfs(64)` (fake ext4/ntfs blocks for non-pseudo paths),
   redirect `/proc/mounts`, `/proc/self/mounts`, `/proc/self/mountinfo` to `/tmp/.sandbox-spoof-*`
-  in `open/openat/fopen/setmntent`; CPUID faulting on x86_64 via `ARCH_SET_CPUID=0` + SIGSEGV
-  handler (vendor/brand/family/model/stepping, hide hypervisor bit; dynamic binaries + Intel
-  CPUID faulting only; chains/overrides `sigaction`/`signal` for SIGSEGV); RDTSC/RDTSCP via
+  in `open/openat/fopen/setmntent`; CPUID spoofing on x86_64 via `ARCH_SET_CPUID=0` + SIGSEGV
+  handler (vendor/brand/family/model/stepping, hide hypervisor bit), and on CPUs without CPUID
+  faulting (AMD) a fallback patches `0F A2` (CPUID) → `CC 90` in all private executable mappings
+  via `/proc/self/mem` (COW, files untouched; own library, vdso/vvar, shared mappings skipped)
+  and emulates on SIGTRAP — works for any x86_64 CPU with dynamic binaries (re-patched after
+  `dlopen`; `SANDBOX_SPOOF_CPUID_PATCH=0` disables); chains/overrides `sigaction`/`signal` for
+  SIGSEGV+SIGTRAP); RDTSC/RDTSCP via
   `PR_SET_TSC(PR_TSC_SIGSEGV)` + SIGSEGV emulation (fake frequency/offset/aux from env, vDSO
   uses real TSC, `execve`/`posix_spawn` clear TSD before the new loader, `pthread_create`
   wrapper and atfork child re-arm it; `spoofing.cpu.rdtsc`, CLI `--spoof-rdtsc`, TUI `RDTSC
@@ -246,8 +250,17 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   internal socket and `sandbox-wlproxy.c` (`ensureWlProxyBin`) listens on the sandbox-facing
   socket, parsing Wayland wire messages and rewriting `wl_output` geometry/mode/scale/description
   (make/model/serial/phys size/refresh) while forwarding fds; `spoofingSuppressesX11` disables X11; `spoofingSuppressesGpu`
-  disables `/dev/dri`. D-Bus proxy adds `--deny org.freedesktop.UDisks2` (disks) and
-  `org.freedesktop.UPower*` (sensors) when filtering. MicroVM (`microvm.ts`): `prepareVmLaunch`
+  disables `/dev/dri`. D-Bus proxy (`sandbox-dbusproxy.c`): with spoofing, UPower/UDisks2 become
+  fake services instead of denies — the proxy requests the well-known names (DO_NOT_QUEUE: a real
+  host service keeps the name, fail-open) and synthesizes replies (`--fake-upower`,
+  `--fake-udisks`, values from env `SANDBOX_DBUS_UPOWER_*` / `SANDBOX_DBUS_UDISKS_*` from the
+  spoof model: battery model/percent/state, disk model/serial/size; covers EnumerateDevices,
+  Properties Get/GetAll, GetManagedObjects, UDisks2 Manager.BlockDevices, Block/Drive props).
+  Managed relays reshape the outer TCP fingerprint: the tlsproxy helper config carries
+  `spoofTcp` {ttl,mss,rcvbuf} (`spoofTcpRelayOptions` from the TCP profile — windows ttl=128,
+  window 64 KB) applied with setsockopts (IP_TTL/IPV6_UNICAST_HOPS, TCP_MAXSEG, SO_RCVBUF)
+  on upstream dials. Audio client identity is masked in box env (`PIPEWIRE_PROPS`,
+  `PULSE_PROP_application.name`) when `spoofing.audio.enabled`. MicroVM (`microvm.ts`): `prepareVmLaunch`
   generates the same fake tree (`ensureSpoofingTree`) and exposes `<box>/spoof` via a second 9p
   share `spoofroot`; initramfs includes `libsandbox-audit.so`, `sandbox-launcher`, `sandbox-vm-dns`
   and `sandbox-vm-tlsrelay` plus nftables kernel modules; `sandbox-vm-init` mounts `spoofroot` at
@@ -307,9 +320,11 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   `bypass`/`fail-open`; ECH GREASE is ignored. `validateSpoofingConfig()` validates profile
   compatibility/bypass patterns.
   Limitations: static binaries bypass shim-based spoofing (bind mounts still work); CPUID
-  namespace spoofing only with Intel CPUID faulting (microVM uses QEMU CPU model); RDTSC covers
-  dynamic binaries (microVM/namespace); exact TCP stack, UPower/UDisks2/audio/X RandR spoofing,
-  Layered microVM images (`isolation.microvm.imageMode=layered`, opt-in): immutable `base.img` + reflink-CoW `session.img`; `boxes.changes` walks the ext4 upper via debugfs, `boxes.commit` swaps the session into the base, snapshots are CoW image copies (kind `image`), encryption = LUKS2 base/session via cryptsetup + QEMU `format=luks,key-secret` (password file 0600, removed on exit). Namespace `reflink` snapshots copy the upper as a CoW directory (whiteouts recorded in meta, excluded on restore).
+  namespace spoofing works on any x86_64 for dynamic binaries (Intel faulting, AMD int3-patch
+  fallback; microVM uses QEMU CPU model); RDTSC covers
+  dynamic binaries (microVM/namespace); exact TCP stack beyond relays, X RandR and native
+  GPU/WebGL strings, and the server side of the PipeWire protocol are not spoofed.
+  QEMU machine: `-M microvm` for RAM < 2048 MB; ≥ 2048 MB automatically switches to `-M pc -nodefaults` (PCI virtio) because the microvm machine fails to boot this kernel with 2 GB+ RAM. Layered microVM images (`isolation.microvm.imageMode=layered`, opt-in): immutable `base.img` + reflink-CoW `session.img`; `boxes.changes` walks the ext4 upper via debugfs, `boxes.commit` swaps the session into the base, snapshots are CoW image copies (kind `image`), encryption = LUKS1 base/session via cryptsetup + QEMU `format=luks,key-secret` (password file 0600, removed on exit). Namespace `reflink` snapshots copy the upper as a CoW directory (whiteouts recorded in meta, excluded on restore).
 - Launcher (`packages/daemon/native/sandbox-launcher.c`): bound into the box as
   `/tmp/.sandbox-launcher` when Landlock or per-process memory limit is enabled. Applies
   `RLIMIT_AS` (`limits.processMemoryMb`), then Landlock rules from `landlock.conf`

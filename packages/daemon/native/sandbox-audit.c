@@ -906,9 +906,64 @@ static struct sigaction cpuid_prev_sigsegv;
 static struct sigaction cpuid_app_sigsegv;
 static int cpuid_app_sigsegv_set = 0;
 static int cpuid_installing = 0;
+/* CPUID faulting (ARCH_SET_CPUID) is Intel-only; on other CPUs we fall back
+ * to patching CPUID instructions (0F A2 -> CC 90) in this process's private
+ * executable mappings and emulating on SIGTRAP. */
+static int cpuid_faulting = 0;
+static int cpuid_trap_active = 0;
+static struct sigaction cpuid_prev_sigtrap;
+static struct sigaction cpuid_app_sigtrap;
+static int cpuid_app_sigtrap_set = 0;
+static char cpuid_own_path[512];
+static int cpuid_own_path_set = 0;
 
 static void cpuid_raw(unsigned leaf, unsigned sub, unsigned *a, unsigned *b, unsigned *c, unsigned *d) {
     __asm__ __volatile__("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(sub));
+}
+
+/* Shared CPUID emulation used by both the faulting (SIGSEGV) and trap
+ * (SIGTRAP) paths. Returns 1 when the leaf was spoofed, 0 to pass through. */
+static int cpuid_emulate(ucontext_t *uc) {
+    unsigned leaf = (unsigned)uc->uc_mcontext.gregs[REG_RAX];
+    unsigned sub = (unsigned)uc->uc_mcontext.gregs[REG_RCX];
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    cpuid_raw(leaf, sub, &a, &b, &c, &d);
+    if (leaf == 0) {
+        a = 0x16;
+        const char *v = cpuid_vendor;
+        memcpy(&b, v, 4);
+        memcpy(&d, v + 4, 4);
+        memcpy(&c, v + 8, 4);
+    } else if (leaf == 1) {
+        unsigned base = cpuid_family & 0xf, ext = (cpuid_family >> 4) & 0xff;
+        if (memcmp(cpuid_vendor, "AuthenticAMD", 12) == 0 && cpuid_family >= 16) {
+            /* AMD convention: families >= 16 use base 0xF + extended family */
+            base = 0xf;
+            ext = cpuid_family - 15;
+        }
+        a = (cpuid_stepping & 0xf) | ((cpuid_model & 0xf) << 4) | (base << 8) |
+            (3u << 12) | (((cpuid_model >> 4) & 0xf) << 16) | (ext << 20);
+        if (cpuid_hide_hv) c &= ~(1u << 31);
+    } else if (leaf >= 0x40000000u && leaf <= 0x400000ffu) {
+        if (cpuid_hide_hv) { a = b = c = d = 0; }
+    } else if (leaf == 0x80000000u) {
+        if (a < 0x80000004u) a = 0x80000004u;
+    } else if (leaf >= 0x80000002u && leaf <= 0x80000004u) {
+        size_t off = (size_t)(leaf - 0x80000002u) * 16u;
+        char tmp[64];
+        memset(tmp, 0, sizeof(tmp));
+        memcpy(tmp, cpuid_brand, sizeof(cpuid_brand) - 1);
+        memcpy(&a, tmp + off, 4);
+        memcpy(&b, tmp + off + 4, 4);
+        memcpy(&c, tmp + off + 8, 4);
+        memcpy(&d, tmp + off + 12, 4);
+    }
+    uc->uc_mcontext.gregs[REG_RAX] = a;
+    uc->uc_mcontext.gregs[REG_RBX] = b;
+    uc->uc_mcontext.gregs[REG_RCX] = c;
+    uc->uc_mcontext.gregs[REG_RDX] = d;
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)((unsigned long)uc->uc_mcontext.gregs[REG_RIP] + 2);
+    return 1;
 }
 
 static void cpuid_chain(int sig, siginfo_t *si, void *uctx) {
@@ -984,18 +1039,24 @@ static void cpuid_segv_handler(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     if (!uc) { cpuid_chain(sig, si, uctx); return; }
     unsigned long rip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
-    /* Only emulate when the fault address is the faulting instruction itself;
-     * reading code[] otherwise could fault again inside the handler. */
-    if (!si || (unsigned long)si->si_addr != rip) { cpuid_chain(sig, si, uctx); return; }
+    /* PR_TSC_SIGSEGV and CPUID-faulting synthetic faults arrive with
+     * si_code == SI_KERNEL (si_addr is not the instruction pointer); real
+     * memory faults carry the fault address. Only emulate in the former
+     * case or when the fault address is the instruction itself, otherwise
+     * reading code[] here could fault again inside the handler. */
     const unsigned char *code = (const unsigned char *)rip;
-    if (tsc_active && code && code[0] == 0x0f && code[1] == 0x31) {
+    if (!si || !(si->si_code == SI_KERNEL || (unsigned long)si->si_addr == rip)) {
+        cpuid_chain(sig, si, uctx);
+        return;
+    }
+    if (tsc_active && code && code[0] == 0x0f && code[1] == 0x31 && (rip & 0xfff) <= 0xffe) {
         unsigned long long v = tsc_in_vdso(rip) ? tsc_read_real() : tsc_fake_value();
         uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(unsigned)(v & 0xffffffffULL);
         uc->uc_mcontext.gregs[REG_RDX] = (greg_t)(unsigned)(v >> 32);
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + 2);
         return;
     }
-    if (tsc_active && code && code[0] == 0x0f && code[1] == 0x01 && code[2] == 0xf9) {
+    if (tsc_active && code && code[0] == 0x0f && code[1] == 0x01 && (rip & 0xfff) <= 0xffd && code[2] == 0xf9) {
         int vdso = tsc_in_vdso(rip);
         unsigned long long v = vdso ? tsc_read_real() : tsc_fake_value();
         uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(unsigned)(v & 0xffffffffULL);
@@ -1004,45 +1065,103 @@ static void cpuid_segv_handler(int sig, siginfo_t *si, void *uctx) {
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + 3);
         return;
     }
-    if (cpuid_active && code && code[0] == 0x0f && code[1] == 0xa2) {
-        unsigned leaf = (unsigned)uc->uc_mcontext.gregs[REG_RAX];
-        unsigned sub = (unsigned)uc->uc_mcontext.gregs[REG_RCX];
-        syscall(SYS_arch_prctl, ARCH_SET_CPUID, 1);
-        unsigned a = 0, b = 0, c = 0, d = 0;
-        cpuid_raw(leaf, sub, &a, &b, &c, &d);
-        syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0);
-        if (leaf == 0) {
-            a = 0x16;
-            const char *v = cpuid_vendor;
-            memcpy(&b, v, 4);
-            memcpy(&d, v + 4, 4);
-            memcpy(&c, v + 8, 4);
-        } else if (leaf == 1) {
-            a = (cpuid_stepping & 0xf) | ((cpuid_model & 0xf) << 4) | ((cpuid_family & 0xf) << 8) |
-                (3u << 12) | (((cpuid_model >> 4) & 0xf) << 16) | (((cpuid_family >> 4) & 0xff) << 20);
-            if (cpuid_hide_hv) c &= ~(1u << 31);
-        } else if (leaf >= 0x40000000u && leaf <= 0x400000ffu) {
-            if (cpuid_hide_hv) { a = b = c = d = 0; }
-        } else if (leaf == 0x80000000u) {
-            if (a < 0x80000004u) a = 0x80000004u;
-        } else if (leaf >= 0x80000002u && leaf <= 0x80000004u) {
-            size_t off = (size_t)(leaf - 0x80000002u) * 16u;
-            char tmp[64];
-            memset(tmp, 0, sizeof(tmp));
-            memcpy(tmp, cpuid_brand, sizeof(cpuid_brand) - 1);
-            memcpy(&a, tmp + off, 4);
-            memcpy(&b, tmp + off + 4, 4);
-            memcpy(&c, tmp + off + 8, 4);
-            memcpy(&d, tmp + off + 12, 4);
-        }
-        uc->uc_mcontext.gregs[REG_RAX] = a;
-        uc->uc_mcontext.gregs[REG_RBX] = b;
-        uc->uc_mcontext.gregs[REG_RCX] = c;
-        uc->uc_mcontext.gregs[REG_RDX] = d;
-        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + 2);
-        return;
+    if (cpuid_active && code && code[0] == 0x0f && code[1] == 0xa2 && (rip & 0xfff) <= 0xffe) {
+        if (cpuid_emulate(uc)) return;
     }
     cpuid_chain(sig, si, uctx);
+}
+
+static void cpuid_trap_chain(int sig, siginfo_t *si, void *uctx) {
+    if (cpuid_app_sigtrap_set) {
+        if ((cpuid_app_sigtrap.sa_flags & SA_SIGINFO) && cpuid_app_sigtrap.sa_sigaction) {
+            cpuid_app_sigtrap.sa_sigaction(sig, si, uctx);
+            return;
+        }
+        if (cpuid_app_sigtrap.sa_handler && cpuid_app_sigtrap.sa_handler != SIG_DFL && cpuid_app_sigtrap.sa_handler != SIG_IGN) {
+            cpuid_app_sigtrap.sa_handler(sig);
+            return;
+        }
+        if (cpuid_app_sigtrap.sa_handler == SIG_IGN) return;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, NULL);
+}
+
+/* SIGTRAP handler for the int3-patching fallback (no kernel CPUID faulting):
+ * CPUID was replaced with CC 90 (int3 + nop, same 2-byte length). int3 is a
+ * trap, so RIP already points one byte past the CC; rewind, emulate, resume. */
+static void cpuid_sigtrap_handler(int sig, siginfo_t *si, void *uctx) {
+    (void)sig; (void)si;
+    ucontext_t *uc = (ucontext_t *)uctx;
+    if (!uc) { cpuid_trap_chain(sig, si, uctx); return; }
+    unsigned long rip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
+    unsigned lo = (unsigned)(rip & 0xfff);
+    if (rip > 1 && lo >= 1 && lo <= 0xffd) {
+        const unsigned char *code = (const unsigned char *)(rip - 1);
+        if (code[0] == 0xcc && code[1] == 0x90) {
+            uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip - 1); /* rewind to CC */
+            cpuid_emulate(uc); /* sets outputs and RIP = (rip-1)+2 */
+            return;
+        }
+    }
+    cpuid_trap_chain(sig, si, uctx);
+}
+
+static void cpuid_detect_own(void) {
+    Dl_info info;
+    if (dladdr((void *)&cpuid_raw, &info) && info.dli_fname) {
+        snprintf(cpuid_own_path, sizeof(cpuid_own_path), "%s", info.dli_fname);
+        cpuid_own_path_set = 1;
+    }
+}
+
+/* Patch every CPUID instruction (0F A2) in this process's private executable
+ * mappings with CC 90 via /proc/self/mem. Writes to private mappings trigger
+ * COW: files on disk are never touched. Our own text (which contains the real
+ * CPUID read used for emulation) and kernel-provided pages are skipped. */
+static void cpuid_patch_region(int fd, unsigned long start, unsigned long end) {
+    unsigned char buf[8192];
+    unsigned long a = start;
+    while (a + 2 <= end) {
+        size_t want = end - a;
+        if (want > sizeof(buf)) want = sizeof(buf);
+        ssize_t r = pread(fd, buf, want, (off_t)a);
+        if (r < 2) break;
+        size_t n = (size_t)r;
+        for (size_t i = 0; i + 1 < n; i++) {
+            if (buf[i] == 0x0f && buf[i + 1] == 0xa2) {
+                unsigned char nb[2] = { 0xcc, 0x90 };
+                pwrite(fd, nb, 2, (off_t)(a + i));
+                i++;
+            }
+        }
+        /* overlap the chunk boundary by one byte so a 0F A2 pair split across
+         * two reads is still found */
+        a += (n == want && a + n < end) ? n - 1 : n;
+    }
+}
+
+static void cpuid_patch_all(void) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    int fd = raw_open("/proc/self/mem", O_RDWR, 0);
+    if (fd < 0) { fclose(f); return; }
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long s = 0, e = 0;
+        char perms[8] = "";
+        if (sscanf(line, "%lx-%lx %7s", &s, &e, perms) != 3) continue;
+        if (!strchr(perms, 'x')) continue;
+        if (!strchr(perms, 'p')) continue; /* never touch shared mappings */
+        if (strstr(line, "[vdso]") || strstr(line, "[vvar]") || strstr(line, "[vsyscall]")) continue;
+        if (cpuid_own_path_set && strstr(line, cpuid_own_path)) continue;
+        cpuid_patch_region(fd, s, e);
+    }
+    close(fd);
+    fclose(f);
 }
 
 int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
@@ -1059,6 +1178,16 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
         if (oldact) *oldact = cpuid_app_sigsegv_set ? cpuid_app_sigsegv : cpuid_prev_sigsegv;
         return 0;
     }
+    if (cpuid_trap_active && signum == SIGTRAP && !cpuid_installing) {
+        if (act) {
+            cpuid_app_sigtrap = *act;
+            cpuid_app_sigtrap_set = 1;
+            if (oldact) *oldact = cpuid_prev_sigtrap;
+            return 0;
+        }
+        if (oldact) *oldact = cpuid_app_sigtrap_set ? cpuid_app_sigtrap : cpuid_prev_sigtrap;
+        return 0;
+    }
     return real_sigaction(signum, act, oldact);
 }
 
@@ -1072,9 +1201,27 @@ sighandler_t_alias signal(int signum, sighandler_t_alias handler) {
         if (sigaction(signum, &sa, &old) != 0) return SIG_ERR;
         return old.sa_handler;
     }
+    if (cpuid_trap_active && signum == SIGTRAP) {
+        struct sigaction sa, old;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handler;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(signum, &sa, &old) != 0) return SIG_ERR;
+        return old.sa_handler;
+    }
     static sighandler_t_alias (*real_signal)(int, sighandler_t_alias) = NULL;
     if (!real_signal) real_signal = (sighandler_t_alias (*)(int, sighandler_t_alias))dlsym(RTLD_NEXT, "signal");
     return real_signal ? real_signal(signum, handler) : SIG_ERR;
+}
+
+/* Libraries loaded after startup (dlopen) contain CPUID instructions that the
+ * initial scan could not see; re-patch on every successful dlopen. */
+void *dlopen(const char *file, int flags) {
+    static void *(*real_dlopen)(const char *, int) = NULL;
+    if (!real_dlopen) real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    void *h = real_dlopen ? real_dlopen(file, flags) : NULL;
+    if (h && cpuid_trap_active) cpuid_patch_all();
+    return h;
 }
 
 static void spoof_cpuid_init(void) {
@@ -1119,12 +1266,33 @@ static void spoof_cpuid_init(void) {
         cpuid_app_sigsegv_set = 1;
     }
     cpuid_installing = 1;
-    if (syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0) != 0) {
-        real_sigaction(SIGSEGV, &cpuid_prev_sigsegv, NULL);
+    if (syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0) == 0) {
         cpuid_installing = 0;
+        cpuid_faulting = 1;
+        cpuid_active = 1;
         return;
     }
     cpuid_installing = 0;
+    /* No kernel CPUID faulting (e.g. AMD without CpuidUserDis): fall back to
+     * patching CPUID instructions (0F A2 -> CC 90) in this process's private
+     * executable mappings and emulating on SIGTRAP. Pages we cannot write
+     * simply keep executing the real instruction. */
+    const char *pv = getenv("SANDBOX_SPOOF_CPUID_PATCH");
+    if (pv && strcmp(pv, "0") == 0) return;
+    if (real_sigaction(SIGSEGV, &cpuid_prev_sigsegv, NULL) != 0) return;
+    struct sigaction ts;
+    memset(&ts, 0, sizeof(ts));
+    ts.sa_sigaction = cpuid_sigtrap_handler;
+    ts.sa_flags = SA_SIGINFO;
+    sigemptyset(&ts.sa_mask);
+    if (real_sigaction(SIGTRAP, &ts, &cpuid_prev_sigtrap) != 0) return;
+    if (cpuid_prev_sigtrap.sa_handler != SIG_DFL && cpuid_prev_sigtrap.sa_handler != SIG_IGN) {
+        cpuid_app_sigtrap = cpuid_prev_sigtrap;
+        cpuid_app_sigtrap_set = 1;
+    }
+    cpuid_detect_own();
+    cpuid_patch_all();
+    cpuid_trap_active = 1;
     cpuid_active = 1;
 }
 static void tsc_apply_thread(void) {
@@ -1176,7 +1344,7 @@ static void spoof_tsc_init(void) {
     static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *) = NULL;
     if (!real_sigaction) real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
     if (!real_sigaction) return;
-    if (!cpuid_active) {
+    if (!cpuid_faulting) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = cpuid_segv_handler;
@@ -1191,7 +1359,7 @@ static void spoof_tsc_init(void) {
     tsc_installing = 1;
     if (prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0) != 0) {
         tsc_installing = 0;
-        if (!cpuid_active) real_sigaction(SIGSEGV, &cpuid_prev_sigsegv, NULL);
+        if (!cpuid_faulting) real_sigaction(SIGSEGV, &cpuid_prev_sigsegv, NULL);
         return;
     }
     tsc_installing = 0;

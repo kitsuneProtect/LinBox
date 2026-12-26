@@ -6,8 +6,14 @@
  *   sandbox-nethelper setup --box NAME --pid PID --bridge BR --veth VETH
  *       --peer PEER --table TABLE --gateway GW --prefix PREFIX
  *   sandbox-nethelper teardown --box NAME --bridge BR --veth VETH --table TABLE
+ *   sandbox-nethelper tap-setup --box NAME --pid PID --tap TAP --bridge BR
+ *                                 --table TABLE
+ *   sandbox-nethelper tap-teardown --box NAME --tap TAP --table TABLE
  *
- * All arguments are strictly validated. The helper only creates/removes a veth
+ * tap-setup creates a TAP device, attaches it to the (existing) host bridge and
+ * moves it into the target namespace as eth0 — no NAT, the box addresses the
+ * bridge subnet directly (staticIp). All arguments are strictly validated. The
+ * helper only creates/removes a veth
  * pair, adds the peer (renamed eth0) to the target namespace, maintains a
  * bridge address, forwarding sysctls and one per-box nftables NAT/forward table.
  * No shell is invoked; child processes receive a sanitized environment.
@@ -85,6 +91,16 @@ static int valid_bridge(const char *s) {
   if (n > 2) return 0;
   for (size_t i = 0; i < n; i++) {
     if (!isdigit((unsigned char)rest[i])) return 0;
+  }
+  return 1;
+}
+
+static int valid_iface_name(const char *s) {
+  size_t n = strlen(s);
+  if (n < 1 || n > 15) return 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (!isalnum(c) && c != '.' && c != '_' && c != '-') return 0;
   }
   return 1;
 }
@@ -278,6 +294,7 @@ static void remove_veth(const char *veth) {
 struct Args {
   const char *box;
   const char *bridge;
+  const char *tap;
   const char *veth;
   const char *peer;
   const char *table;
@@ -309,23 +326,38 @@ static int parse_args(int argc, char **argv, struct Args *a) {
   return 0;
 }
 
-static int validate_common(const struct Args *a, int need_pid) {
+static int validate_common(const struct Args *a, int need_pid, int is_tap) {
   if (!a->box || !valid_box(a->box)) {
     msg("invalid --box");
     return -1;
   }
-  if (!a->bridge || !valid_bridge(a->bridge)) {
-    msg("invalid --bridge (expected sandbox, sandbox0..sandbox99)");
-    return -1;
-  }
   uint32_t h = box_hash(a->box);
-  if (!a->veth || !matches_hash_name(a->veth, "sbx", h)) {
-    msg("invalid --veth (must match sbx<hash> for --box)");
-    return -1;
-  }
-  if (!a->table || !matches_hash_name(a->table, "sbxv", h)) {
-    msg("invalid --table (must match sbxv<hash> for --box)");
-    return -1;
+  if (is_tap) {
+    if (!a->tap || !matches_hash_name(a->tap, "sbx", h)) {
+      msg("invalid --tap (must match sbx<hash> for --box)");
+      return -1;
+    }
+    if (!a->bridge || !valid_iface_name(a->bridge)) {
+      msg("invalid --bridge (existing host bridge, 1..15 chars)");
+      return -1;
+    }
+    if (!a->table || !matches_hash_name(a->table, "sbxt", h)) {
+      msg("invalid --table (must match sbxt<hash> for --box)");
+      return -1;
+    }
+  } else {
+    if (!a->bridge || !valid_bridge(a->bridge)) {
+      msg("invalid --bridge (expected sandbox, sandbox0..sandbox99)");
+      return -1;
+    }
+    if (!a->veth || !matches_hash_name(a->veth, "sbx", h)) {
+      msg("invalid --veth (must match sbx<hash> for --box)");
+      return -1;
+    }
+    if (!a->table || !matches_hash_name(a->table, "sbxv", h)) {
+      msg("invalid --table (must match sbxv<hash> for --box)");
+      return -1;
+    }
   }
   if (need_pid) {
     if (!a->peer || !matches_hash_name(a->peer, "sbxp", h)) {
@@ -389,6 +421,76 @@ static int validate_common(const struct Args *a, int need_pid) {
       return -1;
     }
   }
+  return 0;
+}
+
+static int do_tap_setup(const struct Args *a) {
+  /* The bridge must already exist on the host (a LAN bridge, libvirt br0, ...).
+   * The helper never creates arbitrary bridges for tap mode. */
+  if (!iface_exists(a->bridge)) {
+    msg("bridge %s does not exist (tap mode attaches to an existing bridge)", a->bridge);
+    return -1;
+  }
+  remove_veth(a->tap); /* stale tap from a previous run */
+  const char *add[] = {ip_bin, "tuntap", "add", "dev", a->tap, "mode", "tap", NULL};
+  if (run_cmd(add) != 0) {
+    msg("failed to create tap device %s", a->tap);
+    return -1;
+  }
+  const char *master[] = {ip_bin, "link", "set", "dev", a->tap, "master", a->bridge, NULL};
+  if (run_cmd(master) != 0) {
+    msg("failed to attach %s to bridge %s", a->tap, a->bridge);
+    remove_veth(a->tap);
+    return -1;
+  }
+  const char *up[] = {ip_bin, "link", "set", "dev", a->tap, "up", NULL};
+  if (run_cmd(up) != 0) {
+    msg("failed to bring %s up", a->tap);
+    remove_veth(a->tap);
+    return -1;
+  }
+  const char *movens[] = {ip_bin, "link", "set", "dev", a->tap, "netns", a->pid, NULL};
+  if (run_cmd(movens) != 0) {
+    msg("failed to move %s into network namespace of pid %s", a->tap, a->pid);
+    remove_veth(a->tap);
+    return -1;
+  }
+  const char *rename_argv[] = {
+    nsenter_bin, "-t", a->pid, "-n", "--preserve-credentials", "--",
+    ip_bin, "link", "set", "dev", a->tap, "name", "eth0", NULL,
+  };
+  if (run_cmd(rename_argv) != 0) {
+    msg("failed to rename %s to eth0 inside the namespace", a->tap);
+    remove_veth(a->tap);
+    return -1;
+  }
+  return 0;
+}
+
+static int do_tap_teardown(const struct Args *a) {
+  /* Same ownership rule as veth teardown: only the creating user (or root). */
+  char state_path[256];
+  snprintf(state_path, sizeof(state_path), "/run/sandbox-nethelper/%s.uid", a->table);
+  struct stat st;
+  uid_t creator = 0;
+  int have_state = 0;
+  if (stat(state_path, &st) == 0 && S_ISREG(st.st_mode)) {
+    creator = st.st_uid;
+    have_state = 1;
+  }
+  uid_t caller = getuid();
+  if (caller != 0) {
+    if (!have_state) {
+      msg("tap teardown of %s denied: no ownership record", a->table);
+      return -1;
+    }
+    if (caller != creator) {
+      msg("tap teardown of %s denied: created by uid %u", a->table, (unsigned)creator);
+      return -1;
+    }
+  }
+  remove_veth(a->tap);
+  unlink(state_path);
   return 0;
 }
 
@@ -567,10 +669,10 @@ static int do_teardown(const struct Args *a) {
   return 0;
 }
 
-static int write_state_file(const struct Args *a) {
+static int write_state_file_key(const char *key) {
   mkdir("/run/sandbox-nethelper", 0755);
   char state_path[256];
-  snprintf(state_path, sizeof(state_path), "/run/sandbox-nethelper/%s.uid", a->table);
+  snprintf(state_path, sizeof(state_path), "/run/sandbox-nethelper/%s.uid", key);
   FILE *f = fopen(state_path, "w");
   if (!f) return -1;
   fprintf(f, "%u\n", (unsigned)getuid());
@@ -581,6 +683,10 @@ static int write_state_file(const struct Args *a) {
     /* best effort: the file is owned by root otherwise */
   }
   return 0;
+}
+
+static int write_state_file(const struct Args *a) {
+  return write_state_file_key(a->table);
 }
 
 int main(int argc, char **argv) {
@@ -598,7 +704,9 @@ int main(int argc, char **argv) {
   }
   int is_setup = !strcmp(argv[1], "setup");
   int is_teardown = !strcmp(argv[1], "teardown");
-  if (!is_setup && !is_teardown) {
+  int is_tap_setup = !strcmp(argv[1], "tap-setup");
+  int is_tap_teardown = !strcmp(argv[1], "tap-teardown");
+  if (!is_setup && !is_teardown && !is_tap_setup && !is_tap_teardown) {
     msg("unknown command");
     return 2;
   }
@@ -607,7 +715,17 @@ int main(int argc, char **argv) {
     msg("invalid arguments");
     return 2;
   }
-  if (validate_common(&args, is_setup) != 0) return 2;
+  if (is_tap_setup || is_tap_teardown) {
+    if (validate_common(&args, is_tap_setup, 1) != 0) return 2;
+    if (is_tap_setup) {
+      if (do_tap_setup(&args) != 0) return 1;
+      write_state_file_key(args.table);
+    } else {
+      if (do_tap_teardown(&args) != 0) return 1;
+    }
+    return 0;
+  }
+  if (validate_common(&args, is_setup, 0) != 0) return 2;
   if (is_setup) {
     if (do_setup(&args) != 0) return 1;
     write_state_file(&args);

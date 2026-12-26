@@ -8,6 +8,7 @@ import {
   openSync,
   closeSync,
   copyFileSync,
+  readSync,
   readFileSync,
   writeFileSync,
   appendFileSync,
@@ -79,6 +80,7 @@ import {
   spoofShimEnv,
   spoofTcpMss,
   spoofTcpSysctls,
+  spoofTcpRelayOptions,
   spoofingForcesNestedWayland,
   spoofingMaskPaths,
   spoofingSuppressesGpuPassthrough,
@@ -339,6 +341,87 @@ export function ensureTransProxyBin(): string | null {
   }
 }
 
+export function ensureSeccompRunBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-seccomp-run.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-seccomp-run", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+const SHELL_METACHARS = /[\\'"`$|;&<>(){}[\]*?~^\n\r\t]/;
+
+/** True when the file is an ELF64 executable without PT_INTERP (statically linked). */
+export function isStaticElf(filePath: string): boolean {
+  try {
+    const fd = openSync(filePath, "r");
+    try {
+      const head = Buffer.alloc(64);
+      if (readSync(fd, head, 0, 64, 0) < 64) return false;
+      if (head.readUInt32LE(0) !== 0x464c457f || head[4] !== 2 /* ELFCLASS64 */) return false;
+      const phoff = Number(head.readBigUInt64LE(0x20));
+      const phentsize = head.readUInt16LE(0x36);
+      const phnum = head.readUInt16LE(0x38);
+      if (!phoff || phnum === 0 || phentsize < 56) return false;
+      const phdrs = Buffer.alloc(phentsize * phnum);
+      const got = readSync(fd, phdrs, 0, phdrs.length, phoff);
+      if (got < phentsize) return false;
+      for (let i = 0; i < phnum; i++) {
+        const type = phdrs.readUInt32LE(i * phentsize);
+        if (type === 3 /* PT_INTERP */) return false;
+      }
+      /* No interpreter: statically linked (glibc-static, musl, Go). */
+      return true;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wrap a plain "static binary + args" command with the seccomp user-notif
+ * supervisor so spoofing works without the LD_PRELOAD shim. Returns null when
+ * the command is a shell string (metacharacters/quotes) or the target is not
+ * a static ELF — those keep the classic /bin/sh -c path.
+ */
+function staticSupervisorWrap(config: BoxConfig, rawCommand: string): string[] | null {
+  const dbg = process.env.SANDBOX_SECCOMP_DEBUG === "1";
+  if (dbg) console.error(`[seccomp-run] check: ${rawCommand.slice(0, 120)}`);
+  const reject = (why: string): null => {
+    if (dbg) console.error(`[seccomp-run] skip: ${why}`);
+    return null;
+  };
+  if (process.env.SANDBOX_SECCOMP_NOTIF === "0") return reject("kill-switch");
+  const sp = config.spoofing;
+  if (!sp?.enabled) return reject("spoofing disabled");
+  const trimmed = rawCommand.trim();
+  if (!trimmed || SHELL_METACHARS.test(trimmed)) return reject("shell metacharacters");
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length === 0) return reject("empty");
+  const target = tokens[0];
+  if (!target.startsWith("/")) return reject("relative target");
+  /* Map the in-box user home to its host storage so the ELF can be checked. */
+  const user = resolveBoxUser(config);
+  let hostPath: string = target;
+  if (user.enabled && (target === user.home || target.startsWith(`${user.home}/`))) {
+    const rel = target.slice(user.home.length).replace(/^\/+/, "");
+    hostPath = path.join(boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption)).root, "home-lower", rel);
+  }
+  if (!isStaticElf(hostPath)) return reject(`not a static ELF: ${hostPath}`);
+  return ["/tmp/.sandbox-seccomp-run", "--", ...tokens];
+}
+
 export function ensureLauncherBin(): string | null {
   const src = fileURLToPath(new URL("../native/sandbox-launcher.c", import.meta.url));
   const bin = fileURLToPath(new URL("../bin/sandbox-launcher", import.meta.url));
@@ -498,14 +581,14 @@ function resolveManagedBackend(network: NetworkConfig): ActiveNetworkBackend {
     }
     return "slirp4netns";
   }
-  if (requested === "veth") {
+  if (requested === "veth" || requested === "tap") {
     if (!findNetHelper()) {
       throw new RpcError(
         "NETWORK_HELPER",
-        "veth backend requires a privileged sandbox-nethelper (install packages/daemon/bin/sandbox-nethelper setuid root or set SANDBOX_NETHELPER)",
+        `${requested} backend requires a privileged sandbox-nethelper (install packages/daemon/bin/sandbox-nethelper setuid root or set SANDBOX_NETHELPER)`,
       );
     }
-    return "veth";
+    return requested;
   }
   if (findPasta()) return "pasta";
   if (findSlirp4netns()) return "slirp4netns";
@@ -775,6 +858,7 @@ async function startHostTlsHelper(
     readyFile: plan.readyFile,
     mark: 0,
     enforceRules: false,
+    spoofTcp: spoofTcpRelayOptions(config),
   });
   try {
     unlinkSync(plan.readyFile);
@@ -967,7 +1051,7 @@ function hostPulseCookie(): string | null {
   return null;
 }
 
-function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnvUrl?: string): Record<string, string> {
+export function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnvUrl?: string): Record<string, string> {
   const user = resolveBoxUser(config);
   const home = user.enabled ? user.home : homePath();
   const name = user.enabled ? user.name : userName();
@@ -987,9 +1071,11 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
     const waylandName =
       desktop?.wayland?.displayName ?? (gui.wayland && config.gui.wayland && !policy.nestedWayland ? gui.wayland.name : undefined);
     if (waylandName) env.WAYLAND_DISPLAY = waylandName;
-    const x11Allowed = (desktop ? desktop.effectiveX11 : policy.x11) && !spoofingSuppressesX11(config);
+    const x11Allowed = desktop?.x11
+      ? true /* spoofing X proxy is in front of the socket */
+      : (desktop ? desktop.effectiveX11 : policy.x11) && !spoofingSuppressesX11(config);
     if (x11Allowed && gui.x11Dir && gui.display) {
-      env.DISPLAY = gui.display;
+      env.DISPLAY = desktop?.x11 ? ":0" : gui.display;
       if (gui.xauthority) env.XAUTHORITY = user.enabled ? "/tmp/.sandbox-xauthority" : gui.xauthority;
     }
     const audioPolicy = desktop?.audioPolicy ?? policy.audioPolicy;
@@ -1558,7 +1644,7 @@ function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): vo
   }
 }
 
-function ensureSeccompFile(name: string, config: BoxConfig): string {
+function ensureSeccompFile(name: string, config: BoxConfig, allowProcessVm = false): string {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
   const file = path.join(p.root, "seccomp.bpf");
@@ -1566,6 +1652,7 @@ function ensureSeccompFile(name: string, config: BoxConfig): string {
     config.security.disableUserns,
     config.security.seccompMode === "allowlist",
     Boolean(config.spoofing?.enabled && config.spoofing.disks.enabled),
+    allowProcessVm,
   );
   let current: Uint8Array | null = null;
   try {
@@ -1619,6 +1706,8 @@ function buildBwrapArgs(
   opts?: { proxyEnvUrl?: string; tlsProxyUrl?: string },
 ): string[] {
   const name = config.name;
+  const rawCommand = commandOverride ?? config.command;
+  const staticWrap = staticSupervisorWrap(config, rawCommand);
   const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   ensureDir(p.root);
   ensureDir(p.upper);
@@ -1694,7 +1783,9 @@ function buildBwrapArgs(
 
   if (config.gui.enabled) {
     const audioPolicy = desktop?.audioPolicy ?? guiPolicy.audioPolicy;
-    const x11Allowed = (desktop ? desktop.effectiveX11 : guiPolicy.x11) && !spoofingSuppressesX11(config);
+    const x11Allowed = desktop?.x11
+      ? true /* spoofing X proxy is in front of the socket */
+      : (desktop ? desktop.effectiveX11 : guiPolicy.x11) && !spoofingSuppressesX11(config);
     const clipboardHost = (desktop?.clipboard ?? guiPolicy.clipboard) === "host";
     if (config.gui.wayland) {
       if (desktop?.wayland) {
@@ -1710,7 +1801,14 @@ function buildBwrapArgs(
       }
     }
     if (x11Allowed && gui.x11Dir && gui.display) {
-      args.push("--dir", "/tmp/.X11-unix", "--chmod", "1777", "/tmp/.X11-unix", "--bind", gui.x11Dir, "/tmp/.X11-unix");
+      const proxied = desktop?.x11;
+      if (proxied) {
+        /* Spoofing proxy replaces the host X socket: bind the proxy socket as
+         * the box display socket (X0) so RandR/EDID replies are rewritten. */
+        args.push("--dir", "/tmp/.X11-unix", "--chmod", "1777", "/tmp/.X11-unix", "--bind", proxied.socketPath, proxied.insidePath);
+      } else {
+        args.push("--dir", "/tmp/.X11-unix", "--chmod", "1777", "/tmp/.X11-unix", "--bind", gui.x11Dir, "/tmp/.X11-unix");
+      }
       if (userMode && gui.xauthority && existsSync(gui.xauthority)) {
         const xauth = path.join(p.root, "xauthority");
         writeFileSync(xauth, readFileSync(gui.xauthority), { mode: 0o444 });
@@ -1994,7 +2092,7 @@ function buildBwrapArgs(
   }
 
   if (config.security.seccomp) {
-    const bpf = ensureSeccompFile(name, config);
+    const bpf = ensureSeccompFile(name, config, Boolean(staticWrap));
     args.push("--ro-bind", bpf, "/tmp/.sandbox-seccomp.bpf");
     if (seccompFd !== undefined) {
       args.push("--seccomp", String(seccompFd));
@@ -2013,6 +2111,9 @@ function buildBwrapArgs(
 
   for (const [key, value] of Object.entries(boxEnv(config, gui, opts?.tlsProxyUrl ?? opts?.proxyEnvUrl))) {
     args.push("--setenv", key, value);
+  }
+  if (process.env.SANDBOX_SECCOMP_DEBUG) {
+    args.push("--setenv", "SANDBOX_SECCOMP_DEBUG", process.env.SANDBOX_SECCOMP_DEBUG);
   }
   if (shimLib) {
     args.push("--setenv", "LD_PRELOAD", "/tmp/.sandbox-audit.so");
@@ -2036,11 +2137,44 @@ function buildBwrapArgs(
   const workDir = config.workingDir && existsSync(config.workingDir) ? config.workingDir : sandboxHome(config);
   args.push("--chdir", workDir);
 
-  const rawCommand = commandOverride ?? config.command;
+  const initWrap = supervisor ? ["/tmp/.sandbox-init", "--"] : [];
+  if (staticWrap) {
+    const runBin = ensureSeccompRunBin();
+    if (!runBin) {
+      throw new RpcError("LAUNCHER_FAILED", "Failed to build sandbox-seccomp-run helper (gcc is required)");
+    }
+    args.push("--ro-bind", runBin, "/tmp/.sandbox-seccomp-run");
+    /* bubblewrap drops all capabilities before exec; the supervisor needs
+     * PTRACE_MODE_ATTACH on the target (process_vm_*, /proc/pid/mem). */
+    args.push("--cap-add", "CAP_SYS_PTRACE");
+    const supArgs: string[] = [];
+    if (userMode && user.insideUid > 0) {
+      /* The supervisor drops privileges for the target itself (it must stay
+       * privileged — uid 0 in the box userns or CAP_SYS_PTRACE — for ptrace). */
+      supArgs.push("--uid", String(user.insideUid));
+      if (user.insideGid > 0) supArgs.push("--gid", String(user.insideGid));
+      if (config.limits.processMemoryMb && config.limits.processMemoryMb > 0) {
+        supArgs.push("--mem-mb", String(Math.floor(config.limits.processMemoryMb)));
+      }
+    } else if (config.limits.processMemoryMb && config.limits.processMemoryMb > 0) {
+      supArgs.push("--mem-mb", String(Math.floor(config.limits.processMemoryMb)));
+    }
+    const targetQuoted = staticWrap.slice(2).map(shellQuote).join(" ");
+    const command = tlsPlan
+      ? `if [ -x ${tlsPlan.setupInBox} ]; then ${tlsPlan.setupInBox}; fi; exec ${targetQuoted}`
+      : `exec ${targetQuoted}`;
+    if (userMode) {
+      /* Skip the launcher: it would drop caps before the supervisor runs.
+       * The target gets uid/gid/rlimit from the supervisor's child instead. */
+      args.push("--", ...initWrap, "/tmp/.sandbox-seccomp-run", ...supArgs, "/bin/sh", "-c", command);
+    } else {
+      args.push("--", "/tmp/.sandbox-seccomp-run", ...supArgs, ...launcherArgs(config), ...initWrap, "/bin/sh", "-c", command);
+    }
+    return args;
+  }
   const command = tlsPlan
     ? `if [ -x ${tlsPlan.setupInBox} ]; then ${tlsPlan.setupInBox}; fi; exec /bin/sh -c ${shellQuote(rawCommand)}`
     : rawCommand;
-  const initWrap = supervisor ? ["/tmp/.sandbox-init", "--"] : [];
   if (supervisor && launcherUserActive(config)) {
     // The supervisor must stay at uid 0 in the outer user namespace (host daemon UID) for nsenter;
     // the child launcher drops to the sandbox user.
@@ -2125,6 +2259,11 @@ interface PreparedManagedNetwork {
   pasta?: { bin: string; args: string[] };
   slirp?: { bin: string; apiSock: string };
   veth?: {
+    helper: string;
+    setupArgs: (agentPid: number) => string[];
+    teardownArgs: string[];
+  };
+  tap?: {
     helper: string;
     setupArgs: (agentPid: number) => string[];
     teardownArgs: string[];
@@ -2217,6 +2356,7 @@ async function prepareManagedNetwork(
       readyFile: tlsPlan.readyFile,
       mark: 3,
       enforceRules: true,
+      spoofTcp: spoofTcpRelayOptions(config),
       rules: config.network.rules.map((r) => ({
         action: r.action,
         cidr: r.cidr,
@@ -2260,7 +2400,7 @@ async function prepareManagedNetwork(
   const backendPorts: NetworkConfig["ports"] = [];
   const privilegedRelays: PrivilegedRelaySpec[] = [];
   const usedLocalPorts = new Set<string>();
-  if (backend !== "veth") {
+  if (backend !== "veth" && backend !== "tap") {
     for (const port of config.network.ports) {
       if (needsPrivilegedRelay(config, port, privHelper)) {
         if (!privHelper) {
@@ -2337,7 +2477,7 @@ async function prepareManagedNetwork(
     networkSetup:
       backend === "slirp4netns"
         ? { backend, iface: "tap0" }
-        : backend === "veth"
+        : backend === "veth" || backend === "tap"
           ? {
               backend,
               iface: "eth0",
@@ -2392,6 +2532,7 @@ async function prepareManagedNetwork(
   let pasta: PreparedManagedNetwork["pasta"];
   let slirp: PreparedManagedNetwork["slirp"];
   let veth: PreparedManagedNetwork["veth"];
+  let tap: PreparedManagedNetwork["tap"];
   let spawnCommand: string[];
   if (backend === "pasta") {
     const bin = findPasta();
@@ -2421,6 +2562,38 @@ async function prepareManagedNetwork(
       /* ignore */
     }
     slirp = { bin, apiSock };
+    spawnCommand = managedOuter
+      ? [findUnshare(), ...userMapUnshareArgs(managedUser), "--net", "--", ...agentCommand]
+      : [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
+  } else if (backend === "tap") {
+    const helper = findNetHelper();
+    if (!helper) {
+      throw new RpcError(
+        "NETWORK_HELPER",
+        "tap backend requires a privileged sandbox-nethelper (install packages/daemon/bin/sandbox-nethelper setuid root or set SANDBOX_NETHELPER)",
+      );
+    }
+    const h = boxHashHex(name);
+    const tapName = `sbx${h}`;
+    const table = `sbxt${h}`;
+    const bridge = config.network.tapBridge?.trim() || "br0";
+    tap = {
+      helper,
+      setupArgs: (agentPid: number) => [
+        "tap-setup",
+        "--box",
+        name,
+        "--pid",
+        String(agentPid),
+        "--tap",
+        tapName,
+        "--bridge",
+        bridge,
+        "--table",
+        table,
+      ],
+      teardownArgs: ["tap-teardown", "--box", name, "--tap", tapName, "--table", table],
+    };
     spawnCommand = managedOuter
       ? [findUnshare(), ...userMapUnshareArgs(managedUser), "--net", "--", ...agentCommand]
       : [findUnshare(), "--user", "--map-root-user", "--net", "--", ...agentCommand];
@@ -2485,6 +2658,7 @@ async function prepareManagedNetwork(
     pasta,
     slirp,
     veth,
+    tap,
     agentCommand: spawnCommand,
     agentConfigPath: paths.netnsJson,
     pidFile: paths.pidFile,
@@ -2553,10 +2727,11 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
     }
   };
   const teardownVeth = () => {
-    if (!vethSetupDone || !prep.veth) return;
+    if (!vethSetupDone || (!prep.veth && !prep.tap)) return;
     vethSetupDone = false;
+    const nh = prep.veth ?? prep.tap!;
     try {
-      spawnSync(prep.veth.helper, prep.veth.teardownArgs, {
+      spawnSync(nh.helper, nh.teardownArgs, {
         encoding: "utf8",
         timeout: 10000,
         env: { PATH: process.env.PATH || "/usr/bin:/bin" },
@@ -2616,8 +2791,9 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
             `slirp4netns port forward failed: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
-      } else if (prep.veth) {
-        const res = spawnSync(prep.veth.helper, prep.veth.setupArgs(supervisor.pid), {
+      } else if (prep.veth || prep.tap) {
+        const nh = prep.veth ?? prep.tap!;
+        const res = spawnSync(nh.helper, nh.setupArgs(supervisor.pid), {
           encoding: "utf8",
           timeout: 15000,
           env: { PATH: process.env.PATH || "/usr/bin:/bin" },
@@ -2625,7 +2801,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
         if (res.error || res.status !== 0) {
           throw new RpcError(
             "NETWORK_HELPER",
-            `veth helper setup failed: ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
+            `${prep.tap ? "tap" : "veth"} helper setup failed: ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
           );
         }
         vethSetupDone = true;
@@ -2731,9 +2907,9 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
     }
     throw new RpcError("NETWORK_START_FAILED", `Managed network failed to start${tail ? `:\n${tail}` : ""}`);
   }
-  if (prep.veth || prep.privilegedRelays.length > 0) {
+  if (prep.veth || prep.tap || prep.privilegedRelays.length > 0) {
     try {
-      if (prep.veth) {
+      if (prep.veth || prep.tap) {
         relayHandles = await startVethPortRelays(config.network.ports, prep.identity.ip, {
           privHelper: prep.privHelper,
           privAll: prep.privUseAll,
@@ -2893,7 +3069,9 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
   const startedAt = new Date().toISOString();
   const command = commandOverride ?? config.command;
   appendFileSync(p.log, `\n=== ${startedAt} start: ${command} ===\n`);
-  const seccompFd = config.security.seccomp ? openSync(ensureSeccompFile(name, config), "r") : undefined;
+  const seccompFd = config.security.seccomp
+    ? openSync(ensureSeccompFile(name, config, Boolean(staticSupervisorWrap(config, command))), "r")
+    : undefined;
   let tlsProxyUrlValue: string | undefined;
   if (browserTlsEnabled(config) && config.network.mode !== "isolated") {
     try {
@@ -3169,9 +3347,11 @@ async function execManagedBox(
   env: Record<string, string>,
 ): Promise<ExecResult> {
   const name = config.name;
+  console.error(`[execManagedBox] enter ${name} t=${Date.now()}`);
   let prep: PreparedManagedNetwork;
   try {
     prep = await prepareManagedNetwork(name, config, command, true);
+    console.error(`[execManagedBox] prepared t=${Date.now()}`);
   } catch (error) {
     cleanupManagedFiles(name, config);
     return {
@@ -3216,10 +3396,11 @@ async function execManagedBox(
           }
         }
       }
-      if (vethSetupDone && prep.veth) {
+      if (vethSetupDone && (prep.veth || prep.tap)) {
         vethSetupDone = false;
+        const nh = prep.veth ?? prep.tap!;
         try {
-          spawnSync(prep.veth.helper, prep.veth.teardownArgs, {
+          spawnSync(nh.helper, nh.teardownArgs, {
             encoding: "utf8",
             timeout: 10000,
             env: { PATH: process.env.PATH || "/usr/bin:/bin" },
@@ -3387,7 +3568,9 @@ export async function execBox(
       tlsProxyUrlValue = tls?.url || undefined;
       ephemeralTls = true;
     }
-    const seccompFd = config.security.seccomp ? openSync(ensureSeccompFile(config.name, config), "r") : undefined;
+    const seccompFd = config.security.seccomp
+      ? openSync(ensureSeccompFile(config.name, config, Boolean(staticSupervisorWrap(config, command))), "r")
+      : undefined;
     let args: string[];
     try {
       args = buildBwrapArgs(config, command, seccompFd !== undefined ? 3 : undefined, {

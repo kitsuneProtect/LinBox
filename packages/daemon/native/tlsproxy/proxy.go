@@ -839,13 +839,40 @@ func (p *proxyServer) rawRelay(client net.Conn, clientReader io.Reader, prefix [
 
 func (p *proxyServer) dialTCP(ctx context.Context, host, port string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 10 * time.Second, Resolver: p.resolver}
-	if p.cfg.Mark != 0 {
+	if p.cfg.Mark != 0 || p.cfg.SpoofTCP != nil {
 		mark := p.cfg.Mark
+		spoof := p.cfg.SpoofTCP
 		d.Control = func(network, address string, c syscall.RawConn) error {
 			var setErr error
 			if err := c.Control(func(fd uintptr) {
-				if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, mark); e != nil {
-					setErr = e
+				if mark != 0 {
+					if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, mark); e != nil {
+						setErr = e
+					}
+				}
+				// TCP fingerprint reshaping: the remote server sees the
+				// relay's kernel stack, so reshape TTL/MSS/receive window
+				// to the spoofing profile before the handshake starts.
+				if spoof != nil {
+					if spoof.RcvBuf > 0 {
+						if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, spoof.RcvBuf); e != nil {
+							setErr = e
+						}
+					}
+					if spoof.MSS > 0 {
+						if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG, spoof.MSS); e != nil {
+							setErr = e
+						}
+					}
+					if spoof.TTL > 0 {
+						if network == "tcp6" {
+							if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, spoof.TTL); e != nil {
+								setErr = e
+							}
+						} else if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL, spoof.TTL); e != nil {
+							setErr = e
+						}
+					}
 				}
 			}); err != nil {
 				return err

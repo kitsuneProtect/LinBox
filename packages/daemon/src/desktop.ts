@@ -6,7 +6,13 @@ import type { AudioPolicy, BoxConfig, ClipboardPolicy } from "@sandbox/shared";
 import { boxPaths } from "./paths";
 import { RpcError } from "./store";
 import { resolveBoxUser } from "./user";
-import { spoofWaylandArgs, spoofingForcesNestedWayland, spoofingSuppressesX11 } from "./spoofing";
+import { buildSpoofModel, spoofWaylandArgs, spoofingForcesNestedWayland, spoofingSuppressesX11 } from "./spoofing";
+
+function x11SocketName(display: string): string | null {
+  const m = /^:?(\d+)(?:\.\d+)?$/.exec(display.trim());
+  if (!m) return null;
+  return `X${m[1]}`;
+}
 
 export interface DesktopHost {
   name: string;
@@ -16,6 +22,11 @@ export interface DesktopHost {
   effectiveX11: boolean;
   audioPolicy: AudioPolicy;
   clipboard: ClipboardPolicy;
+  x11?: {
+    socketPath: string;
+    insidePath: string;
+    pid?: number;
+  };
   wayland?: {
     nested: boolean;
     displayName: string;
@@ -157,6 +168,10 @@ export function ensureDbusProxyBin(): string | null {
   return ensureNativeBin("sandbox-dbusproxy.c", "sandbox-dbusproxy", ["-O2"], "dbus-1");
 }
 
+export function ensureXProxyBin(): string | null {
+  return ensureNativeBin("sandbox-xproxy.c", "sandbox-xproxy", ["-O2"]);
+}
+
 async function waitForSocket(file: string, timeoutMs: number, child?: ChildProcess): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -231,7 +246,9 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
   const policy = effectiveGuiPolicy(config.gui);
   const gui = config.gui;
   const nestedWayland = Boolean(policy.nestedWayland || spoofingForcesNestedWayland(config));
-  const x11Allowed = Boolean(gui.enabled && policy.x11 && !spoofingSuppressesX11(config));
+  const monSpoof = Boolean(config.spoofing?.enabled && config.spoofing.monitors.enabled);
+  const xproxyAvailable = monSpoof && Boolean(ensureXProxyBin());
+  const x11Allowed = Boolean(gui.enabled && policy.x11 && (!spoofingSuppressesX11(config) || xproxyAvailable));
   const clipboard = nestedWayland && policy.clipboard === "host" ? "private" : policy.clipboard;
   const desktop: DesktopHost = {
     name,
@@ -473,16 +490,31 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
         const args = ["--listen", sourcePath, "--bus", host.dbus.address, "--log", logPath];
         if (policy.protect) args.push("--protect");
         for (const pat of gui.dbusAllow) args.push("--allow", pat);
-        const spoofDeny: string[] = [];
-        if (config.spoofing?.enabled && config.spoofing.disks.enabled) spoofDeny.push("org.freedesktop.UDisks2");
-        if (config.spoofing?.enabled && config.spoofing.sensors.enabled) {
-          spoofDeny.push("org.freedesktop.UPower", "org.freedesktop.UPower.PowerProfiles");
+        const spoofEnv: Record<string, string> = {};
+        if (config.spoofing?.enabled) {
+          // Fake services replace hard denies: the box sees a coherent
+          // (spoofed) battery / disk service instead of nothing at all.
+          const model = buildSpoofModel(config);
+          if (config.spoofing.sensors.enabled) {
+            args.push("--fake-upower");
+            const s = model.sensors;
+            spoofEnv.SANDBOX_DBUS_UPOWER_MODEL = s.batteryModel;
+            spoofEnv.SANDBOX_DBUS_UPOWER_CAPACITY = String(s.batteryPercent);
+            spoofEnv.SANDBOX_DBUS_UPOWER_STATE = s.acOnline ? "charging" : s.batteryStatus === "Discharging" ? "discharging" : "full";
+            spoofEnv.SANDBOX_DBUS_UPOWER_ON_BATTERY = s.acOnline ? "0" : "1";
+          }
+          if (config.spoofing.disks.enabled) {
+            args.push("--fake-udisks");
+            spoofEnv.SANDBOX_DBUS_UDISKS_MODEL = model.disk.model;
+            spoofEnv.SANDBOX_DBUS_UDISKS_SERIAL = model.disk.serial;
+            spoofEnv.SANDBOX_DBUS_UDISKS_SIZE_GB = String(model.disk.sizeGb);
+          }
         }
-        for (const pat of [...gui.dbusDeny, ...spoofDeny]) args.push("--deny", pat);
+        for (const pat of [...gui.dbusDeny]) args.push("--deny", pat);
         const logFd = openSync(logPath, "a");
         let child: ChildProcess;
         try {
-          child = spawn(bin, args, { stdio: ["ignore", logFd, logFd] });
+          child = spawn(bin, args, { stdio: ["ignore", logFd, logFd], env: { ...process.env, ...spoofEnv } });
         } finally {
           closeSync(logFd);
         }
@@ -514,6 +546,71 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
           sourcePath: host.dbus.path,
           insidePath: host.dbus.path,
         };
+      }
+    }
+    if (gui.enabled && gui.x11 && host.x11Dir && host.display && monSpoof && xproxyAvailable) {
+      const sockName = x11SocketName(host.display);
+      const upstreamName = sockName ? path.join(host.x11Dir, sockName) : null;
+      if (upstreamName && isSocketFile(upstreamName)) {
+        const bin = ensureXProxyBin();
+        const model = buildSpoofModel(config);
+        const mon = model.monitor;
+        if (bin) {
+          const sourcePath = path.join(dir, "x11.sock");
+          try {
+            unlinkSync(sourcePath);
+          } catch {
+            /* ignore */
+          }
+          const args = [
+            "--listen",
+            sourcePath,
+            "--upstream",
+            upstreamName,
+            "--make",
+            mon.make ?? "",
+            "--model",
+            mon.model ?? "",
+            "--serial",
+            mon.serial ?? "",
+            "--conn",
+            config.spoofing?.profile === "generic-laptop" ? "eDP-1" : "DP-1",
+            "--width",
+            String(mon.width ?? 1920),
+            "--height",
+            String(mon.height ?? 1080),
+            "--width-mm",
+            String(mon.widthMm ?? 520),
+            "--height-mm",
+            String(mon.heightMm ?? 290),
+            "--refresh",
+            String(Math.round((mon.refresh ?? 60) * 1000)),
+          ];
+          const logPath = path.join(dir, "xproxy.log");
+          const logFd = openSync(logPath, "a");
+          let child: ChildProcess;
+          try {
+            child = spawn(bin, args, { stdio: ["ignore", logFd, logFd] });
+          } finally {
+            closeSync(logFd);
+          }
+          if (child.pid) {
+            pids.push(child.pid);
+            const ok = await waitForSocket(sourcePath, 3000, child);
+            if (ok) {
+              try {
+                chmodSync(sourcePath, 0o666);
+              } catch {
+                /* ignore */
+              }
+              desktop.x11 = {
+                socketPath: sourcePath,
+                insidePath: "/tmp/.X11-unix/X0",
+                pid: child.pid,
+              };
+            }
+          }
+        }
       }
     }
   } catch (error) {

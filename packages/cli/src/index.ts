@@ -73,7 +73,7 @@ Usage:
   sandbox [--portable <dir>] <command> ...
   sandbox list
   sandbox create <name> [--command <cmd>] [--data-dir <path>] [--net] [--net-mode isolated|host|managed]
-                 [--net-backend auto|pasta|slirp4netns|veth]
+                 [--net-backend auto|pasta|slirp4netns|veth|tap]
                  [--proxy <url>] [--proxy-mode off|env|transparent|both] [--ephemeral] [--readonly]
                  [--dns-mode any|allow|deny] [--dns-allow a.com,b.com] [--dns-deny c.com] [--dns-servers 1.1.1.1]
                  [--rules "allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8"] [--ports "8080:80,5353:53/udp"]
@@ -129,7 +129,7 @@ Usage:
   sandbox spoofing <name>
   sandbox update <name> [--description <text>] [--command <cmd>] [--hostname <name>] [--data-dir <path>]
                  [--net|--no-net] [--net-mode isolated|host|managed]
-                 [--net-backend auto|pasta|slirp4netns|veth] [--proxy <url>]
+                 [--net-backend auto|pasta|slirp4netns|veth|tap] [--tap-bridge br0] [--proxy <url>]
                  [--proxy-mode off|env|transparent|both] [--dns-mode any|allow|deny]
                  [--dns-allow a.com,b.com] [--dns-deny c.com] [--dns-servers 1.1.1.1]
                  [--rules "allow 0.0.0.0/0 443 tcp"] [--ports "8080:80"] [--static-ip ...] [--static-mac ...]
@@ -275,8 +275,8 @@ function parseNetworkMode(value: string | boolean | undefined): NetworkMode | un
 
 function parseNetworkBackend(value: string | boolean | undefined): NetworkBackend | undefined {
   if (typeof value !== "string") return undefined;
-  if (value === "auto" || value === "pasta" || value === "slirp4netns" || value === "veth") return value;
-  throw new Error(`Invalid --net-backend: ${value} (use auto|pasta|slirp4netns|veth)`);
+  if (value === "auto" || value === "pasta" || value === "slirp4netns" || value === "veth" || value === "tap") return value;
+  throw new Error(`Invalid --net-backend: ${value} (use auto|pasta|slirp4netns|veth|tap)`);
 }
 
 function parseProxyMode(value: string | boolean | undefined): ProxyMode | undefined {
@@ -371,6 +371,7 @@ function applyNetworkFlags(net: NetworkConfig, flags: Record<string, string | bo
   if (ports) next.ports = ports;
   if (typeof flags["--static-ip"] === "string") next.staticIp = flags["--static-ip"].trim() || undefined;
   if (typeof flags["--static-mac"] === "string") next.staticMac = flags["--static-mac"].trim() || undefined;
+  if (typeof flags["--tap-bridge"] === "string") next.tapBridge = flags["--tap-bridge"].trim() || undefined;
   if (flags["--incoming"] === "allow" || flags["--incoming"] === "deny") next.incoming = flags["--incoming"];
   return next;
 }
@@ -1199,6 +1200,7 @@ async function main() {
         ports: parsePortsSpec(flags["--ports"]),
         staticIp: typeof flags["--static-ip"] === "string" ? flags["--static-ip"].trim() : undefined,
         staticMac: typeof flags["--static-mac"] === "string" ? flags["--static-mac"].trim() : undefined,
+        tapBridge: typeof flags["--tap-bridge"] === "string" ? flags["--tap-bridge"].trim() : undefined,
         incoming: flags["--incoming"] === "allow" || flags["--incoming"] === "deny" ? flags["--incoming"] : undefined,
         filesystemMode: flags["--ephemeral"] ? "ephemeral" : flags["--readonly"] ? "readonly" : "overlay",
         gui,

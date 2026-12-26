@@ -174,6 +174,7 @@ export interface SpoofModel {
     batterySerial: string;
     batteryManufacturer: string;
     batteryCapacity: number;
+    batteryPercent: number;
     batteryStatus: string;
     acOnline: boolean;
     tempC: number;
@@ -186,6 +187,8 @@ export interface SpoofModel {
     sack: boolean;
     windowScaling: boolean;
     ecn: number;
+    /** SO_RCVBUF applied on managed-relay upstream sockets (KB) */
+    windowKb: number;
   };
 }
 
@@ -400,10 +403,10 @@ const OS_CATALOG = [
   },
 ];
 
-const TCP_PROFILES: Record<SpoofingTcpProfile, { ttl: number; mss: number; timestamps: boolean; sack: boolean; windowScaling: boolean; ecn: number }> = {
-  linux: { ttl: 64, mss: 1460, timestamps: true, sack: true, windowScaling: true, ecn: 2 },
-  windows: { ttl: 128, mss: 1460, timestamps: false, sack: true, windowScaling: true, ecn: 2 },
-  macos: { ttl: 64, mss: 1460, timestamps: true, sack: true, windowScaling: true, ecn: 2 },
+const TCP_PROFILES: Record<SpoofingTcpProfile, { ttl: number; mss: number; timestamps: boolean; sack: boolean; windowScaling: boolean; ecn: number; windowKb: number }> = {
+  linux: { ttl: 64, mss: 1460, timestamps: true, sack: true, windowScaling: true, ecn: 2, windowKb: 128 },
+  windows: { ttl: 128, mss: 1460, timestamps: false, sack: true, windowScaling: true, ecn: 2, windowKb: 64 },
+  macos: { ttl: 64, mss: 1460, timestamps: true, sack: true, windowScaling: true, ecn: 2, windowKb: 128 },
 };
 
 export function buildSpoofModel(config: BoxConfig): SpoofModel {
@@ -620,6 +623,7 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
     batterySerial: sp.sensors.serial ?? serialFrom(seed, "battery/serial", 8),
     batteryManufacturer: "SMP",
     batteryCapacity: sp.sensors.capacity ?? range(seed, "battery/capacity", 42000, 68000),
+    batteryPercent: 55 + (digest(seed, "battery/percent").readUInt16BE(0) % 41),
     batteryStatus: "Discharging",
     acOnline: false,
     tempC: range(seed, "sensors/temp", 38, 52),
@@ -634,6 +638,7 @@ export function buildSpoofModel(config: BoxConfig): SpoofModel {
     sack: sp.tcp.sack ?? baseTcp.sack,
     windowScaling: baseTcp.windowScaling,
     ecn: baseTcp.ecn,
+    windowKb: baseTcp.windowKb,
   };
 
   const pci: SpoofModel["pci"] = [
@@ -1448,10 +1453,9 @@ function generateTree(root: string, model: SpoofModel, config: BoxConfig): Recor
     put("sys/class/power_supply/AC/online", `${s.acOnline ? 1 : 0}\n`);
     put("sys/class/power_supply/AC/uevent", `POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=${s.acOnline ? 1 : 0}\n`);
     if (s.batteryPresent) {
-      const pct = 78;
       put("sys/class/power_supply/BAT0/type", "Battery\n");
       put("sys/class/power_supply/BAT0/status", `${s.batteryStatus}\n`);
-      put("sys/class/power_supply/BAT0/capacity", `${pct}\n`);
+      put("sys/class/power_supply/BAT0/capacity", `${s.batteryPercent}\n`);
       put("sys/class/power_supply/BAT0/model_name", `${s.batteryModel}\n`);
       put("sys/class/power_supply/BAT0/manufacturer", `${s.batteryManufacturer}\n`);
       put("sys/class/power_supply/BAT0/serial_number", `${s.batterySerial}\n`);
@@ -1459,9 +1463,9 @@ function generateTree(root: string, model: SpoofModel, config: BoxConfig): Recor
       put("sys/class/power_supply/BAT0/cycle_count", "142\n");
       put("sys/class/power_supply/BAT0/voltage_now", "11800000\n");
       put("sys/class/power_supply/BAT0/energy_full", `${s.batteryCapacity * 1000}\n`);
-      put("sys/class/power_supply/BAT0/energy_now", `${Math.floor(s.batteryCapacity * 1000 * pct / 100)}\n`);
+      put("sys/class/power_supply/BAT0/energy_now", `${Math.floor(s.batteryCapacity * 1000 * s.batteryPercent / 100)}\n`);
       put("sys/class/power_supply/BAT0/power_now", "6500000\n");
-      put("sys/class/power_supply/BAT0/uevent", `POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=${s.batteryStatus}\nPOWER_SUPPLY_CAPACITY=${pct}\nPOWER_SUPPLY_MODEL_NAME=${s.batteryModel}\nPOWER_SUPPLY_MANUFACTURER=${s.batteryManufacturer}\nPOWER_SUPPLY_SERIAL_NUMBER=${s.batterySerial}\n`);
+      put("sys/class/power_supply/BAT0/uevent", `POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=${s.batteryStatus}\nPOWER_SUPPLY_CAPACITY=${s.batteryPercent}\nPOWER_SUPPLY_MODEL_NAME=${s.batteryModel}\nPOWER_SUPPLY_MANUFACTURER=${s.batteryManufacturer}\nPOWER_SUPPLY_SERIAL_NUMBER=${s.batterySerial}\n`);
     }
   }
 
@@ -1671,6 +1675,12 @@ export function spoofShimEnv(config: BoxConfig): Record<string, string> {
     env.SANDBOX_SPOOF_MAC = model.network.mac;
   }
   if (sp.disks.enabled) env.SANDBOX_SPOOF_FS_TYPE = model.os.fsType || "ext4";
+  if (sp.audio.enabled) {
+    // Mask client identity toward the shared PipeWire/Pulse server: box apps
+    // present neutral names instead of the real application identity.
+    env.PIPEWIRE_PROPS = '{ node.description = "Built-in Audio Analog Stereo" }';
+    env["PULSE_PROP_application.name"] = "audio-client";
+  }
   if (model.os.osId === "windows") {
     env.XCURSOR_THEME = "Windows";
   }
@@ -1784,6 +1794,22 @@ export function spoofTcpMss(config: BoxConfig): number | null {
   const sp = config.spoofing;
   if (!sp?.enabled || !sp.tcp.enabled) return null;
   return buildSpoofModel(config).tcp.mss;
+}
+
+/** TCP fingerprint values for managed-relay upstream sockets (host side).
+ * The relay terminates the outer TCP connection, so the remote server sees
+ * the relay's kernel stack; these setsockopts reshape it to the profile. */
+export function spoofTcpRelayOptions(config: BoxConfig): { ttl?: number; mss?: number; rcvbuf?: number } | undefined {
+  const sp = config.spoofing;
+  if (!sp?.enabled || !sp.tcp.enabled) return undefined;
+  const t = buildSpoofModel(config).tcp;
+  const out = {
+    ttl: t.ttl > 0 ? t.ttl : undefined,
+    mss: t.mss > 0 ? t.mss : undefined,
+    rcvbuf: t.windowKb > 0 ? t.windowKb * 1024 : undefined,
+  };
+  if (!out.ttl && !out.mss && !out.rcvbuf) return undefined;
+  return out;
 }
 
 export function validateSpoofingConfig(sp: SpoofingConfig): void {

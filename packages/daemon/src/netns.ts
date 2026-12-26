@@ -125,8 +125,21 @@ export function parseProxyUrl(input: string): ParsedProxy {
 
 export function validateNetworkConfig(network: NetworkConfig, opts: { allowHostTransparent?: boolean } = {}): void {
   if (network.backend !== undefined) {
-    const valid: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth"];
+    const valid: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth", "tap"];
     if (!valid.includes(network.backend)) throw new Error(`Invalid network backend: ${network.backend}`);
+  }
+  if (network.tapBridge !== undefined) {
+    if (!/^[a-zA-Z0-9._-]{1,15}$/.test(network.tapBridge)) {
+      throw new Error(`Invalid tap bridge name: ${network.tapBridge}`);
+    }
+  }
+  if (network.backend === "tap") {
+    if (!network.tapBridge) {
+      throw new Error('tap backend requires network.tapBridge (an existing host bridge, e.g. "br0")');
+    }
+    if (!network.staticIp) {
+      throw new Error("tap backend requires network.staticIp (the box gets an address on the bridge subnet)");
+    }
   }
   if ((network.proxyMode === "transparent" || network.proxyMode === "both") && !network.proxy) {
     throw new Error(`network.proxyMode="${network.proxyMode}" requires network.proxy`);

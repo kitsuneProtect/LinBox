@@ -281,13 +281,21 @@ const ALLOW_AARCH64_NRS = [
 
 let cached: { key: string; filter: Uint8Array } | null = null;
 
-export function buildSeccompFilter(strict = false, allowlist = false, blockSgIo = false): Uint8Array {
-  const key = `${strict ? 1 : 0}:${allowlist ? 1 : 0}:${blockSgIo ? 1 : 0}:${process.arch}`;
+export function buildSeccompFilter(
+  strict = false,
+  allowlist = false,
+  blockSgIo = false,
+  allowProcessVm = false,
+): Uint8Array {
+  const key = `${strict ? 1 : 0}:${allowlist ? 1 : 0}:${blockSgIo ? 1 : 0}:${allowProcessVm ? 1 : 0}:${process.arch}`;
   if (cached && cached.key === key) return cached.filter;
   const arch = process.arch;
   const isArm = arch === "arm64";
   const auditArch = isArm ? AUDIT_ARCH_AARCH64 : AUDIT_ARCH_X86_64;
-  const names = isArm ? DENY_AARCH64 : DENY_X86_64;
+  const base = isArm ? DENY_AARCH64 : DENY_X86_64;
+  /* sandbox-seccomp-run needs process_vm_* for its user-notif supervisor. */
+  const skip = allowProcessVm ? new Set(["process_vm_readv", "process_vm_writev"]) : null;
+  const names = skip ? base.filter((n) => !skip.has(n)) : base;
   const numbers = isArm ? NR_AARCH64 : NR_X86_64;
 
   const insns: Insn[] = [];

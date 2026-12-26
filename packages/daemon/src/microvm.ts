@@ -1246,6 +1246,8 @@ export function validateMicroVmConfig(config: BoxConfig): void {
 
 interface VmLaunchPlan {
   qemu: string;
+  /** Wrapper argv placed before qemu (user namespace + subuid drop). */
+  prefix?: string[];
   kernel: string;
   initrd: string;
   rootImage: string | null;
@@ -1332,9 +1334,18 @@ function buildQemuArgs(
   const clocksource = hideHypervisor
     ? ` clocksource=tsc${tscKhz > 0 ? ` tsc_early_khz=${tscKhz}` : ""}`
     : "";
+  // -M microvm fails to boot this guest kernel with RAM >= 2048 MB
+  // (initramfs never unpacks); the pc machine with PCI virtio devices works
+  // for any memory size, so switch automatically.
+  const machine = vm.memoryMb >= 2048 ? "pc" : "microvm";
+  const vp = machine === "pc" ? "virtio-9p-pci" : "virtio-9p-device";
+  const vb = machine === "pc" ? "virtio-blk-pci" : "virtio-blk-device";
+  const vs = machine === "pc" ? "virtio-serial-pci" : "virtio-serial-device";
+  const vn = machine === "pc" ? "virtio-net-pci" : "virtio-net-device";
   const args: string[] = [
     "-M",
-    "microvm",
+    machine,
+    ...(machine === "pc" ? ["-nodefaults"] : []),
     "-enable-kvm",
     "-cpu",
     qemuCpuSpec(config, spoofModel),
@@ -1358,13 +1369,13 @@ function buildQemuArgs(
     "-fsdev",
     "local,id=hostfs,path=/,security_model=none,readonly=on",
     "-device",
-    "virtio-9p-device,fsdev=hostfs,mount_tag=hostroot",
+    `${vp},fsdev=hostfs,mount_tag=hostroot`,
     ...(spoofRoot
       ? [
           "-fsdev",
           `local,id=spoofroot,path=${spoofRoot.replace(/,/g, ",,")},security_model=none,readonly=on`,
           "-device",
-          "virtio-9p-device,fsdev=spoofroot,mount_tag=spoofroot",
+          `${vp},fsdev=spoofroot,mount_tag=spoofroot`,
         ]
       : []),
     ...(opts.tlsGuestDir
@@ -1372,7 +1383,7 @@ function buildQemuArgs(
           "-fsdev",
           `local,id=tlsroot,path=${opts.tlsGuestDir.replace(/,/g, ",,")},security_model=none,readonly=on`,
           "-device",
-          "virtio-9p-device,fsdev=tlsroot,mount_tag=tlsroot",
+          `${vp},fsdev=tlsroot,mount_tag=tlsroot`,
         ]
       : []),
     ...(opts.ioDir
@@ -1380,13 +1391,13 @@ function buildQemuArgs(
           "-fsdev",
           `local,id=guestio,path=${opts.ioDir.replace(/,/g, ",,")},security_model=none`,
           "-device",
-          "virtio-9p-device,fsdev=guestio,mount_tag=guestio",
+          `${vp},fsdev=guestio,mount_tag=guestio`,
         ]
       : []),
     "-chardev",
     `socket,id=ctrl,path=${socketPath},server=on,wait=off`,
     "-device",
-    "virtio-serial-device",
+    vs,
     "-device",
     "virtserialport,chardev=ctrl,name=sandbox.ctrl",
   ];
@@ -1405,7 +1416,7 @@ function buildQemuArgs(
     );
     args.push(
       "-device",
-      `virtio-blk-device,drive=rootdisk${diskSerial}`,
+      `${vb},drive=rootdisk${diskSerial}`,
     );
   }
   if (netEnabled) {
@@ -1430,7 +1441,7 @@ function buildQemuArgs(
       (spoofModel && sp?.network.enabled ? spoofModel.network.mac : undefined) ||
       fpMac;
     const macOk = mac && /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(mac);
-    args.push("-device", `virtio-net-device,netdev=net0${macOk ? `,mac=${mac.toLowerCase()}` : ""}`);
+    args.push("-device", `${vn},netdev=net0${macOk ? `,mac=${mac.toLowerCase()}` : ""}`);
   }
   return args;
 }
@@ -1445,6 +1456,10 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOp
   const rootImage = rootDisk?.image ?? null;
   const rootLuks = rootDisk?.luks ? { secretFile: rootDisk.secretFile as string } : null;
   const mkfsPending = rootDisk?.mkfsPending === true;
+  let prefix: string[] | undefined;
+  if (config.isolation?.microvm?.userns) {
+    prefix = prepareVmUserns(config, qemu, rootDisk?.image ?? null, kernel, initrd);
+  }
   const spoof = config.spoofing?.enabled ? ensureSpoofingTree(config.name, config) : null;
   const spoofRoot = spoof?.root ?? null;
   const spoofMounts = spoof
@@ -1458,7 +1473,104 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOp
     rootLuks,
     mkfsPending,
   });
-  return { qemu, kernel, initrd, rootImage, socketPath, args, spoofRoot, spoofMounts, tlsGuestDir, ioDir, mkfsPending };
+  if (process.env.SANDBOX_VM_ARGS_DEBUG) {
+    console.error(`[vm-args] ${qemu} ${args.map((a) => (a.includes(" ") ? `'${a}'` : a)).join(" ")}`);
+  }
+  return { qemu, prefix, kernel, initrd, rootImage, socketPath, args, spoofRoot, spoofMounts, tlsGuestDir, ioDir, mkfsPending };
+}
+
+/**
+ * Launch QEMU inside a user namespace where the VM process runs as the box
+ * subuid instead of the daemon uid. The box storage and the control-socket
+ * directory get ACL entries so the subuid can use exactly those files.
+ */
+function prepareVmUserns(config: BoxConfig, qemuBin: string, rootImage: string | null, kernel: string, initrd: string): string[] {
+  const user = resolveBoxUser(config);
+  if (!user.subuid || !user.subuidStart || !user.subgidStart || user.insideUid <= 0) {
+    throw new RpcError(
+      "MICROVM_USERNS_FAILED",
+      "isolation.microvm.userns requires the subuid infrastructure (enable the sandbox user with subuids)",
+    );
+  }
+  const p = boxPaths(config.name, config.storagePath, config.ramDisk);
+  const subuid = `${user.subuidStart}`;
+  const subgid = `${user.subgidStart}`;
+  const targets = new Set<string>([p.root]);
+  const socketDir = path.dirname(vmSocketPath(config.name));
+  targets.add(socketDir);
+  if (rootImage) targets.add(rootImage);
+  targets.add(qemuBin);
+  targets.add(kernel);
+  targets.add(initrd);
+  /* microvm data dir (initramfs, kernels, base images) */
+  targets.add(path.dirname(initrd));
+  /* The daemon-local qemu may be a wrapper script (custom build): expose its
+   * install base (BASE=...) and the libraries it points to. */
+  try {
+    const head = readFileSync(qemuBin, "utf8");
+    const base = /^BASE=(\S+)$/m.exec(head)?.[1];
+    if (base && existsSync(base)) targets.add(base);
+  } catch {
+    /* binary or unreadable — nothing to add */
+  }
+  const ok = (args: string[]) => {
+    const res = spawnSync("setfacl", args, { encoding: "utf8" });
+    return res.status === 0;
+  };
+  const mod = (args: string[]) => {
+    if (!ok(args)) {
+      throw new RpcError("MICROVM_USERNS_FAILED", `setfacl failed for ${args[args.length - 1]} (install the acl package)`);
+    }
+  };
+  const traverse = (file: string) => {
+    /* Best-effort: grant x-only on parents so the subuid can reach the file.
+     * Some parents (/tmp, /home) may not be modifiable by the daemon — they
+     * are usually already traversable. */
+    let dir = path.dirname(path.resolve(file));
+    while (dir !== "/" && dir !== ".") {
+      ok(["-m", `u:${subuid}:x`, dir]);
+      dir = path.dirname(dir);
+    }
+  };
+  for (const t of targets) {
+    traverse(t);
+    /* System files (kernel, modules) are world-readable and root-owned:
+     * the subuid can read them without ACL entries. */
+    let st: import("node:fs").Stats | null = null;
+    try {
+      st = statSync(t);
+    } catch {
+      st = null;
+    }
+
+    if (st && st.uid !== user.daemonUid && (st.mode & 0o004)) continue;
+    mod(["-R", "-m", `u:${subuid}:rwX`, t]);
+  }
+  /* New files created by the VM (control socket) stay usable for the daemon.
+   * The explicit default mask wins over the creator's umask (socket mode). */
+  mod(["-d", "-m", `u:${subuid}:rwX,u:${user.daemonUid}:rwX,mask::rwx`, socketDir]);
+  const unshare = "/usr/bin/unshare";
+  return [
+    unshare,
+    "--user",
+    `--map-users=0:${user.daemonUid}:1`,
+    `--map-users=${user.insideUid}:${subuid}:1`,
+    `--map-groups=0:${user.daemonGid}:1`,
+    `--map-groups=${user.insideGid}:${subgid}:1`,
+    "--",
+    "setpriv",
+    "--reuid",
+    `${user.insideUid}`,
+    "--regid",
+    `${user.insideGid}`,
+    "--clear-groups",
+    /* qemu creates the control socket with 0755; the ACL mask follows the
+     * group bits, which would cut off write (connect) for the daemon. */
+    "sh",
+    "-c",
+    'umask 000; exec "$@"',
+    "sh",
+  ];
 }
 
 /* ------------------------------------------------------------------ */
@@ -2125,7 +2237,7 @@ export async function startMicroVm(
   const logFd = openSync(p.log, "a");
   let child: ChildProcess;
   try {
-    child = spawn(plan.qemu, plan.args, {
+    child = spawn(plan.prefix?.[0] ?? plan.qemu, [...(plan.prefix ? [...plan.prefix.slice(1), plan.qemu] : []), ...plan.args], {
       detached: true,
       stdio: ["ignore", logFd, logFd],
       env: { ...process.env },
@@ -2463,7 +2575,7 @@ export async function runMicroVmOneShot(
   const logFd = openSync(logFile, "a");
   let child: ChildProcess;
   try {
-    child = spawn(plan.qemu, plan.args, {
+    child = spawn(plan.prefix?.[0] ?? plan.qemu, [...(plan.prefix ? [...plan.prefix.slice(1), plan.qemu] : []), ...plan.args], {
       detached: true,
       stdio: ["ignore", logFd, logFd],
       env: { ...process.env },

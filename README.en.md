@@ -319,7 +319,7 @@ browser/curl ──env proxy / redirect 443──► sandbox-tlsproxy ──uTLS
 
 - **Namespace:** fake `/proc`/`/sys`/DMI/SMBIOS, hardware/OS presets, Windows cleanup (package DB, NTFS, swap, `LANG`, `XCURSOR_THEME`), network/TCP in managed netns, nested Wayland monitor, RDTSC, Browser/TLS/UA/JS, GPU `DRM_IOCTL_VERSION` via a hidden render node.
 - **MicroVM:** the same inside the guest + CPUID via QEMU, `hideHypervisor`, `smbios`, TSC-compatible clocksource, Browser/TLS/UA/JS via host helper and guest relay, guest nftables/DNS.
-- **Not fully implemented yet:** exact TCP/IP stack (currently extended sysctls + MSS clamp), UPower/UDisks2 fake services, audio card names in PulseAudio/PipeWire, X RandR/EDID, native GPU/WebGL strings, static binaries, CPUID in Namespace on AMD.
+- **Not fully implemented yet:** X RandR/EDID, native GPU/WebGL strings, the server side of the PipeWire protocol, CPUID/spoofing in static binaries (fake mounts cover /proc probes). Implemented: CPUID spoofing in Namespace on any x86_64 (Intel via CPUID faulting, AMD and others via int3-patching CPUID instructions with SIGTRAP emulation), TCP fingerprint of managed relays (TTL/MSS/window setsockopts per profile), UPower/UDisks2 fake services in the D-Bus proxy, audio client name masking (PIPEWIRE_PROPS/PULSE_PROP).
 
 ```sh
 --spoof / --no-spoof · --spoof-os-preset <id|auto> · --spoof-hardware-preset <id|auto>
@@ -352,7 +352,7 @@ QEMU -M microvm + KVM
 - **Spoofing:** CPUID, `hideHypervisor` (`hypervisor=off,kvm=off` + `clocksource=tsc tsc_early_khz`), `smbios`, `diskSerial`, MAC, RDTSC/RDTSCP, OS/hardware/browser/TLS — inside the guest.
 - **Browser/TLS:** host helper on loopback (`10.0.2.2:<port>`), env proxy + Chromium flags via cmdline rules, transparent TLS 443 via guest relay, CA/trust/NSS/JS in the guest.
 - **Layered persistence (opt-in, `--vm-image-mode layered` / TUI `Image mode`):** immutable `base.img` + CoW session `session.img` (reflink on btrfs/xfs — instant; sparse-copy fallback). `changes` — file-level diff of the upper (debugfs; unavailable for LUKS), `commit` — the session becomes the new base, snapshots are CoW copies of the image (kind `image`), encryption — LUKS2 (password on every start). raw mode and old configs work as before.
-- **Limitations:** no Wayland/X11/GPU/D-Bus/audio, `monitors` forced off; `rootProtection` not supported; `overlayPaths` ignored; `staticIp` fixed; ports `<1024` require privhelper. Practical limit of the current QEMU/kernel: RAM `2048` MB fails to load initramfs — use `512–1792` MB.
+- **Limitations:** no Wayland/X11/GPU/D-Bus/audio, `monitors` forced off; `rootProtection` not supported; `overlayPaths` ignored; `staticIp` fixed; ports `<1024` require privhelper. RAM ≥ 2048 MB switches QEMU to `-M pc` automatically (bypasses the microvm bug) — no memory limit.
 
 ---
 
@@ -484,8 +484,8 @@ Exit codes: `0` — no `Not isolated`; `1` — some found; `2` — startup/argum
 ## Limitations
 
 - **Namespace** shares the host kernel; kernel-level isolation is provided only by MicroVM.
-- **MicroVM** is headless: no Wayland/X11/GPU/D-Bus/audio; `rootProtection` is not supported; `staticIp` is only `10.0.2.15/24`; ports `<1024` require privhelper; RAM 2048 MB hits a QEMU/kernel initrd bug (use `512–1792` MB). LUKS/changes/commit/snapshots require the opt-in layered image mode; file-level `changes` are unavailable for LUKS images.
-- **Spoofing:** static binaries bypass the LD_PRELOAD shim (fake mounts still work); CPUID in Namespace works on Intel only; RDTSC covers dynamic binaries; exact TCP stack, UPower/UDisks2/audio/X RandR and native GPU/WebGL strings are not implemented; the Windows preset is an OS-layer cosmetic, not Windows.
+- **MicroVM** is headless: no Wayland/X11/GPU/D-Bus/audio; `rootProtection` is not supported; `staticIp` is only `10.0.2.15/24`; ports `<1024` require privhelper. RAM ≥ 2048 MB switches QEMU to `-M pc` automatically (bypasses the microvm bug), no memory limit. LUKS/changes/commit/snapshots require the opt-in layered image mode; file-level `changes` are unavailable for LUKS images.
+- **Spoofing:** static binaries bypass the LD_PRELOAD shim (fake mounts still work); exact TCP stack beyond relays, X RandR and native GPU/WebGL strings are not implemented; the Windows preset is an OS-layer cosmetic, not Windows. RDTSC/RDTSCP emulation covers the vDSO (browsers with `rdtsc` no longer crash). CPUID spoofing in the Namespace works on any x86_64: Intel uses CPUID faulting, AMD and others use int3-patching of CPUID instructions with SIGTRAP emulation (dynamic binaries). Managed relays reshape the TCP fingerprint (TTL/MSS/window) per profile; UPower/UDisks2 are answered by fake services from the D-Bus proxy; audio client names are masked.
 - **TLS/UA/JS:** real ECH/pinning/mTLS require `bypass`/`fail-open`; Chromium ECH GREASE is ignored; JS patch only applies to Chromium/Helium/Firefox (Firefox XPI/policy are generated, runtime was not tested on a machine with Firefox).
 - **slirp4netns:** IPv4-only, fixed IP `10.0.2.100/24`, no `staticIp`/IPv6. **Transparent proxy + TCP hostfwd:** host→box port-forward replies may be intercepted; use `proxyMode=env`/`off`.
 - **X11** is unsafe (screenshots/keylogging/shared clipboard); use nested Wayland + `--protect`. **Landlock denylist** enumerates siblings along the deny path; directory listing may remain visible.
