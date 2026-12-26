@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { usesProtectedContainer, type BoxConfig } from "@sandbox/shared";
@@ -38,6 +38,31 @@ export interface OverlaySpec {
   clean: boolean;
 }
 
+/** System directories overlaid in root-in-userns package install mode. */
+export const PACKAGE_INSTALL_OVERLAY_PATHS = ["/usr", "/etc", "/var/lib", "/var/cache", "/var/log", "/opt"] as const;
+
+export function packageInstallEnabled(config: BoxConfig): boolean {
+  return config.privileged?.packageInstall === true;
+}
+
+export interface PackageAccount {
+  name: string;
+  home: string;
+  uid: number;
+  gid: number;
+}
+
+/** Account used for su/user console in package-install mode. */
+export function resolvePackageAccount(config: BoxConfig): PackageAccount {
+  const name = config.user?.name || "sandbox";
+  const configuredHome = config.user?.home?.trim();
+  const home =
+    configuredHome && configuredHome.startsWith("/home/") && !configuredHome.split("/").includes("..")
+      ? configuredHome
+      : `/home/${name}`;
+  return { name, home, uid: 1000, gid: 1000 };
+}
+
 function hostIdentity(): { name: string; uid: number; gid: number; home: string } {
   try {
     const info = os.userInfo();
@@ -59,7 +84,17 @@ function hostIdentity(): { name: string; uid: number; gid: number; home: string 
 
 let cachedSubUid: SubIdRange | null | undefined;
 let cachedSubGid: SubIdRange | null | undefined;
+let cachedSubUidMtime = -1;
+let cachedSubGidMtime = -1;
 let cachedSetfacl: boolean | undefined;
+
+function subIdFileMtime(file: string): number {
+  try {
+    return statSync(file).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
 
 function readSubId(file: string, name: string, uid: number): SubIdRange | null {
   try {
@@ -80,16 +115,24 @@ function readSubId(file: string, name: string, uid: number): SubIdRange | null {
 }
 
 function subuidRange(): SubIdRange | null {
-  if (cachedSubUid !== undefined) return cachedSubUid;
-  const host = hostIdentity();
-  cachedSubUid = readSubId("/etc/subuid", host.name, host.uid);
+  // Re-read when /etc/subuid changes (mtime 0 = file missing), so entries
+  // provisioned after daemon start are picked up without a restart.
+  const mtime = subIdFileMtime("/etc/subuid");
+  if (cachedSubUid === undefined || cachedSubUidMtime !== mtime) {
+    const host = hostIdentity();
+    cachedSubUid = readSubId("/etc/subuid", host.name, host.uid);
+    cachedSubUidMtime = mtime;
+  }
   return cachedSubUid;
 }
 
 function subgidRange(): SubIdRange | null {
-  if (cachedSubGid !== undefined) return cachedSubGid;
-  const host = hostIdentity();
-  cachedSubGid = readSubId("/etc/subgid", host.name, host.uid);
+  const mtime = subIdFileMtime("/etc/subgid");
+  if (cachedSubGid === undefined || cachedSubGidMtime !== mtime) {
+    const host = hostIdentity();
+    cachedSubGid = readSubId("/etc/subgid", host.name, host.uid);
+    cachedSubGidMtime = mtime;
+  }
   return cachedSubGid;
 }
 
@@ -105,10 +148,35 @@ function hasSetfacl(): boolean {
 
 export function resolveBoxUser(config: BoxConfig): ResolvedBoxUser {
   const host = hostIdentity();
+  const pkgInstall = config.privileged?.packageInstall === true;
   const enabled = Boolean(config.user?.enabled);
+  const uidRange = subuidRange();
+  const gidRange = subgidRange();
+  const subuidTools = Boolean(uidRange && gidRange) && hasSetfacl();
+  if (pkgInstall && !enabled) {
+    // Root-only package install mode runs as uid 0 inside the user namespace.
+    // Map uid/gid 1000 to subuid as well when available so `su <user>` works.
+    const canMap = subuidTools;
+    return {
+      enabled: false,
+      name: host.name,
+      home: host.home,
+      insideUid: canMap ? 1000 : 0,
+      insideGid: canMap ? 1000 : 0,
+      hostUid: canMap ? uidRange!.start : host.uid,
+      hostGid: canMap ? gidRange!.start : host.gid,
+      daemonUid: host.uid,
+      daemonGid: host.gid,
+      subuid: canMap,
+      subuidStart: canMap ? uidRange!.start : undefined,
+      subgidStart: canMap ? gidRange!.start : undefined,
+    };
+  }
   const name = config.user?.name || "sandbox";
-  const insideUid = config.privileged?.uid ?? 1000;
-  const insideGid = config.privileged?.gid ?? 1000;
+  // With user isolation enabled in package-install mode, the interactive
+  // process runs as uid 1000 and root (uid 0) stays available via sudo/su.
+  const insideUid = pkgInstall ? 1000 : (config.privileged?.uid ?? 1000);
+  const insideGid = pkgInstall ? 1000 : (config.privileged?.gid ?? 1000);
   if (!enabled) {
     return {
       enabled: false,
@@ -128,16 +196,15 @@ export function resolveBoxUser(config: BoxConfig): ResolvedBoxUser {
     configuredHome && configuredHome.startsWith("/home/") && !configuredHome.split("/").includes("..")
       ? configuredHome
       : `/home/${name}`;
-  const uidRange = subuidRange();
-  const gidRange = subgidRange();
   // Managed network backends (pasta/slirp4netns) create their own user namespace;
   // keep the in-sandbox user/home there but fall back to the host UID for now.
+  // Package-install user mode needs the pre-mapped outer namespace so that both
+  // uid 0 (host user) and uid 1000 (subuid) are mapped; the managed agent supports it.
   const canMapSubuid =
     insideUid > 0 &&
     insideGid > 0 &&
-    config.network?.mode !== "managed" &&
-    Boolean(uidRange && gidRange) &&
-    hasSetfacl();
+    (config.network?.mode !== "managed" || pkgInstall) &&
+    subuidTools;
   return {
     enabled: true,
     name,
@@ -163,25 +230,44 @@ export function effectiveOverlaySpecs(config: BoxConfig): OverlaySpec[] {
   const hostHome = hostIdentity().home;
   const raw = config.filesystem.overlayPaths.length > 0 ? config.filesystem.overlayPaths : [hostHome];
   const user = resolveBoxUser(config);
+  let out: OverlaySpec[];
   if (!user.enabled) {
-    return raw.map((p) => ({ path: p, source: p, clean: false }));
-  }
-  const hostResolved = path.resolve(hostHome);
-  const homeResolved = path.resolve(user.home);
-  const out: OverlaySpec[] = [];
-  let inserted = false;
-  for (const p of raw) {
-    const resolved = path.resolve(p);
-    if (resolved === hostResolved || resolved === homeResolved) {
-      if (!inserted) {
-        out.push({ path: user.home, source: "", clean: true });
-        inserted = true;
+    out = raw.map((p) => ({ path: p, source: p, clean: false }));
+  } else {
+    const hostResolved = path.resolve(hostHome);
+    const homeResolved = path.resolve(user.home);
+    out = [];
+    let inserted = false;
+    for (const p of raw) {
+      const resolved = path.resolve(p);
+      if (resolved === hostResolved || resolved === homeResolved) {
+        if (!inserted) {
+          out.push({ path: user.home, source: "", clean: true });
+          inserted = true;
+        }
+        continue;
       }
-      continue;
+      out.push({ path: p, source: p, clean: false });
     }
-    out.push({ path: p, source: p, clean: false });
+    if (!inserted) out.push({ path: user.home, source: "", clean: true });
   }
-  if (!inserted) out.push({ path: user.home, source: "", clean: true });
+  if (packageInstallEnabled(config)) {
+    const seen = new Set(out.map((spec) => path.resolve(spec.path)));
+    for (const p of PACKAGE_INSTALL_OVERLAY_PATHS) {
+      const resolved = path.resolve(p);
+      if (!existsSync(p) || seen.has(resolved)) continue;
+      seen.add(resolved);
+      out.push({ path: p, source: p, clean: false });
+    }
+    if (!user.enabled && user.subuid) {
+      const account = resolvePackageAccount(config);
+      const accountHome = path.resolve(account.home);
+      if (!seen.has(accountHome)) {
+        seen.add(accountHome);
+        out.push({ path: account.home, source: "", clean: true });
+      }
+    }
+  }
   return out;
 }
 

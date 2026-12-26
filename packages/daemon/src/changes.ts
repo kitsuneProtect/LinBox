@@ -153,7 +153,10 @@ export function commitChanges(
     try {
       if (change.action === "deleted") {
         if (deleteOnHost && existsSync(target)) {
-          rmSync(target, { force: true });
+          // Whiteouts are emitted for deleted directories too; remove them
+          // recursively so directory deletions commit to the host.
+          const st = lstatSync(target);
+          rmSync(target, { force: true, recursive: st.isDirectory() });
           result.deleted++;
         } else {
           result.skipped++;

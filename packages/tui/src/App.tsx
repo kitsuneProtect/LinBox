@@ -47,6 +47,7 @@ import {
   SPOOFING_OS_PRESET_IDS,
   SPOOFING_HARDWARE_PRESET_IDS,
   SPOOFING_BROWSER_PROFILE_IDS,
+  defaultCommand,
   mergeSpoofingConfig,
   normalizeSpoofingConfig,
   resolvePresetName,
@@ -95,7 +96,6 @@ const SPOOF_GROUP_KEYS = [
   "audio", "usb", "pci", "os", "browser", "sensors", "tcp", "antiVm",
 ] as const;
 const TRISTATE_CHOICES = ["auto", "yes", "no"] as const;
-const SPOOF_ALL_GROUPS = SPOOF_GROUP_KEYS.join(",");
 const SPOOF_OS_PRESET_CHOICES = ["auto", ...SPOOFING_OS_PRESET_IDS] as const;
 const SPOOF_HARDWARE_PRESET_CHOICES = ["auto", ...SPOOFING_HARDWARE_PRESET_IDS] as const;
 const SPOOF_BROWSER_PROFILE_CHOICES = ["auto", ...SPOOFING_BROWSER_PROFILE_IDS] as const;
@@ -379,11 +379,11 @@ const FORM_FIELDS = [
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
-  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
+  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency", "spoofSeed", "spoofJson",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
-  "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
+  "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid", "privPkg",
   "userEnabled", "userName", "userHome",
-  "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
+  "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
   "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
@@ -401,11 +401,11 @@ const EDIT_FIELDS = [
   "landlock", "landlockMode", "landlockAllow", "landlockDeny", "landlockAccess",
   "landlockNet", "landlockConnectPorts", "landlockBindPorts",
   "maskSecrets", "maskPaths", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
-  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency", "spoofGroups", "spoofSeed", "spoofJson",
+  "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency", "spoofSeed", "spoofJson",
   "triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout",
-  "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid",
+  "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid", "privPkg",
   "userEnabled", "userName", "userHome",
-  "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel",
+  "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
   "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
@@ -548,7 +548,7 @@ const EDIT_TOGGLES = [
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency",
-  "privileged", "userEnabled", "isolationBackend", "audit", "trace",
+  "privileged", "privPkg", "userEnabled", "isolationBackend", "audit", "trace",
 ] as const;
 const NEW_TOGGLES = [
   "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
@@ -558,7 +558,7 @@ const NEW_TOGGLES = [
   "landlock", "landlockMode", "landlockAccess", "landlockNet",
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency",
-  "privileged", "userEnabled", "isolationBackend", "audit", "trace",
+  "privileged", "privPkg", "userEnabled", "isolationBackend", "audit", "trace",
 ] as const;
 
 type SpoofSubgroupId = `spoofing:${(typeof SPOOF_GROUP_KEYS)[number]}`;
@@ -661,10 +661,10 @@ const GROUP_CHILDREN = {
   ...SPOOF_SUBGROUP_CHILDREN,
   triggers: ["triggerInit", "triggerStart", "triggerStop", "triggerExit", "triggerRecovery", "triggerTimeout"],
   programs: ["programForce", "programStart", "cmdlineRules"],
-  privileged: ["privileged", "privUid", "privGid"],
+  privileged: ["privileged", "privUid", "privGid", "privPkg"],
   user: ["userEnabled", "userName", "userHome"],
-  isolation: ["vmCpus", "vmMemory", "vmDisk", "vmKernel"],
-  microvm: ["vmCpus", "vmMemory", "vmDisk", "vmKernel"],
+  isolation: ["vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode"],
+  microvm: ["vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode"],
   audit: ["audit", "trace"],
   limits: [
     "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
@@ -921,7 +921,6 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   spoofHardwarePreset: "Spoof hardware preset",
   spoofRandom: "Spoof random per start",
   spoofConsistency: "Spoof consistency",
-  spoofGroups: "Spoof groups",
   spoofSeed: "Spoof seed",
   spoofJson: "Spoof overrides JSON",
   triggerInit: "Trigger init",
@@ -936,6 +935,7 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   privileged: "Privileged mode",
   privUid: "Privileged UID",
   privGid: "Privileged GID",
+  privPkg: "Package install",
   userEnabled: "User isolation",
   userName: "Username",
   userHome: "Home",
@@ -944,6 +944,7 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   vmMemory: "VM memory MB",
   vmDisk: "VM disk MB",
   vmKernel: "VM kernel",
+  vmImageMode: "VM image mode",
   audit: "Audit",
   trace: "Trace",
   memory: "Memory MB",
@@ -1182,7 +1183,7 @@ export function App() {
   const [fExpanded, setFExpanded] = createSignal<Set<GroupId>>(new Set());
   const [fName, setFName] = createSignal("");
   const [fDesc, setFDesc] = createSignal("");
-  const [fCommand, setFCommand] = createSignal("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
+  const [fCommand, setFCommand] = createSignal(defaultCommand());
   const [fHostname, setFHostname] = createSignal("");
   const [fWorkingDir, setFWorkingDir] = createSignal("");
   const [fDataDir, setFDataDir] = createSignal("");
@@ -1244,7 +1245,6 @@ export function App() {
   const [fSpoofHardwarePreset, setFSpoofHardwarePreset] = createSignal("auto");
   const [fSpoofRandom, setFSpoofRandom] = createSignal(false);
   const [fSpoofConsistency, setFSpoofConsistency] = createSignal<(typeof SPOOF_CONSISTENCY)[number]>("strict");
-  const [fSpoofGroups, setFSpoofGroups] = createSignal(SPOOF_ALL_GROUPS);
   const [fSpoofSeed, setFSpoofSeed] = createSignal("");
   const [fSpoofJson, setFSpoofJson] = createSignal("");
   const [fPreset, setFPreset] = createSignal("none");
@@ -1260,6 +1260,7 @@ export function App() {
   const [fPrivileged, setFPrivileged] = createSignal(false);
   const [fPrivUid, setFPrivUid] = createSignal("");
   const [fPrivGid, setFPrivGid] = createSignal("");
+  const [fPrivPkg, setFPrivPkg] = createSignal(false);
   const [fUserEnabled, setFUserEnabled] = createSignal(true);
   const [fUserName, setFUserName] = createSignal("sandbox");
   const [fUserHome, setFUserHome] = createSignal("");
@@ -1268,6 +1269,7 @@ export function App() {
   const [fVmMemory, setFVmMemory] = createSignal("1024");
   const [fVmDisk, setFVmDisk] = createSignal("2048");
   const [fVmKernel, setFVmKernel] = createSignal("");
+  const [fVmImageMode, setFVmImageMode] = createSignal<"raw" | "layered">("raw");
   const [fAudit, setFAudit] = createSignal(true);
   const [fTrace, setFTrace] = createSignal(false);
   const [fMem, setFMem] = createSignal("");
@@ -1348,7 +1350,6 @@ export function App() {
   const [eSpoofHardwarePreset, setESpoofHardwarePreset] = createSignal("auto");
   const [eSpoofRandom, setESpoofRandom] = createSignal(false);
   const [eSpoofConsistency, setESpoofConsistency] = createSignal<(typeof SPOOF_CONSISTENCY)[number]>("strict");
-  const [eSpoofGroups, setESpoofGroups] = createSignal(SPOOF_ALL_GROUPS);
   const [eSpoofSeed, setESpoofSeed] = createSignal("");
   const [eSpoofJson, setESpoofJson] = createSignal("");
   const spoofNewSignals = createSpoofSignals();
@@ -1366,6 +1367,7 @@ export function App() {
   const [ePrivileged, setEPrivileged] = createSignal(false);
   const [ePrivUid, setEPrivUid] = createSignal("");
   const [ePrivGid, setEPrivGid] = createSignal("");
+  const [ePrivPkg, setEPrivPkg] = createSignal(false);
   const [eUserEnabled, setEUserEnabled] = createSignal(false);
   const [eUserName, setEUserName] = createSignal("sandbox");
   const [eUserHome, setEUserHome] = createSignal("");
@@ -1374,6 +1376,7 @@ export function App() {
   const [eVmMemory, setEVmMemory] = createSignal("1024");
   const [eVmDisk, setEVmDisk] = createSignal("2048");
   const [eVmKernel, setEVmKernel] = createSignal("");
+  const [eVmImageMode, setEVmImageMode] = createSignal<"raw" | "layered">("raw");
   const [eAudit, setEAudit] = createSignal(true);
   const [eTrace, setETrace] = createSignal(false);
   const [eMem, setEMem] = createSignal("");
@@ -1649,6 +1652,7 @@ export function App() {
           const ids = [fPrivUid().trim() ? `uid ${fPrivUid().trim()}` : null, fPrivGid().trim() ? `gid ${fPrivGid().trim()}` : null].filter(Boolean);
           return ids.length ? ids.join(" · ") : "default (root)";
         }
+        if (fPrivPkg()) return `package install · uid ${fPrivUid().trim() || "0"} · gid ${fPrivGid().trim() || "0"}`;
         return fPrivileged()
           ? `on${fPrivUid().trim() ? ` · uid ${fPrivUid().trim()}` : ""}${fPrivGid().trim() ? ` · gid ${fPrivGid().trim()}` : ""}`
           : "off";
@@ -1747,6 +1751,7 @@ export function App() {
           const ids = [ePrivUid().trim() ? `uid ${ePrivUid().trim()}` : null, ePrivGid().trim() ? `gid ${ePrivGid().trim()}` : null].filter(Boolean);
           return ids.length ? ids.join(" · ") : "default (root)";
         }
+        if (ePrivPkg()) return `package install · uid ${ePrivUid().trim() || "0"} · gid ${ePrivGid().trim() || "0"}`;
         return ePrivileged()
           ? `on${ePrivUid().trim() ? ` · uid ${ePrivUid().trim()}` : ""}${ePrivGid().trim() ? ` · gid ${ePrivGid().trim()}` : ""}`
           : "off";
@@ -1956,30 +1961,44 @@ Esc clears the selection.
     }, 1000);
   }
 
+  let connectGeneration = 0;
   async function connectEvents() {
     if (disposed) return;
+    const gen = ++connectGeneration;
     try {
       await ensureDaemon();
       const stream = await openEventStream(
         {
           onEvent: (ev) => applyTick(ev),
           onError: () => {
-            eventStream = null;
-            setConnected(false);
-            scheduleReconnect();
+            if (eventStream === stream) {
+              eventStream = null;
+              setConnected(false);
+              scheduleReconnect();
+            }
           },
         },
         {},
       );
-      if (disposed) {
+      if (disposed || gen !== connectGeneration) {
         stream.close();
         return;
+      }
+      // A newer connect is in flight; drop this stream instead of orphaning
+      // the previous one without close().
+      if (eventStream && eventStream !== stream) {
+        try {
+          eventStream.close();
+        } catch {
+          /* ignore */
+        }
       }
       eventStream = stream;
       lastFilterKey = "";
       setConnected(true);
       syncEventFilter(true);
     } catch {
+      if (gen !== connectGeneration) return;
       setConnected(false);
       eventStream = null;
       scheduleReconnect();
@@ -2041,6 +2060,7 @@ Esc clears the selection.
       showToast("info", "Start the sandbox first (r)");
       return;
     }
+    if (busy() || ptyStream) return;
     const cols = Math.max(20, termWidth() - 6);
     const rows = Math.max(5, termHeight() - 6);
     setBusy(true);
@@ -2062,6 +2082,8 @@ Esc clears the selection.
           setTermVersion((v) => v + 1);
         }
       });
+      // Re-entry is blocked by the busy()/ptyStream guard above, so this
+      // stream is the only one for the terminal view.
       ptyStream = stream;
       setView("terminal");
       setTermVersion((v) => v + 1);
@@ -2271,6 +2293,7 @@ Esc clears the selection.
       spoofEnabled: pick(fSpoofEnabled, eSpoofEnabled),
       spoof,
       filesystemMode: pick(fMode, eMode),
+      packageInstall: pick(fPrivPkg, ePrivPkg),
       antiFingerprint: pick(fAntiFingerprint, eAntiFingerprint),
       fpMachineId: pick(fFpMachineId, eFpMachineId),
       vmMemory: pick(fVmMemory, eVmMemory),
@@ -2332,6 +2355,11 @@ Esc clears the selection.
           case "staticIp": setS(eStaticIp, setEStaticIp); break;
           case "staticMac": setS(eStaticMac, setEStaticMac); break;
           case "incoming": if (eIncoming() !== str) setEIncoming(str as typeof INCOMING_MODES[number]); break;
+          case "privPkg": setB(ePrivPkg, setEPrivPkg); break;
+          case "userEnabled": setB(eUserEnabled, setEUserEnabled); break;
+          case "privUid": setS(ePrivUid, setEPrivUid); break;
+          case "privGid": setS(ePrivGid, setEPrivGid); break;
+          case "filesystem": if (eMode() !== str) setEMode(str as FilesystemMode); break;
         }
       } else {
         switch (id) {
@@ -2360,6 +2388,11 @@ Esc clears the selection.
           case "staticIp": setS(fStaticIp, setFStaticIp); break;
           case "staticMac": setS(fStaticMac, setFStaticMac); break;
           case "incoming": if (fIncoming() !== str) setFIncoming(str as typeof INCOMING_MODES[number]); break;
+          case "privPkg": setB(fPrivPkg, setFPrivPkg); break;
+          case "userEnabled": setB(fUserEnabled, setFUserEnabled); break;
+          case "privUid": setS(fPrivUid, setFPrivUid); break;
+          case "privGid": setS(fPrivGid, setFPrivGid); break;
+          case "filesystem": if (fMode() !== str) setFMode(str as FilesystemMode); break;
         }
       }
     }
@@ -2384,7 +2417,7 @@ Esc clears the selection.
     setFExpanded(new Set<GroupId>());
     setFName("");
     setFDesc("");
-    setFCommand("/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'");
+    setFCommand(defaultCommand());
     setFHostname("");
     setFWorkingDir("");
     setFDataDir("");
@@ -2446,7 +2479,6 @@ Esc clears the selection.
     setFSpoofHardwarePreset("auto");
     setFSpoofRandom(false);
     setFSpoofConsistency("strict");
-    setFSpoofGroups(SPOOF_ALL_GROUPS);
     setFSpoofSeed("");
     setFSpoofJson("");
     loadSpoofSignals(spoofNewSignals, undefined);
@@ -2463,6 +2495,7 @@ Esc clears the selection.
     setFPrivileged(false);
     setFPrivUid("");
     setFPrivGid("");
+    setFPrivPkg(false);
     setFUserEnabled(true);
     setFUserName("sandbox");
     setFUserHome("");
@@ -2471,6 +2504,7 @@ Esc clears the selection.
     setFVmMemory("1024");
     setFVmDisk("2048");
     setFVmKernel("");
+    setFVmImageMode("raw");
     setFAudit(true);
     setFTrace(false);
     setFMem("");
@@ -2588,6 +2622,7 @@ Esc clears the selection.
             enabled: fPrivileged(),
             uid: fPrivUid().trim() ? Number(fPrivUid().trim()) : undefined,
             gid: fPrivGid().trim() ? Number(fPrivGid().trim()) : undefined,
+            packageInstall: fPrivPkg(),
           },
           user: {
             enabled: fUserEnabled(),
@@ -2600,6 +2635,7 @@ Esc clears the selection.
               vcpus: parseVmInt(fVmCpus(), "VM vCPUs", 1, 64, 2),
               memoryMb: parseVmInt(fVmMemory(), "VM memory MB", 128, 262144, 1024),
               diskMb: parseVmInt(fVmDisk(), "VM disk MB", 256, 1048576, 2048),
+              imageMode: fVmImageMode(),
               kernel: fVmKernel().trim() || undefined,
             },
           },
@@ -2772,6 +2808,7 @@ Esc clears the selection.
     setEPrivileged(Boolean(c.privileged?.enabled));
     setEPrivUid(c.privileged?.uid !== undefined ? String(c.privileged.uid) : "");
     setEPrivGid(c.privileged?.gid !== undefined ? String(c.privileged.gid) : "");
+    setEPrivPkg(Boolean(c.privileged?.packageInstall));
     setEUserEnabled(Boolean(c.user?.enabled));
     setEUserName(c.user?.name ?? "sandbox");
     setEUserHome(c.user?.home ?? "");
@@ -2780,6 +2817,7 @@ Esc clears the selection.
     setEVmMemory(String(c.isolation?.microvm?.memoryMb ?? 1024));
     setEVmDisk(String(c.isolation?.microvm?.diskMb ?? 2048));
     setEVmKernel(c.isolation?.microvm?.kernel ?? "");
+    setEVmImageMode(c.isolation?.microvm?.imageMode === "layered" ? "layered" : "raw");
     setEAudit(c.audit ?? true);
     setETrace(c.trace ?? false);
     setEMem(c.limits.memoryMb !== undefined ? String(c.limits.memoryMb) : "");
@@ -3172,7 +3210,7 @@ Esc clears the selection.
           start: splitCmdList(eProgramStart()),
           commandLine: parseCmdlineRulesField(eCmdlineRules()),
         },
-        privileged: { enabled: ePrivileged(), uid: privUid, gid: privGid },
+        privileged: { enabled: ePrivileged(), uid: privUid, gid: privGid, packageInstall: ePrivPkg() },
         user: { enabled: eUserEnabled(), name: userNameInput, home: userHomeInput },
         isolation: {
           backend: eIsolationBackend(),
@@ -3180,6 +3218,7 @@ Esc clears the selection.
             vcpus: vmCpus,
             memoryMb: vmMemory,
             diskMb: vmDisk,
+            imageMode: eVmImageMode(),
             kernel: eVmKernel().trim() || undefined,
           },
         },
@@ -3426,6 +3465,9 @@ Esc clears the selection.
         eventStream.close();
         eventStream = null;
       }
+      // Invalidate any in-flight connectEvents() so a stale stream cannot
+      // overwrite the fresh connection after the daemon restart.
+      connectGeneration++;
       setConnected(false);
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
@@ -3582,11 +3624,11 @@ Esc clears the selection.
     }
   }
 
-  async function createSnapshotUI(kind: "full" | "incremental" | "native" | "encrypted") {
+  async function createSnapshotUI(kind: "full" | "incremental" | "native" | "reflink" | "encrypted") {
     const box = selectedBox();
     if (!box) return;
     const name = box.config.name;
-    if (box.config.encryption.enabled && !(await ensureContainerUnlockedUI())) return;
+    if (kind !== "reflink" && box.config.encryption.enabled && !(await ensureContainerUnlockedUI())) return;
     const encrypt = kind === "encrypted" ? true : kind === "native" ? false : box.config.encryption.encryptSnapshots;
     let password: string | undefined;
     if (encrypt) {
@@ -3606,6 +3648,7 @@ Esc clears the selection.
         name,
         incremental: kind === "incremental",
         native: kind === "native",
+        reflink: kind === "reflink",
         encrypt,
         password,
       });
@@ -3848,6 +3891,8 @@ Esc clears the selection.
         return { get: fVmDisk, set: setFVmDisk };
       case "vmKernel":
         return { get: fVmKernel, set: setFVmKernel };
+      case "vmImageMode":
+        return { get: fVmImageMode, set: setFVmImageMode };
       case "hostname":
         return { get: fHostname, set: setFHostname };
       case "workingDir":
@@ -3880,8 +3925,6 @@ Esc clears the selection.
         return { get: fLandlockBindPorts, set: setFLandlockBindPorts };
       case "maskPaths":
         return { get: fMaskPaths, set: setFMaskPaths };
-      case "spoofGroups":
-        return { get: fSpoofGroups, set: setFSpoofGroups };
       case "spoofSeed":
         return { get: fSpoofSeed, set: setFSpoofSeed };
       case "spoofJson":
@@ -3973,6 +4016,8 @@ Esc clears the selection.
         return { get: eVmDisk, set: setEVmDisk };
       case "vmKernel":
         return { get: eVmKernel, set: setEVmKernel };
+      case "vmImageMode":
+        return { get: eVmImageMode, set: setEVmImageMode };
       case "workingDir":
         return { get: eWorkingDir, set: setEWorkingDir };
       case "dnsAllow":
@@ -4003,8 +4048,6 @@ Esc clears the selection.
         return { get: eLandlockBindPorts, set: setELandlockBindPorts };
       case "maskPaths":
         return { get: eMaskPaths, set: setEMaskPaths };
-      case "spoofGroups":
-        return { get: eSpoofGroups, set: setESpoofGroups };
       case "spoofSeed":
         return { get: eSpoofSeed, set: setESpoofSeed };
       case "spoofJson":
@@ -4084,11 +4127,15 @@ Esc clears the selection.
     }
 
     // Copy selected text (mouse drag) with Ctrl+C / Ctrl+Shift+C / Super+C / Ctrl+Insert.
+    // Kitty keyboard protocol reports the shifted letter as "C" — normalize.
+    const copyName = name === "c" || (name.length === 1 && name.toLowerCase() === "c")
+      ? "c"
+      : name.length === 1
+        ? name.toLowerCase()
+        : name;
     const isCopyCombo =
-      (key.ctrl && name === "c") ||
-      (key.ctrl && key.shift && name === "c") ||
-      (key.super && name === "c") ||
-      (key.ctrl && name === "insert");
+      (key.ctrl && (copyName === "c" || copyName === "insert")) ||
+      (key.super && copyName === "c");
     if (isCopyCombo) {
       const selection = renderer.getSelection();
       const selected = selection?.getSelectedText?.() ?? "";
@@ -4226,6 +4273,10 @@ Esc clears the selection.
       }
       if (name === "n") {
         void createSnapshotUI("native");
+        return;
+      }
+      if (name === "f") {
+        void createSnapshotUI("reflink");
         return;
       }
       if (name === "x") {
@@ -4408,6 +4459,9 @@ Esc clears the selection.
           case "privileged":
             setEPrivileged(!ePrivileged());
             return;
+          case "privPkg":
+            setEPrivPkg(!ePrivPkg());
+            return;
           case "userEnabled":
             setEUserEnabled(!eUserEnabled());
             return;
@@ -4415,6 +4469,13 @@ Esc clears the selection.
             const idx = ISOLATION_BACKENDS.indexOf(eIsolationBackend());
             const delta = name === "left" ? -1 : 1;
             setEIsolationBackend(ISOLATION_BACKENDS[(idx + delta + ISOLATION_BACKENDS.length) % ISOLATION_BACKENDS.length]);
+            return;
+          }
+          case "vmImageMode": {
+            const choices: Array<"raw" | "layered"> = ["raw", "layered"];
+            const idx = choices.indexOf(eVmImageMode());
+            const delta = name === "left" ? -1 : 1;
+            setEVmImageMode(choices[(idx + delta + choices.length) % choices.length] ?? "raw");
             return;
           }
           case "filesystem": {
@@ -4727,6 +4788,9 @@ Esc clears the selection.
           case "privileged":
             setFPrivileged(!fPrivileged());
             return;
+          case "privPkg":
+            setFPrivPkg(!fPrivPkg());
+            return;
           case "userEnabled":
             setFUserEnabled(!fUserEnabled());
             return;
@@ -4734,6 +4798,13 @@ Esc clears the selection.
             const idx = ISOLATION_BACKENDS.indexOf(fIsolationBackend());
             const delta = name === "left" ? -1 : 1;
             setFIsolationBackend(ISOLATION_BACKENDS[(idx + delta + ISOLATION_BACKENDS.length) % ISOLATION_BACKENDS.length]);
+            return;
+          }
+          case "vmImageMode": {
+            const choices: Array<"raw" | "layered"> = ["raw", "layered"];
+            const idx = choices.indexOf(fVmImageMode());
+            const delta = name === "left" ? -1 : 1;
+            setFVmImageMode(choices[(idx + delta + choices.length) % choices.length] ?? "raw");
             return;
           }
           case "filesystem": {
@@ -5432,7 +5503,6 @@ Esc clears the selection.
       case "spoofHardwarePreset": return pick(fSpoofHardwarePreset, eSpoofHardwarePreset);
       case "spoofRandom": return b(pick(fSpoofRandom, eSpoofRandom));
       case "spoofConsistency": return pick(fSpoofConsistency, eSpoofConsistency);
-      case "spoofGroups": return pick(fSpoofGroups, eSpoofGroups);
       case "spoofSeed": return pick(fSpoofSeed, eSpoofSeed);
       case "spoofJson": return pick(fSpoofJson, eSpoofJson);
       case "triggerInit": return pick(fTrigInit, eTrigInit);
@@ -5447,6 +5517,7 @@ Esc clears the selection.
       case "privileged": return b(pick(fPrivileged, ePrivileged));
       case "privUid": return pick(fPrivUid, ePrivUid);
       case "privGid": return pick(fPrivGid, ePrivGid);
+      case "privPkg": return b(pick(fPrivPkg, ePrivPkg));
       case "userEnabled": return b(pick(fUserEnabled, eUserEnabled));
       case "userName": return pick(fUserName, eUserName);
       case "userHome": return pick(fUserHome, eUserHome);
@@ -5455,6 +5526,7 @@ Esc clears the selection.
       case "vmMemory": return pick(fVmMemory, eVmMemory);
       case "vmDisk": return pick(fVmDisk, eVmDisk);
       case "vmKernel": return pick(fVmKernel, eVmKernel);
+      case "vmImageMode": return pick(fVmImageMode, eVmImageMode);
       case "audit": return b(pick(fAudit, eAudit));
       case "trace": return b(pick(fTrace, eTrace));
       case "memory": return pick(fMem, eMem);
@@ -5753,8 +5825,6 @@ Esc clears the selection.
             note={fSpoofConsistency() === "strict" ? "fail on unsupported combos" : "skip unavailable groups"}
           />
         );
-      case "spoofGroups":
-        return <FormTextRow indent={indent} label="Groups" value={fSpoofGroups()} focused={field() === "spoofGroups"} compat={newCompat("spoofGroups")} innerWidth={formInnerWidth()} placeholder={SPOOF_ALL_GROUPS} />;
       case "spoofSeed":
         return <FormTextRow indent={indent} label="Seed" value={fSpoofSeed()} focused={field() === "spoofSeed"} compat={newCompat("spoofSeed")} innerWidth={formInnerWidth()} placeholder="auto (empty = random on create)" />;
       case "spoofJson":
@@ -5781,8 +5851,10 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="UID" value={fPrivUid()} focused={field() === "privUid"} compat={newCompat("privUid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox uid)" />;
       case "privGid":
         return <FormTextRow indent={indent} label="GID" value={fPrivGid()} focused={field() === "privGid"} compat={newCompat("privGid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox gid)" />;
+      case "privPkg":
+        return <ToggleRow indent={indent} label="Package install" focused={field() === "privPkg"} compat={newCompat("privPkg")} innerWidth={formInnerWidth()} on={fPrivPkg()} note="root in userns · /usr /etc /var overlay · pacman/sudo" />;
       case "userEnabled":
-        return <ToggleRow indent={indent} label="User isolation" focused={field() === "userEnabled"} compat={newCompat("userEnabled")} innerWidth={formInnerWidth()} on={fUserEnabled()} note="run as separate user + clean home (subuid host UID)" />;
+        return <ToggleRow indent={indent} label="User isolation" focused={field() === "userEnabled"} compat={newCompat("userEnabled")} innerWidth={formInnerWidth()} on={fUserEnabled()} note={fPrivPkg() ? "user console + sudo → root (userns)" : "run as separate user + clean home (subuid host UID)"} />;
       case "userName":
         return <FormTextRow indent={indent} label="Username" value={fUserName()} focused={field() === "userName"} compat={newCompat("userName")} innerWidth={formInnerWidth()} placeholder="sandbox" />;
       case "userHome":
@@ -5805,6 +5877,16 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="Disk MB" value={fVmDisk()} focused={field() === "vmDisk"} compat={newCompat("vmDisk")} innerWidth={formInnerWidth()} placeholder="2048" note="only overlay · размер фиксируется при создании root.img" />;
       case "vmKernel":
         return <FormTextRow indent={indent} label="Kernel" value={fVmKernel()} focused={field() === "vmKernel"} compat={newCompat("vmKernel")} innerWidth={formInnerWidth()} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
+      case "vmImageMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Image mode"
+            value={fVmImageMode()}
+            focused={field() === "vmImageMode"} compat={newCompat("vmImageMode")} innerWidth={formInnerWidth()}
+            note={fVmImageMode() === "layered" ? "base + session overlay: commit, snapshots, LUKS (reflink CoW)" : "single ext4 root.img (legacy)"}
+          />
+        );
       case "audit":
         return <ToggleRow indent={indent} label="Audit" focused={field() === "audit"} compat={newCompat("audit")} innerWidth={formInnerWidth()} on={fAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
@@ -6132,8 +6214,6 @@ Esc clears the selection.
             note={eSpoofConsistency() === "strict" ? "fail on unsupported combos" : "skip unavailable groups"}
           />
         );
-      case "spoofGroups":
-        return <FormTextRow indent={indent} label="Groups" value={eSpoofGroups()} focused={eField() === "spoofGroups"} compat={editCompat("spoofGroups")} innerWidth={formInnerWidth()} placeholder={SPOOF_ALL_GROUPS} />;
       case "spoofSeed":
         return <FormTextRow indent={indent} label="Seed" value={eSpoofSeed()} focused={eField() === "spoofSeed"} compat={editCompat("spoofSeed")} innerWidth={formInnerWidth()} placeholder="empty = reseed on save" />;
       case "spoofJson":
@@ -6160,8 +6240,10 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="UID" value={ePrivUid()} focused={eField() === "privUid"} compat={editCompat("privUid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox uid)" />;
       case "privGid":
         return <FormTextRow indent={indent} label="GID" value={ePrivGid()} focused={eField() === "privGid"} compat={editCompat("privGid")} innerWidth={formInnerWidth()} placeholder="default (in-sandbox gid)" />;
+      case "privPkg":
+        return <ToggleRow indent={indent} label="Package install" focused={eField() === "privPkg"} compat={editCompat("privPkg")} innerWidth={formInnerWidth()} on={ePrivPkg()} note="root in userns · /usr /etc /var overlay · pacman/sudo" />;
       case "userEnabled":
-        return <ToggleRow indent={indent} label="User isolation" focused={eField() === "userEnabled"} compat={editCompat("userEnabled")} innerWidth={formInnerWidth()} on={eUserEnabled()} note="run as separate user + clean home (subuid host UID)" />;
+        return <ToggleRow indent={indent} label="User isolation" focused={eField() === "userEnabled"} compat={editCompat("userEnabled")} innerWidth={formInnerWidth()} on={eUserEnabled()} note={ePrivPkg() ? "user console + sudo → root (userns)" : "run as separate user + clean home (subuid host UID)"} />;
       case "userName":
         return <FormTextRow indent={indent} label="Username" value={eUserName()} focused={eField() === "userName"} compat={editCompat("userName")} innerWidth={formInnerWidth()} placeholder="sandbox" />;
       case "userHome":
@@ -6184,6 +6266,16 @@ Esc clears the selection.
         return <FormTextRow indent={indent} label="Disk MB" value={eVmDisk()} focused={eField() === "vmDisk"} compat={editCompat("vmDisk")} innerWidth={formInnerWidth()} placeholder="2048" note="only overlay · размер фиксируется при создании root.img" />;
       case "vmKernel":
         return <FormTextRow indent={indent} label="Kernel" value={eVmKernel()} focused={eField() === "vmKernel"} compat={editCompat("vmKernel")} innerWidth={formInnerWidth()} placeholder="auto (/usr/lib/modules/.../vmlinuz)" />;
+      case "vmImageMode":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Image mode"
+            value={eVmImageMode()}
+            focused={eField() === "vmImageMode"} compat={editCompat("vmImageMode")} innerWidth={formInnerWidth()}
+            note={eVmImageMode() === "layered" ? "base + session overlay: commit, snapshots, LUKS (reflink CoW)" : "single ext4 root.img (legacy)"}
+          />
+        );
       case "audit":
         return <ToggleRow indent={indent} label="Audit" focused={eField() === "audit"} compat={editCompat("audit")} innerWidth={formInnerWidth()} on={eAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
@@ -7316,7 +7408,12 @@ Esc clears the selection.
           }}
         >
           <box flexDirection="column" flexGrow={1} minHeight={0}>
-            <For each={logs().split("\n").slice(0, Math.max(1, termHeight() - 10 - logScroll())).slice(-Math.max(1, termHeight() - 10))}>
+            <For each={(() => {
+              const all = logs().split("\n");
+              const height = Math.max(1, termHeight() - 10);
+              const off = Math.min(logScroll(), Math.max(0, all.length - height));
+              return all.slice(0, Math.max(0, all.length - off)).slice(-height);
+            })()}>
               {(line) => <text fg={line.startsWith("===") ? theme.accent : theme.text}>{truncate(line, termWidth() - 14)}</text>}
             </For>
           </box>
@@ -7587,7 +7684,7 @@ Esc clears the selection.
             <Show
               when={snapshots().length > 0}
               fallback={
-                <text fg={theme.dim}>No snapshots yet — press c to create one (i incremental, n native, x encrypted).</text>
+                <text fg={theme.dim}>No snapshots yet — press c to create one (i incremental, n native, f reflink CoW, x encrypted).</text>
               }
             >
               <text fg={theme.muted}>

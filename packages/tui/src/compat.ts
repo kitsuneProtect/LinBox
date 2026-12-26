@@ -59,6 +59,7 @@ export interface CompatSnapshot {
   spoofEnabled: boolean;
   spoof: Record<string, string | boolean>;
   filesystemMode: string;
+  packageInstall: boolean;
   antiFingerprint: boolean;
   fpMachineId: boolean;
   vmMemory: string;
@@ -161,6 +162,9 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
 
   // Isolation backend / container / GUI
   if (microvm) {
+    if (s.packageInstall) {
+      force("privPkg", false, "Package install доступен только в namespace (в microVM уже есть root в госте)");
+    }
     force("sp_monitors_enabled", false, "microVM headless: мониторы/Wayland не пробрасываются");
     if (s.existingEncryptionEnabled) {
       force("isolationBackend", "namespace", "microVM несовместим с уже включённым шифрованным контейнером; создайте новый бокс");
@@ -237,6 +241,12 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
       force("rootProtection", false, "требуется Encrypt");
       lock("autoLock", "требуется Encrypt");
       lock("encryptSnapshots", "требуется Encrypt");
+    }
+    if (s.packageInstall) {
+      force("privUid", "0", "package install: root uid 0 внутри userns (sudo)");
+      force("privGid", "0", "package install: root gid 0 внутри userns (sudo)");
+      force("filesystem", "overlay", "package install: нужен overlay для /usr /etc /var");
+      lock("filesystem", "package install: нужен overlay для /usr /etc /var");
     }
   }
 

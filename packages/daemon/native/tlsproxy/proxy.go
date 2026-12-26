@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	maxBodyBytes     = 64 << 20
+	maxBodyBytes     = 512 << 20
 	maxHeaderBytes   = 1 << 20
 	handshakeTimeout = 15 * time.Second
 	ioTimeout        = 60 * time.Second
@@ -93,6 +93,7 @@ func newProxy(cfg *HelperConfig, ca *boxCA) (*proxyServer, error) {
 		roots:   x509.NewCertPool(),
 		closed:  make(chan struct{}),
 		conns:   make(map[net.Conn]struct{}),
+		rules:   parseNetRules(cfg.Rules),
 	}
 	if sys, err := x509.SystemCertPool(); err == nil && sys != nil {
 		p.roots = sys
@@ -207,7 +208,8 @@ func (p *proxyServer) acceptLoop(ln net.Listener, transparent bool) {
 }
 
 func (p *proxyServer) handleTransparent(conn net.Conn) {
-	br := bufio.NewReaderSize(conn, 32*1024)
+	cr := &resetCountReader{r: conn}
+	br := bufio.NewReaderSize(cr, 32*1024)
 	origIP, origPort, err := originalDst(conn)
 	if err != nil {
 		log.Printf("transparent: original dst: %v", err)
@@ -224,7 +226,7 @@ func (p *proxyServer) handleTransparent(conn net.Conn) {
 		return
 	}
 	if looksLikeHTTP(br) {
-		p.handleTransparentHTTP(conn, br, origIP, origPort)
+		p.handleTransparentHTTP(conn, br, cr, origIP, origPort)
 		return
 	}
 	p.rawRelay(conn, br, nil, origIP, origPort)
@@ -309,10 +311,15 @@ func getsockoptOriginalDst6(fd int) (net.IP, int, error) {
 }
 
 func (p *proxyServer) handleEnvProxy(conn net.Conn) {
-	br := bufio.NewReaderSize(conn, 32*1024)
+	cr := &resetCountReader{r: conn}
+	br := bufio.NewReaderSize(cr, 32*1024)
 	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	req, err := http.ReadRequest(br)
 	if err != nil {
+		return
+	}
+	if cr.n > maxHeaderBytes {
+		writeSimpleResponse(conn, 431, "Request Header Fields Too Large", "headers too large")
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -335,10 +342,28 @@ func (p *proxyServer) handleEnvProxy(conn net.Conn) {
 		if port <= 0 {
 			port = 443
 		}
-		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		// Preflight the upstream before replying 200 so a fail-closed
+		// upstream failure surfaces as 502/504 instead of a bare close.
+		up, proto, upErr := p.dialUpstreamTLS(context.Background(), host, port)
+		if upErr != nil {
+			if p.profile.FailMode == "fail-open" {
+				log.Printf("upstream TLS preflight failed for %s:%d (%v): fail-open raw relay", host, port, upErr)
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+					return
+				}
+				p.rawRelay(conn, br, nil, host, port)
+				return
+			}
+			log.Printf("upstream TLS preflight failed for %s:%d: %v", host, port, upErr)
+			code, reason := gatewayError(upErr)
+			writeSimpleResponse(conn, code, reason, upErr.Error())
 			return
 		}
-		p.handleTLSStream(conn, br, nil, host, port, true)
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			_ = up.Close()
+			return
+		}
+		p.handleTLSStreamWithUpstream(conn, br, nil, host, port, up, proto)
 		return
 	}
 	p.handlePlainProxyRequest(conn, br, req)
@@ -501,6 +526,19 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
+// resetCountReader counts bytes pulled from the underlying reader so request
+// header blocks can be bounded (reset the counter before each request).
+type resetCountReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *resetCountReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
 func (p *proxyServer) isBypassed(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	h = strings.TrimSuffix(h, ".")
@@ -526,6 +564,69 @@ func (p *proxyServer) isBypassed(host string) bool {
 		}
 	}
 	return false
+}
+
+// relayMITM terminates the client TLS handshake and relays HTTP/2 or
+// HTTP/1.1 with rewritten headers over the established upstream connection.
+func (p *proxyServer) relayMITM(conn net.Conn, clientReader io.Reader, host string, port int, up net.Conn, proto string) {
+	leaf, err := p.ca.leafFor(host)
+	if err != nil {
+		_ = up.Close()
+		log.Printf("leaf cert for %s: %v", host, err)
+		return
+	}
+	tlsConn := tls.Server(&prefixConn{Conn: conn, r: clientReader}, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2", "http/1.1"},
+		Certificates: []tls.Certificate{*leaf},
+	})
+	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+	if err := tlsConn.Handshake(); err != nil {
+		_ = up.Close()
+		log.Printf("client TLS handshake %s: %v", host, err)
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	pool := &upstreamPool{conn: up, proto: proto}
+	defer pool.close()
+	negotiated := tlsConn.ConnectionState().NegotiatedProtocol
+	log.Printf("MITM %s:%d client=%s upstream=%s", host, port, negotiated, proto)
+	switch negotiated {
+	case "h2":
+		p.serveH2ClientConn(tlsConn, host, port, pool)
+	default:
+		p.serveH1ClientConn(tlsConn, host, port, pool)
+	}
+}
+
+// handleTLSStreamWithUpstream inspects the client TLS stream and relays it
+// over a preflighted upstream connection (CONNECT path).
+func (p *proxyServer) handleTLSStreamWithUpstream(conn net.Conn, br *bufio.Reader, already []byte, fallbackHost string, port int, up net.Conn, proto string) {
+	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	prefix, sni, ech, err := readClientHello(br)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		_ = up.Close()
+		log.Printf("client hello (%s:%d): %v", fallbackHost, port, err)
+		return
+	}
+	if len(already) > 0 {
+		prefix = append(append([]byte{}, already...), prefix...)
+	}
+	host := sni
+	if host == "" {
+		host = strings.Trim(fallbackHost, "[]")
+	}
+	clientReader := func() io.Reader {
+		return io.MultiReader(bytes.NewReader(prefix), br)
+	}
+	if p.isBypassed(host) {
+		_ = up.Close()
+		p.rawRelay(conn, clientReader(), nil, host, port)
+		return
+	}
+	_ = ech
+	p.relayMITM(conn, clientReader(), host, port, up, proto)
 }
 
 // handleTLSStream inspects the client TLS stream, applies bypass/fail policy,
@@ -568,39 +669,16 @@ func (p *proxyServer) handleTLSStream(conn net.Conn, br *bufio.Reader, already [
 		log.Printf("upstream TLS preflight failed for %s:%d: %v", host, port, err)
 		return
 	}
-	leaf, err := p.ca.leafFor(host)
-	if err != nil {
-		_ = up.Close()
-		log.Printf("leaf cert for %s: %v", host, err)
-		return
-	}
-	tlsConn := tls.Server(&prefixConn{Conn: conn, r: clientReader()}, &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"h2", "http/1.1"},
-		Certificates: []tls.Certificate{*leaf},
-	})
-	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
-	if err := tlsConn.Handshake(); err != nil {
-		_ = up.Close()
-		log.Printf("client TLS handshake %s: %v", host, err)
-		return
-	}
-	_ = tlsConn.SetDeadline(time.Time{})
-	pool := &upstreamPool{conn: up, proto: proto}
-	defer pool.close()
-	negotiated := tlsConn.ConnectionState().NegotiatedProtocol
-	log.Printf("MITM %s:%d client=%s upstream=%s", host, port, negotiated, proto)
-	switch negotiated {
-	case "h2":
-		p.serveH2ClientConn(tlsConn, host, port, pool)
-	default:
-		p.serveH1ClientConn(tlsConn, host, port, pool)
-	}
+	p.relayMITM(conn, clientReader(), host, port, up, proto)
 }
 
-func (p *proxyServer) handleTransparentHTTP(conn net.Conn, br *bufio.Reader, origIP string, origPort int) {
+func (p *proxyServer) handleTransparentHTTP(conn net.Conn, br *bufio.Reader, cr *resetCountReader, origIP string, origPort int) {
 	req, err := http.ReadRequest(br)
 	if err != nil {
+		return
+	}
+	if cr.n > maxHeaderBytes {
+		writeSimpleResponse(conn, 431, "Request Header Fields Too Large", "headers too large")
 		return
 	}
 	if req.Host == "" {
@@ -634,19 +712,26 @@ func (p *proxyServer) handlePlainProxyRequest(conn net.Conn, br *bufio.Reader, r
 	req.URL.Host = ""
 	body, err := readRequestBody(req)
 	if err != nil {
+		if strings.Contains(err.Error(), "too large") {
+			writeSimpleResponse(conn, 413, "Payload Too Large", err.Error())
+		} else {
+			writeSimpleResponse(conn, 400, "Bad Request", err.Error())
+		}
 		return
 	}
 	headers := requestHeadersFromHTTP(req)
 	newHeaders := p.rewriteRequestHeaders(req.Method, "http", host, req.URL.RequestURI(), headers)
 	up, err := p.dialViaProxy(context.Background(), hostOnly, port)
 	if err != nil {
-		writeSimpleResponse(conn, 502, "Bad Gateway", err.Error())
+		code, reason := gatewayError(err)
+		writeSimpleResponse(conn, code, reason, err.Error())
 		return
 	}
 	defer up.Close()
 	resp, err := p.doH1Upstream(up, req.Method, req.URL.RequestURI(), host, newHeaders, body, "http")
 	if err != nil {
-		writeSimpleResponse(conn, 502, "Bad Gateway", err.Error())
+		code, reason := gatewayError(err)
+		writeSimpleResponse(conn, code, reason, err.Error())
 		return
 	}
 	_ = writeH1Response(conn, resp, req.Method == http.MethodHead)
@@ -665,19 +750,26 @@ func (p *proxyServer) forwardPlainHTTP(conn net.Conn, req *http.Request, origIP 
 	}
 	body, err := readRequestBody(req)
 	if err != nil {
+		if strings.Contains(err.Error(), "too large") {
+			writeSimpleResponse(conn, 413, "Payload Too Large", err.Error())
+		} else {
+			writeSimpleResponse(conn, 400, "Bad Request", err.Error())
+		}
 		return
 	}
 	headers := requestHeadersFromHTTP(req)
 	newHeaders := p.rewriteRequestHeaders(req.Method, "http", host, req.URL.RequestURI(), headers)
 	up, err := p.dialViaProxy(context.Background(), hostOnly, port)
 	if err != nil {
-		writeSimpleResponse(conn, 502, "Bad Gateway", err.Error())
+		code, reason := gatewayError(err)
+		writeSimpleResponse(conn, code, reason, err.Error())
 		return
 	}
 	defer up.Close()
 	resp, err := p.doH1Upstream(up, req.Method, req.URL.RequestURI(), host, newHeaders, body, "http")
 	if err != nil {
-		writeSimpleResponse(conn, 502, "Bad Gateway", err.Error())
+		code, reason := gatewayError(err)
+		writeSimpleResponse(conn, code, reason, err.Error())
 		return
 	}
 	_ = writeH1Response(conn, resp, req.Method == http.MethodHead)
@@ -827,10 +919,16 @@ func (r netRule) matches(ip netip.Addr, port int, proto string) bool {
 }
 
 func (p *proxyServer) rulesList() []netRule {
-	if p.rules == nil {
-		p.rules = parseNetRules(p.cfg.Rules)
-	}
 	return p.rules
+}
+
+// gatewayError classifies an upstream failure for the client response.
+func gatewayError(err error) (int, string) {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return 504, "Gateway Timeout"
+	}
+	return 502, "Bad Gateway"
 }
 
 func (p *proxyServer) allowedTargets(ctx context.Context, host string, port int) ([]net.IP, error) {
@@ -1104,11 +1202,17 @@ func (p *proxyServer) dialUpstreamTLS(ctx context.Context, host string, port int
 }
 
 func (p *proxyServer) serveH1ClientConn(conn net.Conn, host string, port int, pool *upstreamPool) {
-	br := bufio.NewReaderSize(conn, 64*1024)
+	cr := &resetCountReader{r: conn}
+	br := bufio.NewReaderSize(cr, 64*1024)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(ioTimeout))
+		cr.n = 0
 		req, err := http.ReadRequest(br)
 		if err != nil {
+			return
+		}
+		if cr.n > maxHeaderBytes {
+			writeSimpleResponse(conn, 431, "Request Header Fields Too Large", "headers too large")
 			return
 		}
 		_ = conn.SetReadDeadline(time.Time{})
@@ -1126,9 +1230,20 @@ func (p *proxyServer) serveH1ClientConn(conn net.Conn, host string, port int, po
 		}
 		headers := requestHeadersFromHTTP(req)
 		newHeaders := p.rewriteRequestHeaders(req.Method, "https", authority, req.URL.RequestURI(), headers)
+		if pool != nil && pool.proto != "h2" {
+			if up, _, ok := pool.take(); ok {
+				wrote, err := p.streamH1Upstream(conn, up, req.Method, req.URL.RequestURI(), authority, newHeaders, body)
+				if err != nil && !wrote {
+					code, reason := gatewayError(err)
+					writeSimpleResponse(conn, code, reason, err.Error())
+				}
+				return
+			}
+		}
 		resp, err := p.forwardRequest(host, port, req.Method, req.URL.RequestURI(), authority, newHeaders, body, pool, false)
 		if err != nil {
-			writeSimpleResponse(conn, 502, "Bad Gateway", err.Error())
+			code, reason := gatewayError(err)
+			writeSimpleResponse(conn, code, reason, err.Error())
 			return
 		}
 		if err := writeH1Response(conn, resp, req.Method == http.MethodHead); err != nil {
@@ -1136,6 +1251,101 @@ func (p *proxyServer) serveH1ClientConn(conn net.Conn, host string, port int, po
 		}
 		if req.Close {
 			return
+		}
+	}
+}
+
+// streamH1Upstream forwards one request over an HTTP/1.1 upstream connection
+// and streams the response body to the client instead of buffering it.
+func (p *proxyServer) streamH1Upstream(client net.Conn, up net.Conn, method, path, authority string, headers []headerPair, body []byte) (bool, error) {
+	if path == "" {
+		path = "/"
+	}
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "%s %s HTTP/1.1\r\n", method, path)
+	fmt.Fprintf(&b, "Host: %s\r\n", authority)
+	for _, h := range headers {
+		if h.Name == "host" || strings.HasPrefix(h.Name, ":") || h.Name == "content-length" {
+			continue
+		}
+		fmt.Fprintf(&b, "%s: %s\r\n", http.CanonicalHeaderKey(h.Name), h.Value)
+	}
+	// The body is always forwarded framed by length; the client's
+	// content-length/transfer-encoding (chunked) must never be reused.
+	fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
+	fmt.Fprintf(&b, "Connection: close\r\n\r\n")
+	if _, err := up.Write(b.Bytes()); err != nil {
+		return false, err
+	}
+	if len(body) > 0 {
+		if _, err := up.Write(body); err != nil {
+			return false, err
+		}
+	}
+	_ = up.SetReadDeadline(time.Now().Add(ioTimeout))
+	req := &http.Request{Method: method, URL: &url.URL{Scheme: "https", Host: authority, Path: path}}
+	resp, err := http.ReadResponse(bufio.NewReaderSize(up, 64*1024), req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	_ = up.SetReadDeadline(time.Time{})
+	reason := strings.TrimSpace(strings.TrimPrefix(resp.Status, strconv.Itoa(resp.StatusCode)))
+	if reason == "" {
+		reason = http.StatusText(resp.StatusCode)
+	}
+	noBody := method == http.MethodHead || resp.StatusCode == 204 || resp.StatusCode == 304 || (resp.StatusCode >= 100 && resp.StatusCode < 200)
+	hasCL := resp.ContentLength >= 0
+	var out bytes.Buffer
+	fmt.Fprintf(&out, "HTTP/1.1 %d %s\r\n", resp.StatusCode, reason)
+	for k, vals := range resp.Header {
+		lk := strings.ToLower(k)
+		if hopByHop(lk) || lk == "alt-svc" || lk == "content-length" || lk == "transfer-encoding" {
+			continue
+		}
+		for _, v := range vals {
+			fmt.Fprintf(&out, "%s: %s\r\n", http.CanonicalHeaderKey(k), v)
+		}
+	}
+	if hasCL {
+		fmt.Fprintf(&out, "Content-Length: %d\r\n", resp.ContentLength)
+	} else if !noBody {
+		out.WriteString("Transfer-Encoding: chunked\r\n")
+	}
+	out.WriteString("Connection: close\r\n\r\n")
+	if _, err := client.Write(out.Bytes()); err != nil {
+		return true, err
+	}
+	if noBody {
+		return true, nil
+	}
+	if hasCL {
+		if resp.ContentLength == 0 {
+			return true, nil
+		}
+		_, err := io.CopyN(client, resp.Body, resp.ContentLength)
+		return true, err
+	}
+	buf := make([]byte, 64*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := fmt.Fprintf(client, "%x\r\n", n); werr != nil {
+				return true, werr
+			}
+			if _, werr := client.Write(buf[:n]); werr != nil {
+				return true, werr
+			}
+			if _, werr := client.Write([]byte("\r\n")); werr != nil {
+				return true, werr
+			}
+		}
+		if rerr == io.EOF {
+			_, werr := client.Write([]byte("0\r\n\r\n"))
+			return true, werr
+		}
+		if rerr != nil {
+			return true, rerr
 		}
 	}
 }
@@ -1179,11 +1389,14 @@ func (p *proxyServer) doH1Upstream(conn net.Conn, method, path, authority string
 	fmt.Fprintf(&b, "%s %s HTTP/1.1\r\n", method, path)
 	fmt.Fprintf(&b, "Host: %s\r\n", authority)
 	for _, h := range headers {
-		if h.Name == "host" || strings.HasPrefix(h.Name, ":") {
+		if h.Name == "host" || strings.HasPrefix(h.Name, ":") || h.Name == "content-length" {
 			continue
 		}
 		fmt.Fprintf(&b, "%s: %s\r\n", http.CanonicalHeaderKey(h.Name), h.Value)
 	}
+	// The body is always forwarded framed by length; the client's
+	// content-length/transfer-encoding (chunked) must never be reused.
+	fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
 	fmt.Fprintf(&b, "Connection: close\r\n\r\n")
 	if _, err := conn.Write(b.Bytes()); err != nil {
 		return nil, err
@@ -1207,7 +1420,7 @@ func (p *proxyServer) doH1Upstream(conn net.Conn, method, path, authority string
 	if len(data) > maxBodyBytes {
 		return nil, fmt.Errorf("response body too large")
 	}
-	out := &upstreamResponse{Status: resp.StatusCode, Reason: strings.TrimPrefix(resp.Status, strconv.Itoa(resp.StatusCode)), Body: data, Proto: "HTTP/1.1"}
+	out := &upstreamResponse{Status: resp.StatusCode, Reason: strings.TrimSpace(strings.TrimPrefix(resp.Status, strconv.Itoa(resp.StatusCode))), Body: data, Proto: "HTTP/1.1"}
 	for k, vals := range resp.Header {
 		lk := strings.ToLower(k)
 		if hopByHop(lk) {

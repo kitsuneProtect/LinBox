@@ -532,12 +532,53 @@ static int do_setup(const struct Args *a) {
 }
 
 static int do_teardown(const struct Args *a) {
+  /* Ownership check: only the user who created this box's networking (or
+   * root) may tear it down. The helper is setuid-root, so without this any
+   * local user could delete another user's veth/nftables by guessing the
+   * box name (veth/table names are derived from a public hash). */
+  char state_path[256];
+  snprintf(state_path, sizeof(state_path), "/run/sandbox-nethelper/%s.uid", a->table);
+  struct stat st;
+  uid_t creator = 0;
+  int have_state = 0;
+  if (stat(state_path, &st) == 0 && S_ISREG(st.st_mode)) {
+    creator = st.st_uid;
+    have_state = 1;
+  }
+  uid_t caller = getuid();
+  if (have_state && caller != 0 && caller != creator) {
+    msg("teardown of %s denied: created by uid %u", a->table, (unsigned)creator);
+    return -1;
+  }
+  if (!have_state && caller != 0) {
+    /* No state file: refuse unless the caller happens to own the processes
+     * currently using the veth (best-effort signal of ownership). */
+    msg("teardown of %s denied: no ownership record", a->table);
+    return -1;
+  }
   remove_veth(a->veth);
   nft_delete_table(a->table);
   if (bridge_empty(a->bridge)) {
     const char *del[] = {ip_bin, "link", "del", "dev", a->bridge, NULL};
     char out[256];
     run_cmd_capture(del, out, sizeof(out));
+  }
+  unlink(state_path);
+  return 0;
+}
+
+static int write_state_file(const struct Args *a) {
+  mkdir("/run/sandbox-nethelper", 0755);
+  char state_path[256];
+  snprintf(state_path, sizeof(state_path), "/run/sandbox-nethelper/%s.uid", a->table);
+  FILE *f = fopen(state_path, "w");
+  if (!f) return -1;
+  fprintf(f, "%u\n", (unsigned)getuid());
+  fclose(f);
+  /* Only the creating user (and root) may read/remove the record. */
+  chmod(state_path, 0600);
+  if (chown(state_path, getuid(), getgid()) != 0) {
+    /* best effort: the file is owned by root otherwise */
   }
   return 0;
 }
@@ -569,6 +610,7 @@ int main(int argc, char **argv) {
   if (validate_common(&args, is_setup) != 0) return 2;
   if (is_setup) {
     if (do_setup(&args) != 0) return 1;
+    write_state_file(&args);
   } else {
     if (do_teardown(&args) != 0) return 1;
   }

@@ -27,6 +27,7 @@ import {
 } from "@sandbox/shared";
 import { boxConfigPath, boxPaths, boxesConfigDir, boxesDataDir, resolveStoragePath } from "./paths";
 import { isProtectedMountActive } from "./protected-mount";
+import { killCgroup } from "./cgroup";
 import { repairUpperPermissions } from "./user";
 import { validateNetworkConfig } from "./netns";
 import { validateSpoofingConfig } from "./spoofing";
@@ -133,6 +134,14 @@ export function readRuntime(name: string): BoxRuntime {
         runtime.status = "exited";
         runtime.exitedAt = runtime.exitedAt ?? new Date().toISOString();
         runtime.exitCode = runtime.exitCode ?? null;
+        // Clear stale handles so cleanup logic cannot act on recycled pids
+        // or the previous run's network supervisor/cgroup.
+        runtime.pid = undefined;
+        runtime.netPid = undefined;
+        runtime.netAuxPid = undefined;
+        runtime.netBackend = undefined;
+        runtime.netProxyUrl = undefined;
+        runtime.cgroup = undefined;
         writeRuntime(name, runtime);
       }
     }
@@ -172,6 +181,14 @@ export function createBox(input: CreateBoxInput): BoxConfig {
     validateSecurityConfig(config.security);
     validatePrivacyConfig(config.privacy);
     validateSpoofingConfig(config.spoofing);
+    if (config.privileged.packageInstall) {
+      if (config.isolation?.backend === "microvm") {
+        throw new RpcError("INVALID_ARGUMENT", "Package install mode is supported only with the namespace backend");
+      }
+      if (config.filesystem.mode !== "overlay") {
+        throw new RpcError("INVALID_ARGUMENT", "Package install mode requires filesystem.mode=overlay");
+      }
+    }
   } catch (error) {
     if (error instanceof RpcError) throw error;
     throw new RpcError("INVALID_ARGUMENT", error instanceof Error ? error.message : String(error));
@@ -344,6 +361,14 @@ export function updateBox(name: string, patch: Partial<BoxConfig>): BoxConfig {
     validateSecurityConfig(next.security);
     validatePrivacyConfig(next.privacy);
     validateSpoofingConfig(next.spoofing);
+    if (next.privileged.packageInstall) {
+      if (next.isolation?.backend === "microvm") {
+        throw new RpcError("INVALID_ARGUMENT", "Package install mode is supported only with the namespace backend");
+      }
+      if (next.filesystem.mode !== "overlay") {
+        throw new RpcError("INVALID_ARGUMENT", "Package install mode requires filesystem.mode=overlay");
+      }
+    }
   } catch (error) {
     if (error instanceof RpcError) throw error;
     throw new RpcError("INVALID_NETWORK", error instanceof Error ? error.message : String(error));
@@ -371,6 +396,33 @@ export function deleteBox(name: string, purge = true): void {
       process.kill(runtime.pid, "SIGTERM");
     } catch {
       /* ignore */
+    }
+    // Never purge under a live box: wait for the process group to die, then
+    // escalate through the cgroup (SIGKILL) before removing data.
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && (alive(target) || alive(runtime.pid))) {
+      Bun.sleepSync(100);
+    }
+    if (alive(target) || alive(runtime.pid)) {
+      if (runtime.cgroup) killCgroup(runtime.cgroup);
+      try {
+        process.kill(-target, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      try {
+        process.kill(runtime.pid, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
     }
   }
   if (purge) {

@@ -64,7 +64,7 @@ Run TUI/CLI **not as root**: the daemon runs as your user and sandboxes use unpr
 | QEMU/KVM, guest kernel, `zstd`, `e2fsprogs` | MicroVM |
 | Go 1.24+ or prebuilt `sandbox-tlsproxy` | TLS/HTTP2 spoofing |
 
-Optional: `slirp4netns` (network fallback), `wlroots 0.20` + Wayland (nested Wayland), `btrfs-progs`/ZFS (native snapshots), setuid `sandbox-privhelper` (ports `<1024`), `sandbox-nethelper` (veth).
+Optional: `slirp4netns` (network fallback), `wlroots 0.20` + Wayland (nested Wayland), `btrfs-progs`/ZFS (native snapshots), setuid `sandbox-privhelper` (ports `<1024`), `sandbox-nethelper` (veth), `cryptsetup` (LUKS layered microVM).
 
 ```sh
 # setuid helpers (optional)
@@ -93,10 +93,10 @@ sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-privhelper /usr
 | | Namespace | MicroVM |
 |---|---|---|
 | Kernel | shared with host | separate, KVM |
-| Filesystem | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` |
+| Filesystem | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (or layered base+session) |
 | Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless |
 | Network | isolated / host / managed (`pasta`/`slirp4netns`/`veth`) | isolated / host / managed (QEMU user-net + guest nftables/DNS) |
-| Encryption & snapshots | container, `rootProtection`, snapshots, changes/commit | not supported for `root.img` |
+| Encryption & snapshots | container, `rootProtection`, snapshots, changes/commit | layered mode: LUKS base, image changes/commit/snapshots; raw — as before |
 | Spoofing | fake fs + LD_PRELOAD shim, Intel CPUID, Wayland monitors | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + guest network |
 | User / security / audit | yes | yes, inside the guest |
 
@@ -140,6 +140,7 @@ MicroVM (KVM)       ── MicroVM · Network · Hardening · Privacy · Spoofin
 - **`Spoofing → OS`**: `OS preset` field (`auto`/Ubuntu/Debian/Fedora/Arch/Android/Windows/…); selecting a preset fills OS fields.
 - **`Spoofing → Browser/TLS`**: `enabled`, `profile`, `bypass hosts`, `fail mode`, `Block QUIC`, `JS patch`.
 - **`Spoofing → CPU`**: `RDTSC spoof` — RDTSC/RDTSCP emulation.
+- **`Privileged → Package install`** (namespace): root in userns, overlay `/usr /etc /var/lib /var/cache /var/log /opt`, `sudo pacman -S ...` without host root; `User isolation` on → console/apps run as the user (`uid 1000`, `/home/<name>`), `sudo`/`su` switch root ↔ user (`sudo -u <user>`, `sudo -g <group>` supported); off → root console, `su <user>` switches to the user.
 - **Compatibility**: `⚠` warning, `⊘` locked, `↳` value forced to a compatible one, `✗` error. The reason is shown inline; locked fields cannot be edited.
 
 ---
@@ -187,6 +188,11 @@ $CLI update work --user-name alice --user-home /home/alice
 $CLI create apps --force-programs "firefox,code" --start-programs "xterm"
 $CLI launch -- firefox --new-window
 
+# root package-install mode in namespace (pacman without host root)
+$CLI create pkg --package-install --net-mode host --no-gui \
+  --command 'sleep 10000'
+$CLI start pkg && $CLI exec pkg -- 'sudo pacman -S --noconfirm tree'
+
 # microVM and presets
 $CLI microvm && $CLI create vmbox --preset virtual
 $CLI start vmbox && $CLI exec vmbox -- 'uname -r; cat /proc/cmdline'
@@ -210,13 +216,14 @@ namespaces (user, pid, ipc, uts, net, mount, cgroup)
 
 | Layer | Behavior |
 |---|---|
-| **Seccomp** | `deny` (compat) — deny-list of dangerous syscalls; `strict` — plus `ptrace`/`chroot`/`unshare` and `--disable-userns`; `allowlist` — only an allowed syscall set |
+| **Seccomp** | `deny` (compat) — deny-list of dangerous syscalls; `mount`/`umount2`/`pivot_root` are allowed with userns (needed by nested bwrap: GTK/glycin, Firefox/Tor Browser); `strict` — plus `ptrace`/`chroot`/`unshare`/`mount`/`umount2`/`pivot_root` and `--disable-userns`; `allowlist` — only an allowed syscall set (plus `mount`/`umount2`/`pivot_root` with userns) |
 | **Filesystem** | `overlay` — ro `/` + overlay on `overlayPaths` (default `$HOME`), `changes`/`commit`; `ephemeral` — tmpfs; `readonly` — read-only |
 | **User** | `user.enabled`: separate profile `/home/<name>`, passwd/group, `USER/HOME`; in Namespace — subordinate host UID from `/etc/subuid`/`/etc/subgid` + ACL; in MicroVM — user inside the guest |
 | **Landlock** | path allowlist/denylist, read/write/full, optional TCP connect/bind ports |
 | **Limits** | cgroup v2 (`memory`, `memoryHigh`, `swapMax`, `pids`, `cpu`, `cpuWeight`, `ioWeight`, `ioMax`, `cpuset`); `processMemoryMb` — `RLIMIT_AS` via `sandbox-launcher` |
 | **Confidential Box** | `PR_SET_DUMPABLE=0` for processes (via shim), `sandbox-init` for `nsenter`/exec/PTY |
 | **Root protection** | `sandbox-fuse` keeps plaintext `upper/`/`work/` in a private tmpfs; host processes get EACCES |
+| **Package install** | `privileged.packageInstall` / `--package-install`: uid 0 in userns, overlay `/usr /etc /var/lib /var/cache /var/log /opt` with a writable skeleton, patched `/etc/pacman.conf` (no `DownloadUser`/sandbox), `sudo` and `su` shims; with `user.enabled` the console runs as the user while `sudo`/`su` switch root ↔ user inside the userns; ambient `CAP_NET_RAW` for `ping` in the box netns; nested bwrap gets a `sandbox-pkg-bwrap` shim that drops ambient caps for bwrap only; the host stays unchanged |
 
 ```
 box
@@ -344,7 +351,8 @@ QEMU -M microvm + KVM
 - **Network:** `isolated|host|managed`; QEMU user-net; nftables/rules, DNS policy (`sandbox-vm-dns`), ports `>=1024`, static MAC, `incoming=allow`, proxy `env|transparent|both` (guest relay); `staticIp` — `10.0.2.15/24` only.
 - **Spoofing:** CPUID, `hideHypervisor` (`hypervisor=off,kvm=off` + `clocksource=tsc tsc_early_khz`), `smbios`, `diskSerial`, MAC, RDTSC/RDTSCP, OS/hardware/browser/TLS — inside the guest.
 - **Browser/TLS:** host helper on loopback (`10.0.2.2:<port>`), env proxy + Chromium flags via cmdline rules, transparent TLS 443 via guest relay, CA/trust/NSS/JS in the guest.
-- **Limitations:** no Wayland/X11/GPU/D-Bus/audio, `monitors` forced off; encryption/rootProtection not supported; `changes`/`commit` and tar snapshots do not cover `root.img`; `overlayPaths` ignored; `staticIp` fixed; ports `<1024` require privhelper. Practical limit of the current QEMU/kernel: RAM `2048` MB fails to load initramfs — use `512–1792` MB.
+- **Layered persistence (opt-in, `--vm-image-mode layered` / TUI `Image mode`):** immutable `base.img` + CoW session `session.img` (reflink on btrfs/xfs — instant; sparse-copy fallback). `changes` — file-level diff of the upper (debugfs; unavailable for LUKS), `commit` — the session becomes the new base, snapshots are CoW copies of the image (kind `image`), encryption — LUKS2 (password on every start). raw mode and old configs work as before.
+- **Limitations:** no Wayland/X11/GPU/D-Bus/audio, `monitors` forced off; `rootProtection` not supported; `overlayPaths` ignored; `staticIp` fixed; ports `<1024` require privhelper. Practical limit of the current QEMU/kernel: RAM `2048` MB fails to load initramfs — use `512–1792` MB.
 
 ---
 
@@ -355,7 +363,7 @@ QEMU -M microvm + KVM
 | **Encrypted container** | `encryption.enabled`; password → scrypt → key for AES-256-GCM; on lock `upper/` → `container/data.enc`; `autoLock`; `backup-key` (0600). Password is not stored |
 | **Root protection** | `sandbox-fuse` (fuse3) keeps plaintext in a private tmpfs; host processes get EACCES; fixed at container creation |
 | **Confidential Box** | `PR_SET_DUMPABLE=0` via shim; `sandbox-init` for `nsenter`/exec/PTY; in MicroVM — inside the guest |
-| **Snapshots** | stopped sandbox only: `full`, `incremental`, `native` (btrfs/zfs), `encrypted`; selective recovery with `--path` |
+| **Snapshots** | stopped sandbox only: `full`, `incremental`, `native` (btrfs/zfs), **`reflink`** (CoW directory snapshot, instant on btrfs/xfs), `encrypted`; selective recovery with `--path` |
 | **`.box`** | plain `SBXBOX0` or encrypted `SBXENC1`; manifest + config + upper/container + snapshots; import with `--name` |
 | **Archives** | `tar`, `tar.gz`, `tar.xz`, `7z`; encryption only for `.box` |
 | **Secure erase** | `erase --snapshots --logs --passes N`; best effort |
@@ -438,7 +446,7 @@ BoxConfig
 ├─ spoofing { enabled, seed, random, hardwarePreset?, browser{...}, cpu{...rdtsc},
 │             memory, dmi, disks, gpu, network, monitors, input, audio, usb, pci, os{...}, sensors, tcp{...}, antiVm{...} }
 ├─ isolation { backend: namespace|microvm, microvm { vcpus, memoryMb, diskMb, kernel? } }
-├─ limits, privileged, user { enabled, name, home? }, encryption { ... }
+├─ limits, privileged { enabled, uid?, gid?, packageInstall }, user { enabled, name, home? }, encryption { ... }
 └─ triggers, programs, audit, trace, env, ramDisk, storagePath?
 ```
 
@@ -476,7 +484,7 @@ Exit codes: `0` — no `Not isolated`; `1` — some found; `2` — startup/argum
 ## Limitations
 
 - **Namespace** shares the host kernel; kernel-level isolation is provided only by MicroVM.
-- **MicroVM** is headless: no Wayland/X11/GPU/D-Bus/audio; encryption/rootProtection and changes/commit/snapshots for `root.img` are not supported; `staticIp` is only `10.0.2.15/24`; ports `<1024` require privhelper; RAM 2048 MB hits a QEMU/kernel initrd bug (use `512–1792` MB).
+- **MicroVM** is headless: no Wayland/X11/GPU/D-Bus/audio; `rootProtection` is not supported; `staticIp` is only `10.0.2.15/24`; ports `<1024` require privhelper; RAM 2048 MB hits a QEMU/kernel initrd bug (use `512–1792` MB). LUKS/changes/commit/snapshots require the opt-in layered image mode; file-level `changes` are unavailable for LUKS images.
 - **Spoofing:** static binaries bypass the LD_PRELOAD shim (fake mounts still work); CPUID in Namespace works on Intel only; RDTSC covers dynamic binaries; exact TCP stack, UPower/UDisks2/audio/X RandR and native GPU/WebGL strings are not implemented; the Windows preset is an OS-layer cosmetic, not Windows.
 - **TLS/UA/JS:** real ECH/pinning/mTLS require `bypass`/`fail-open`; Chromium ECH GREASE is ignored; JS patch only applies to Chromium/Helium/Firefox (Firefox XPI/policy are generated, runtime was not tested on a machine with Firefox).
 - **slirp4netns:** IPv4-only, fixed IP `10.0.2.100/24`, no `staticIp`/IPv6. **Transparent proxy + TCP hostfwd:** host→box port-forward replies may be intercepted; use `proxyMode=env`/`off`.
@@ -484,6 +492,8 @@ Exit codes: `0` — no `Not isolated`; `1` — some found; `2` — startup/argum
 - **Confidential Box:** `PR_SET_DUMPABLE=0` applies to dynamic binaries only; a host process with the same UID can still see `/proc` and send signals; in MicroVM it does not protect from host processes.
 - **Encryption:** container password is not stored; after a daemon restart the key must be entered again. **Root protection** requires fuse3/libcrypto/gcc; on a daemon crash uncommitted changes are lost.
 - **User:** a separate host UID requires `/etc/subuid`/`/etc/subgid` + `newuidmap/newgidmap` + `setfacl`; otherwise it falls back to the host UID; in MicroVM the user is created inside the guest.
+- **Package install (namespace):** requires `filesystem.mode=overlay` and the namespace backend; works both as a root console and with `User isolation` (console as uid 1000, `sudo`/`su` switch root ↔ user inside the userns without a password; requires `/etc/subuid`/`/etc/subgid`, `newuidmap`/`newgidmap`, `setfacl`); package changes live in the upper overlay and appear in `changes`/`commit` (committing system paths modifies the host); `sudo`/`su` in this mode are shims, host root is never granted; `/etc/pacman.conf` is patched via bind mount.
+- **Strict seccomp / `--disable-userns`:** blocks `mount`/`umount2`/`pivot_root` and nested userns; apps with nested bwrap (GTK/glycin SVG, Firefox/Tor Browser) do not start in this mode — use compat seccomp (`deny`) with userns.
 - **Secure erase** is best effort (CoW/SSD); **native snapshots** require btrfs/zfs and permissions; **ports `<1024` / privileged mode** require setuid `sandbox-privhelper`, veth requires `sandbox-nethelper`.
 
 ---

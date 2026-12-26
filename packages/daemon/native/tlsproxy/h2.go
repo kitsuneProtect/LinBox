@@ -209,6 +209,10 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 	initBuf.Write(encodeH2Frame(h2FrameSettings, 0, 0, settingsPayload(p.profile.HTTP2.Settings)))
 	if p.profile.HTTP2.WindowUpdate > 0 {
 		initBuf.Write(encodeH2Frame(h2FrameWindowUpdate, 0, 0, windowUpdatePayload(p.profile.HTTP2.WindowUpdate)))
+	} else {
+		// Enlarge the connection receive window so a slow-window profile
+		// cannot stall responses larger than the default 64 KiB.
+		initBuf.Write(encodeH2Frame(h2FrameWindowUpdate, 0, 0, windowUpdatePayload(1 << 20)))
 	}
 	for _, pr := range p.profile.HTTP2.Priorities {
 		initBuf.Write(encodeH2Frame(h2FramePriority, 0, pr.Stream, priorityPayload(pr.Dependency, pr.Weight, pr.Exclusive)))
@@ -220,27 +224,22 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 	if debugH2 {
 		log.Printf("h2 upstream sent HEADERS stream=1 flags=%d len=%d headers=%v", flags, len(block), headers)
 	}
-	if len(body) > 0 {
-		for off := 0; off < len(body); {
-			n := len(body) - off
-			if n > 16384 {
-				n = 16384
-			}
-			f := uint8(0)
-			if off+n >= len(body) {
-				f = h2FlagEndStream
-			}
-			if err := writeH2Frame(conn, h2FrameData, f, 1, body[off:off+n]); err != nil {
-				return nil, err
-			}
-			off += n
-		}
-	}
 	dec := hpack.NewDecoder(65536, nil)
 	reader := bufio.NewReaderSize(conn, 64*1024)
+	// Frames received while the request body is being sent (early responses,
+	// GOAWAY, ...) are deferred and processed by the response loop below.
+	var deferred []*h2Frame
+	if len(body) > 0 {
+		df, err := p.sendH2RequestBody(conn, reader, body)
+		deferred = df
+		if err != nil {
+			return nil, err
+		}
+	}
 	resp := &upstreamResponse{Status: 200, Proto: "HTTP/2"}
 	var respBody bytes.Buffer
 	headersDone := false
+	sawEndStream := false
 	done := false
 	var pendingHeaderBlock []byte
 	windowBatch := 1 << 20
@@ -266,12 +265,22 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 	headerPriority := false
 	headerPadded := false
 	for !done {
-		f, err := readH2Frame(reader)
-		if err != nil {
-			if errors.Is(err, io.EOF) && headersDone && respBody.Len() > 0 {
-				break
+		var f *h2Frame
+		if len(deferred) > 0 {
+			f = deferred[0]
+			deferred = deferred[1:]
+		} else {
+			var err error
+			f, err = readH2Frame(reader)
+			if err != nil {
+				if errors.Is(err, io.EOF) && headersDone && sawEndStream {
+					break
+				}
+				return nil, err
 			}
-			return nil, err
+		}
+		if f == nil {
+			continue
 		}
 		if debugH2 {
 			log.Printf("h2 upstream recv type=%d flags=%d stream=%d len=%d", f.typ, f.flags, f.stream, len(f.data))
@@ -344,6 +353,7 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 					headersDone = true
 				}
 				if headerEndStream {
+					sawEndStream = true
 					done = true
 				}
 			}
@@ -370,6 +380,7 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 					}
 					if status >= 100 && status < 200 {
 						if headerEndStream {
+							sawEndStream = true
 							done = true
 						}
 					} else {
@@ -377,6 +388,7 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 						resp.Headers = hdrs
 						headersDone = true
 						if headerEndStream {
+							sawEndStream = true
 							done = true
 						}
 					}
@@ -409,6 +421,7 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 				}
 			}
 			if f.flags&h2FlagEndStream != 0 {
+				sawEndStream = true
 				done = true
 			}
 		case h2FrameRSTStream:
@@ -426,8 +439,8 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 			if debugH2 {
 				log.Printf("upstream GOAWAY payload=%x", f.data)
 			}
-			if !headersDone {
-				return nil, errors.New("upstream GOAWAY")
+			if !sawEndStream {
+				return nil, errors.New("upstream GOAWAY before response completed")
 			}
 			done = true
 		case h2FramePushPromise:
@@ -447,6 +460,110 @@ func (p *proxyServer) doH2Upstream(conn net.Conn, method, path, authority string
 	resp.Body = respBody.Bytes()
 	_ = conn.SetDeadline(time.Time{})
 	return resp, nil
+}
+
+// sendH2RequestBody writes the request body while respecting the peer's
+// stream/connection flow-control windows. It drains SETTINGS/WINDOW_UPDATE/
+// PING frames as needed; response frames (HEADERS/DATA/GOAWAY/...) that arrive
+// in the meantime are returned so the caller can process them afterwards.
+func (p *proxyServer) sendH2RequestBody(conn net.Conn, reader *bufio.Reader, body []byte) ([]*h2Frame, error) {
+	var deferred []*h2Frame
+	peerInitial := int64(65535)
+	streamWindow := int64(65535)
+	connWindow := int64(65535)
+	maxFrame := int64(16384)
+	off := 0
+	trySend := func() (bool, error) {
+		for off < len(body) {
+			n := len(body) - off
+			if int64(n) > maxFrame {
+				n = int(maxFrame)
+			}
+			avail := streamWindow
+			if connWindow < avail {
+				avail = connWindow
+			}
+			if avail <= 0 {
+				return false, nil
+			}
+			if int64(n) > avail {
+				n = int(avail)
+			}
+			flags := uint8(0)
+			if off+n >= len(body) {
+				flags = h2FlagEndStream
+			}
+			if err := writeH2Frame(conn, h2FrameData, flags, 1, body[off:off+n]); err != nil {
+				return false, err
+			}
+			streamWindow -= int64(n)
+			connWindow -= int64(n)
+			off += n
+		}
+		return true, nil
+	}
+	for {
+		sent, err := trySend()
+		if err != nil {
+			return deferred, err
+		}
+		if sent {
+			return deferred, nil
+		}
+		f, err := readH2Frame(reader)
+		if err != nil {
+			return deferred, err
+		}
+		switch f.typ {
+		case h2FrameSettings:
+			if f.flags&h2FlagAck == 0 {
+				if err := writeH2Ack(conn); err != nil {
+					return deferred, err
+				}
+				for i := 0; i+6 <= len(f.data); i += 6 {
+					id := binary.BigEndian.Uint16(f.data[i : i+2])
+					val := int64(binary.BigEndian.Uint32(f.data[i+2 : i+6]))
+					switch id {
+					case 4:
+						// SETTINGS_INITIAL_WINDOW_SIZE replaces the stream
+						// initial window (delta applies to stream 1).
+						streamWindow += val - peerInitial
+						peerInitial = val
+					case 5:
+						if val >= 16384 && val <= 16777215 {
+							maxFrame = val
+						}
+					}
+				}
+			}
+		case h2FramePing:
+			if f.flags&h2FlagAck == 0 {
+				_ = writeH2Frame(conn, h2FramePing, h2FlagAck, 0, f.data)
+			}
+		case h2FrameWindowUpdate:
+			if len(f.data) >= 4 {
+				inc := int64(binary.BigEndian.Uint32(f.data[:4]) & 0x7fffffff)
+				if inc > 0 {
+					if f.stream == 0 {
+						connWindow += inc
+					} else if f.stream == 1 {
+						streamWindow += inc
+					}
+				}
+			}
+		case h2FrameHeaders, h2FrameContinuation, h2FrameData, h2FrameRSTStream, h2FrameGoAway, h2FramePushPromise:
+			deferred = append(deferred, f)
+			if f.typ == h2FrameGoAway {
+				return deferred, nil
+			}
+			if f.typ == h2FrameHeaders && f.stream == 1 && f.flags&h2FlagEndStream != 0 {
+				// Upstream answered before consuming the whole body (e.g. 413).
+				return deferred, nil
+			}
+		default:
+			// Unknown frame types are ignored (we advertised no extensions).
+		}
+	}
 }
 
 // ---------------- server h2 (browser -> helper) ----------------
@@ -624,6 +741,13 @@ func (p *proxyServer) serveH2ClientConn(conn net.Conn, host string, port int, po
 			}
 		case h2FrameData:
 			payload := stripH2Padding(f)
+			if len(payload) > 0 {
+				// The connection-level receive window must be replenished for
+				// every DATA frame, even for unknown/reset streams (RFC 7540 §6.9).
+				sc.writeMu.Lock()
+				_ = writeH2Frame(conn, h2FrameWindowUpdate, 0, 0, windowUpdatePayload(uint32(len(payload))))
+				sc.writeMu.Unlock()
+			}
 			sc.mu.Lock()
 			st := sc.streams[f.stream]
 			sc.mu.Unlock()
@@ -640,7 +764,6 @@ func (p *proxyServer) serveH2ClientConn(conn net.Conn, host string, port int, po
 				st.body.Write(payload)
 				st.mu.Unlock()
 				sc.writeMu.Lock()
-				_ = writeH2Frame(conn, h2FrameWindowUpdate, 0, 0, windowUpdatePayload(uint32(len(payload))))
 				_ = writeH2Frame(conn, h2FrameWindowUpdate, 0, st.id, windowUpdatePayload(uint32(len(payload))))
 				sc.writeMu.Unlock()
 			}
@@ -650,10 +773,10 @@ func (p *proxyServer) serveH2ClientConn(conn net.Conn, host string, port int, po
 		case h2FrameRSTStream:
 			sc.mu.Lock()
 			st := sc.streams[f.stream]
-			if st != nil {
-				st.reset = true
-			}
 			sc.mu.Unlock()
+			if st != nil {
+				sc.abortStream(st)
+			}
 		case h2FrameGoAway:
 			return
 		case h2FramePushPromise:
@@ -663,6 +786,12 @@ func (p *proxyServer) serveH2ClientConn(conn net.Conn, host string, port int, po
 	}
 }
 
+const (
+	// Maximum number of simultaneously open client streams; matches the
+	// SETTINGS_MAX_CONCURRENT_STREAMS value advertised in serverSettings.
+	h2MaxConcurrentStreams = 128
+)
+
 func (sc *h2ServerConn) applySettings(data []byte) {
 	for i := 0; i+6 <= len(data); i += 6 {
 		id := binary.BigEndian.Uint16(data[i : i+2])
@@ -670,27 +799,44 @@ func (sc *h2ServerConn) applySettings(data []byte) {
 		switch id {
 		case 4:
 			newInit := int64(val)
+			sc.mu.Lock()
 			delta := newInit - sc.peerInitial
 			sc.peerInitial = newInit
-			sc.mu.Lock()
 			for _, st := range sc.streams {
 				st.sendWindow.add(delta)
 			}
 			sc.mu.Unlock()
 		case 5:
 			if val >= 16384 && val <= 16777215 {
+				sc.mu.Lock()
 				sc.peerMaxFrame = int(val)
+				sc.mu.Unlock()
 			}
 		}
 	}
 }
 
 func (sc *h2ServerConn) resetStream(id uint32, code uint32) {
+	sc.mu.Lock()
+	st := sc.streams[id]
+	sc.mu.Unlock()
+	if st != nil {
+		sc.abortStream(st)
+	}
 	var p [4]byte
 	binary.BigEndian.PutUint32(p[:], code)
 	sc.writeMu.Lock()
 	_ = writeH2Frame(sc.conn, h2FrameRSTStream, 0, id, p[:])
 	sc.writeMu.Unlock()
+}
+
+// abortStream marks the stream cancelled and wakes any sender blocked on the
+// flow-control windows so in-flight work stops promptly.
+func (sc *h2ServerConn) abortStream(st *h2Stream) {
+	st.mu.Lock()
+	st.reset = true
+	st.mu.Unlock()
+	st.sendWindow.close()
 }
 
 func (sc *h2ServerConn) handleHeaderBlock(stream uint32, block []byte, endStream bool) {
@@ -700,7 +846,15 @@ func (sc *h2ServerConn) handleHeaderBlock(stream uint32, block []byte, endStream
 		sc.resetStream(stream, 0x1)
 		return
 	}
-	st := &h2Stream{id: stream, headers: fields, sendWindow: newFlowWindow(sc.peerInitial)}
+	sc.mu.Lock()
+	pi := sc.peerInitial
+	open := len(sc.streams)
+	sc.mu.Unlock()
+	if open >= h2MaxConcurrentStreams {
+		sc.resetStream(stream, 0x7) // REFUSED_STREAM
+		return
+	}
+	st := &h2Stream{id: stream, headers: fields, sendWindow: newFlowWindow(pi)}
 	sc.mu.Lock()
 	sc.streams[stream] = st
 	sc.mu.Unlock()
@@ -718,10 +872,25 @@ func (sc *h2ServerConn) finishStream(st *h2Stream) {
 	st.processed = true
 	body := append([]byte(nil), st.body.Bytes()...)
 	st.mu.Unlock()
-	go sc.processStream(st, body)
+	go func() {
+		sc.processStream(st, body)
+		// Release the retained request headers/body once the response has
+		// been sent; late frames for this id degrade to the unknown-stream path.
+		sc.mu.Lock()
+		if sc.streams[st.id] == st {
+			delete(sc.streams, st.id)
+		}
+		sc.mu.Unlock()
+	}()
 }
 
 func (sc *h2ServerConn) processStream(st *h2Stream, body []byte) {
+	st.mu.Lock()
+	rst := st.reset
+	st.mu.Unlock()
+	if rst {
+		return
+	}
 	method, path, authority, scheme := "", "/", sc.host, "https"
 	for _, h := range st.headers {
 		switch h.Name {
@@ -734,6 +903,13 @@ func (sc *h2ServerConn) processStream(st *h2Stream, body []byte) {
 		case ":scheme":
 			scheme = h.Value
 		}
+	}
+	// Pseudo-header values are interpolated into the HTTP/1 request line and
+	// Host header downstream; reject control characters and spaces outright.
+	if strings.ContainsAny(method, " \r\n\x00") || strings.ContainsAny(path, " \r\n\x00") ||
+		strings.ContainsAny(authority, " \r\n\x00") || strings.ContainsAny(scheme, " \r\n\x00") {
+		sc.resetStream(st.id, 0x1)
+		return
 	}
 	if method == "" {
 		sc.resetStream(st.id, 0x1)
@@ -773,7 +949,10 @@ func (sc *h2ServerConn) sendH2Error(stream uint32, status int, msg string) {
 		{Name: "content-type", Value: "text/plain; charset=utf-8"},
 		{Name: "content-length", Value: strconv.Itoa(len(body))},
 	}
-	sc.sendH2Response(&h2Stream{id: stream, sendWindow: newFlowWindow(sc.peerInitial)}, &upstreamResponse{Status: status, Headers: hdrs, Body: body}, false)
+	sc.mu.Lock()
+	pi := sc.peerInitial
+	sc.mu.Unlock()
+	sc.sendH2Response(&h2Stream{id: stream, sendWindow: newFlowWindow(pi)}, &upstreamResponse{Status: status, Headers: hdrs, Body: body}, false)
 }
 
 func (sc *h2ServerConn) sendH2Response(st *h2Stream, resp *upstreamResponse, head bool) {
@@ -807,11 +986,20 @@ func (sc *h2ServerConn) sendH2Response(st *h2Stream, resp *upstreamResponse, hea
 	if err != nil || len(body) == 0 {
 		return
 	}
+	sc.mu.Lock()
+	pm := sc.peerMaxFrame
+	sc.mu.Unlock()
 	chunkSize := 16384
-	if sc.peerMaxFrame > 0 && sc.peerMaxFrame < chunkSize {
-		chunkSize = sc.peerMaxFrame
+	if pm > 0 && pm < chunkSize {
+		chunkSize = pm
 	}
 	for off := 0; off < len(body); {
+		st.mu.Lock()
+		rst := st.reset
+		st.mu.Unlock()
+		if rst {
+			return
+		}
 		n := len(body) - off
 		if n > chunkSize {
 			n = chunkSize

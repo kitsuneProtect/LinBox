@@ -224,6 +224,7 @@ static void handle_client(int cfd) {
     }
     char resp[4096];
     size_t rlen = 0;
+    resp[0] = '\0';
     while (rlen + 1 < sizeof(resp)) {
       ssize_t r = recv(ufd, resp + rlen, sizeof(resp) - 1 - rlen, 0);
       if (r <= 0) break;
@@ -231,7 +232,7 @@ static void handle_client(int cfd) {
       resp[rlen] = '\0';
       if (strstr(resp, "\r\n\r\n")) break;
     }
-    if (!strstr(resp, " 200 ") && !strstr(resp, " 200\r\n")) {
+    if (rlen == 0 || (!strstr(resp, " 200 ") && !strstr(resp, " 200\r\n"))) {
       close(ufd);
       return;
     }

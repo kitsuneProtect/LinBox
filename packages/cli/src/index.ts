@@ -119,8 +119,8 @@ Usage:
                  [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]... [--trigger-exit CMD]...
                  [--trigger-recovery CMD]... [--trigger-timeout MS]
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--privileged|--no-privileged]
-                 [--priv-uid N] [--priv-gid N] [--user|--no-user] [--user-name NAME] [--user-home PATH]
-                 [--isolation namespace|microvm] [--microvm|--no-microvm]
+                 [--package-install|--no-package-install] [--priv-uid N] [--priv-gid N] [--user|--no-user] [--user-name NAME] [--user-home PATH]
+                 [--isolation namespace|microvm] [--microvm|--no-microvm] [--vm-image-mode raw|layered]
                  [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH]
                  [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
                  [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
@@ -170,9 +170,9 @@ Usage:
                  [--preset ...] [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]...
                  [--trigger-exit CMD]... [--trigger-recovery CMD]... [--trigger-timeout MS] [--no-triggers]
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--no-programs]
-                 [--privileged|--no-privileged] [--priv-uid N] [--priv-gid N]
+                 [--privileged|--no-privileged] [--package-install|--no-package-install] [--priv-uid N] [--priv-gid N]
                  [--user|--no-user] [--user-name NAME] [--user-home PATH] [--no-user-home]
-                 [--isolation namespace|microvm] [--microvm|--no-microvm]
+                 [--isolation namespace|microvm] [--microvm|--no-microvm] [--vm-image-mode raw|layered]
                  [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH|--no-vm-kernel]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--audit|--no-audit] [--trace|--no-trace]
@@ -190,7 +190,7 @@ Usage:
   sandbox filegraph <name>
   sandbox trace <name> [--lines N] [--clear]
   sandbox snapshots <name>
-  sandbox snapshot create <name> [--incremental] [--native] [--encrypt|--no-encrypt] [--password <pw>] [--note <text>]
+  sandbox snapshot create <name> [--incremental] [--native] [--reflink] [--encrypt|--no-encrypt] [--password <pw>] [--note <text>]
   sandbox snapshot restore <name> <id> [--path rel1,rel2] [--password <pw>]
   sandbox snapshot files <name> <id> [--password <pw>]
   sandbox snapshot delete <name> <id>
@@ -711,7 +711,19 @@ function applyPrivilegedFlags(current: PrivilegedConfig, flags: Record<string, s
       touched = true;
     }
   }
-  return touched ? next : current;
+  if (flags["--package-install"] === true) {
+    if (next.uid !== undefined && next.uid !== 0) throw new Error("--package-install requires --priv-uid 0");
+    if (next.gid !== undefined && next.gid !== 0) throw new Error("--package-install requires --priv-gid 0");
+    next.packageInstall = true;
+    next.uid = 0;
+    next.gid = 0;
+    touched = true;
+  }
+  if (flags["--no-package-install"] === true) {
+    next.packageInstall = false;
+    touched = true;
+  }
+  return touched ? normalizePrivilegedConfig(next) : current;
 }
 
 function parseIsolationBackend(value: string | boolean | undefined): IsolationBackend | undefined {
@@ -757,6 +769,14 @@ function applyIsolationFlags(current: IsolationConfig, flags: Record<string, str
   }
   if (flags["--no-vm-kernel"] === true) {
     next.microvm.kernel = undefined;
+    touched = true;
+  }
+  if (typeof flags["--vm-image-mode"] === "string") {
+    const mode = flags["--vm-image-mode"].trim();
+    if (mode !== "raw" && mode !== "layered") {
+      throw new Error(`Invalid --vm-image-mode: ${mode} (use raw|layered)`);
+    }
+    next.microvm.imageMode = mode;
     touched = true;
   }
   return touched ? next : current;
@@ -1498,6 +1518,7 @@ async function main() {
         const params: Record<string, unknown> = { name };
         if (flags["--incremental"] === true) params.incremental = true;
         if (flags["--native"] === true) params.native = true;
+        if (flags["--reflink"] === true) params.reflink = true;
         if (flags["--encrypt"] === true) params.encrypt = true;
         if (flags["--no-encrypt"] === true) params.encrypt = false;
         if (snapPassword) params.password = snapPassword;

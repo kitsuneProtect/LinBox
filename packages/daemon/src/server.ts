@@ -18,6 +18,16 @@ import {
 } from "./runtime";
 import { commitChanges, listChanges } from "./changes";
 import {
+  createMicroVmSnapshot,
+  deleteMicroVmSnapshot,
+  listMicroVmSnapshotFiles,
+  listMicroVmSnapshots,
+  microVmChanges,
+  commitMicroVmImage,
+  restoreMicroVmSnapshot,
+  activeIsMicroVm,
+} from "./microvm";
+import {
   createSnapshot,
   deleteSnapshot,
   listSnapshotFiles,
@@ -48,6 +58,25 @@ import { buildSpoofModel, validateSpoofingConfig } from "./spoofing";
 import { applyPreset, PRESETS } from "@sandbox/shared";
 import { attachPtyListener, closeAllPty, closePty, createPtySession, resizePty, writePty } from "./pty";
 
+const boxOpLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * Serialize per-box lifecycle operations (start/stop/spawn/delete). The
+ * runtime record is written late in startup (after managed-network setup),
+ * so concurrent RPC calls must not double-spawn a box or race its teardown.
+ */
+function withBoxLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const prev = boxOpLocks.get(name) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  boxOpLocks.set(name, next);
+  void next
+    .finally(() => {
+      if (boxOpLocks.get(name) === next) boxOpLocks.delete(name);
+    })
+    .catch(() => {});
+  return next;
+}
+
 async function dispatch(method: string, params: any): Promise<unknown> {
   switch (method) {
     case "ping":
@@ -77,26 +106,28 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       return updated;
     }
     case "boxes.delete": {
-      const box = getBox(params?.name);
-      if (box.runtime.status === "running" && box.runtime.pid) {
-        try {
-          await stopBox(params.name);
-        } catch {
-          /* best effort */
+      return withBoxLock(params?.name, async () => {
+        const box = getBox(params?.name);
+        if (box.runtime.status === "running" && box.runtime.pid) {
+          try {
+            await stopBox(params.name);
+          } catch {
+            /* best effort */
+          }
         }
-      }
-      cleanupDesktopHost(params.name);
-      clearDnsStats(params.name);
-      forgetContainer(params.name);
-      deleteBox(params?.name, params?.purge !== false);
-      return { deleted: true };
+        cleanupDesktopHost(params.name);
+        clearDnsStats(params.name);
+        forgetContainer(params.name);
+        deleteBox(params?.name, params?.purge !== false);
+        return { deleted: true };
+      });
     }
     case "boxes.start": {
       const box = getBox(params?.name);
-      return startBox(params.name, box.config, params?.command, params?.password);
+      return withBoxLock(params.name, () => startBox(params.name, box.config, params?.command, params?.password));
     }
     case "boxes.stop":
-      return stopBox(params?.name);
+      return withBoxLock(params?.name, () => stopBox(params?.name));
     case "boxes.logs":
       return readLogs(params?.name, params?.lines ?? 200);
     case "boxes.clearLogs":
@@ -124,7 +155,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     case "boxes.spawn": {
       const box = getBox(params?.name);
       if (!params?.command) throw new RpcError("INVALID_ARGUMENT", "command is required");
-      return spawnInBox(params.name, box.config, params.command);
+      return withBoxLock(params.name, () => spawnInBox(params.name, box.config, params.command));
     }
     case "boxes.connections": {
       const box = getBox(params?.name);
@@ -157,10 +188,20 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     }
     case "boxes.changes": {
       const box = getBox(params?.name);
-      return listChanges(box.config);
+      return activeIsMicroVm(box.config)
+        ? microVmChanges(box.config)
+        : listChanges(box.config);
     }
     case "boxes.commit": {
       const box = getBox(params?.name);
+      if (activeIsMicroVm(box.config)) {
+        if (box.runtime.status === "running") {
+          throw new RpcError("ALREADY_RUNNING", `Stop box "${box.config.name}" before committing image changes`);
+        }
+        const result = commitMicroVmImage(box.config);
+        await runTriggers(box.config.name, "recovery", box.config);
+        return result;
+      }
       const result = commitChanges(box.config, params?.paths, params?.deleteOnHost !== false);
       await runTriggers(box.config.name, "recovery", box.config);
       return result;
@@ -201,6 +242,7 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       const box = getBox(params?.name);
       return exportBox(box.config.name, {
         path: params?.path,
+        format: params?.format,
         encrypt: params?.encrypt,
         password: params?.password,
         snapshots: params?.snapshots,
@@ -262,13 +304,22 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     case "pty.close":
       closePty(String(params?.id ?? ""));
       return { ok: true };
-    case "snapshots.list":
-      return listSnapshots(params?.name);
+    case "snapshots.list": {
+      const box = getBox(params?.name);
+      return activeIsMicroVm(box.config) ? listMicroVmSnapshots(box.config.name, box.config) : listSnapshots(params?.name);
+    }
     case "snapshots.create": {
       const box = getBox(params?.name);
+      if (activeIsMicroVm(box.config)) {
+        if (box.runtime.status === "running") {
+          throw new RpcError("ALREADY_RUNNING", `Stop box "${box.config.name}" before taking a snapshot`);
+        }
+        return createMicroVmSnapshot(box.config.name, box.config, { note: params?.note });
+      }
       return createSnapshot(box.config.name, {
         incremental: params?.incremental,
         native: params?.native,
+        reflink: params?.reflink,
         encrypt: params?.encrypt,
         password: params?.password,
         note: params?.note,
@@ -276,6 +327,14 @@ async function dispatch(method: string, params: any): Promise<unknown> {
     }
     case "snapshots.restore": {
       const box = getBox(params?.name);
+      if (activeIsMicroVm(box.config)) {
+        if (box.runtime.status === "running") {
+          throw new RpcError("ALREADY_RUNNING", `Stop box "${box.config.name}" before restoring a snapshot`);
+        }
+        const result = restoreMicroVmSnapshot(box.config.name, box.config, params?.id);
+        await runTriggers(box.config.name, "recovery", box.config);
+        return result;
+      }
       const result = restoreSnapshot(box.config.name, params?.id, {
         paths: params?.paths,
         password: params?.password,
@@ -283,10 +342,17 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       await runTriggers(box.config.name, "recovery", box.config);
       return result;
     }
-    case "snapshots.delete":
+    case "snapshots.delete": {
+      const box = getBox(params?.name);
+      if (activeIsMicroVm(box.config)) return deleteMicroVmSnapshot(box.config.name, box.config, params?.id);
       return deleteSnapshot(params?.name, params?.id);
+    }
     case "snapshots.listFiles": {
       const box = getBox(params?.name);
+      if (activeIsMicroVm(box.config)) {
+        const files = await listMicroVmSnapshotFiles(box.config.name, box.config, params?.id);
+        return files;
+      }
       return listSnapshotFiles(box.config.name, params?.id, params?.password);
     }
     default:
@@ -325,6 +391,12 @@ export function startServer() {
     socket.setEncoding("utf8");
     socket.on("data", async (chunk) => {
       buffer += chunk;
+      // Guard against clients streaming unbounded bytes without a newline.
+      if (buffer.length > 8 * 1024 * 1024) {
+        writeLine({ id: 0, error: { code: "BAD_REQUEST", message: "Request buffer too large" } });
+        socket.destroy();
+        return;
+      }
       let idx: number;
       while ((idx = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, idx).trim();

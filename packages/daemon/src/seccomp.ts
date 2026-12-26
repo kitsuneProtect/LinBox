@@ -8,6 +8,8 @@
 const BPF_LD = 0x00;
 const BPF_W = 0x00;
 const BPF_ABS = 0x20;
+const BPF_ALU = 0x04;
+const BPF_AND = 0x50;
 const BPF_JMP = 0x05;
 const BPF_JEQ = 0x10;
 const BPF_K = 0x00;
@@ -29,12 +31,9 @@ const DENY_X86_64 = [
   "uselib",
   "ustat",
   "modify_ldt",
-  "pivot_root",
   "adjtimex",
   "acct",
   "settimeofday",
-  "mount",
-  "umount2",
   "swapon",
   "swapoff",
   "reboot",
@@ -73,9 +72,6 @@ const DENY_X86_64 = [
 
 const DENY_AARCH64 = [
   "lookup_dcookie",
-  "umount2",
-  "mount",
-  "pivot_root",
   "quotactl",
   "acct",
   "kexec_load",
@@ -229,7 +225,10 @@ function assemble(insns: Insn[]): Uint8Array {
 }
 
 /** Syscalls blocked only in strict mode (disableUserns). Chromium's namespace sandbox needs them. */
-const STRICT_ONLY = ["ptrace", "chroot", "unshare"] as const;
+const STRICT_ONLY = ["ptrace", "chroot", "unshare", "mount", "umount2", "pivot_root"] as const;
+
+/** Syscalls needed by nested user-namespace tools (e.g. Firefox/GTK glycin bwrap) when userns is allowed. */
+const USERNS_NESTED = ["mount", "umount2", "pivot_root"] as const;
 
 // Allow-list for untrusted code (default action: EPERM). Numbers generated from Linux headers
 // (x86_64 asm/unistd_64.h and asm-generic/unistd.h); dangerous/admin syscalls are excluded.
@@ -250,18 +249,34 @@ const ALLOW_X86_64_NRS = [
 ] as const;
 
 const ALLOW_AARCH64_NRS = [
-  5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-  35, 36, 37, 38, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68,
-  69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 90, 91, 92, 93, 94, 95, 96, 98,
-  99, 100, 101, 102, 103, 107, 108, 109, 110, 111, 113, 114, 115, 118, 119, 120, 121, 122, 123, 124, 125, 126,
-  127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 143, 144, 145, 146, 147, 148, 149,
-  150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 163, 164, 165, 166, 167, 168, 169, 172, 173, 174, 175,
-  176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197,
-  198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 220, 221, 222,
-  223, 226, 227, 228, 229, 230, 231, 232, 233, 234, 240, 242, 243, 244, 260, 261, 267, 269, 274, 275, 276, 277,
-  278, 279, 281, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 403, 404, 405, 406, 407, 408, 409, 410,
-  411, 412, 413, 414, 416, 417, 418, 419, 420, 421, 422, 423, 424, 434, 435, 436, 437, 439, 441, 444, 445, 446,
-  449, 451, 452, 453, 454, 455, 456, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472,
+  5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+  15, 16, 17, 19, 20, 21, 22, 23, 24, 25,
+  26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+  36, 37, 38, 43, 44, 45, 46, 47, 48, 49,
+  50, 52, 53, 54, 55, 56, 57, 58, 59, 61,
+  62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+  72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+  82, 83, 84, 85, 86, 87, 88, 90, 91, 92,
+  93, 94, 95, 96, 98, 99, 100, 101, 102, 103,
+  107, 108, 109, 110, 111, 113, 114, 115, 118, 119,
+  120, 121, 122, 123, 124, 125, 126, 127, 128, 129,
+  130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
+  140, 141, 143, 144, 145, 146, 147, 148, 149, 150,
+  151, 152, 153, 154, 155, 156, 157, 158, 159, 160,
+  163, 164, 165, 166, 167, 168, 169, 172, 173, 174,
+  175, 176, 177, 178, 179, 180, 181, 182, 183, 184,
+  185, 186, 187, 188, 189, 190, 191, 192, 193, 194,
+  195, 196, 197, 198, 199, 200, 201, 202, 203, 204,
+  205, 206, 207, 208, 209, 210, 211, 212, 213, 214,
+  215, 216, 220, 221, 222, 223, 226, 227, 228, 229,
+  230, 231, 232, 233, 234, 240, 242, 243, 244, 260,
+  261, 267, 269, 274, 275, 276, 277, 278, 279, 281,
+  283, 284, 285, 286, 287, 288, 289, 290, 291, 292,
+  293, 403, 406, 407, 408, 410, 412, 413, 414, 416,
+  417, 418, 419, 420, 421, 422, 423, 424, 434, 435,
+  436, 437, 439, 441, 444, 445, 446, 449, 451, 452,
+  453, 454, 455, 456, 462, 463, 464, 465, 466, 467,
+  468, 469, 470, 471, 472,
 ] as const;
 
 let cached: { key: string; filter: Uint8Array } | null = null;
@@ -282,6 +297,16 @@ export function buildSeccompFilter(strict = false, allowlist = false, blockSgIo 
   insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
   // Load seccomp_data.nr.
   insns.push({ code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+  // Reject the x32 ABI (nr | 0x40000000): it shares AUDIT_ARCH_X86_64 and
+  // would otherwise bypass the exact-number deny/allow comparisons. The
+  // kernel's seccomp validator only whitelists word loads, so mask the nr
+  // with ALU/AND instead of loading a byte.
+  if (auditArch === AUDIT_ARCH_X86_64) {
+    insns.push({ code: BPF_ALU | BPF_AND | BPF_K, jt: 0, jf: 0, k: 0x40000000 });
+    insns.push({ code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 1, k: 0x40000000 });
+    insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | EPERM });
+    insns.push({ code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+  }
 
   if (blockSgIo) {
     const ioctlNr = numbers.ioctl;
@@ -295,8 +320,20 @@ export function buildSeccompFilter(strict = false, allowlist = false, blockSgIo 
   }
 
   if (allowlist) {
-    const allowed = isArm ? ALLOW_AARCH64_NRS : ALLOW_X86_64_NRS;
-    for (const nr of allowed) {
+    const allowed = new Set<number>(isArm ? ALLOW_AARCH64_NRS : ALLOW_X86_64_NRS);
+    if (!strict) {
+      // Mirror the deny-list behavior: non-strict allowlist keeps the
+      // Chromium/namespace-sandbox and nested-bwrap syscalls available.
+      for (const name of STRICT_ONLY) {
+        const nr = numbers[name];
+        if (typeof nr === "number") allowed.add(nr);
+      }
+      for (const name of USERNS_NESTED) {
+        const nr = numbers[name];
+        if (typeof nr === "number") allowed.add(nr);
+      }
+    }
+    for (const nr of [...allowed].sort((a, b) => a - b)) {
       insns.push({ code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 1, k: nr });
       insns.push({ code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
     }

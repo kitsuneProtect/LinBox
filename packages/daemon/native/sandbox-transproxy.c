@@ -1069,8 +1069,16 @@ static void nfq_verdict(int fd, int queue_num, uint32_t packet_id_be, uint32_t v
 static void handle_nfq_packet(int nlfd, int queue_num, struct nlmsghdr *nlh) {
   struct nlattr *hdr_attr = nl_attr_find(nlh, NFQA_PACKET_HDR);
   struct nlattr *payload_attr = nl_attr_find(nlh, NFQA_PAYLOAD);
-  if (!hdr_attr || !payload_attr) return;
-  if (hdr_attr->nla_len < NLA_HDRLEN + sizeof(struct nfqnl_msg_packet_hdr)) return;
+  /* Every queued packet needs a verdict; drop malformed messages when the
+   * packet id is recoverable so the NFQUEUE never stalls. */
+  if (!hdr_attr || !payload_attr) return; /* no id recoverable: skip */
+  if (hdr_attr->nla_len < NLA_HDRLEN + sizeof(struct nfqnl_msg_packet_hdr)) {
+    if (hdr_attr->nla_len >= NLA_HDRLEN + 4) {
+      struct nfqnl_msg_packet_hdr *ph = (struct nfqnl_msg_packet_hdr *)((char *)hdr_attr + NLA_HDRLEN);
+      nfq_verdict(nlfd, queue_num, ph->packet_id, NF_DROP);
+    }
+    return;
+  }
   struct nfqnl_msg_packet_hdr *ph = (struct nfqnl_msg_packet_hdr *)((char *)hdr_attr + NLA_HDRLEN);
   uint32_t packet_id_be = ph->packet_id;
   const unsigned char *pkt = (const unsigned char *)payload_attr + NLA_HDRLEN;

@@ -634,22 +634,40 @@ static int split_args(const char *s, char ***out) {
                     char q = c;
                     while (*p && *p != q) {
                         if (q == '"' && *p == '\\' && p[1]) p++;
-                        if (tlen + 2 > tcap) { tcap *= 2; tok = realloc(tok, tcap); }
+                        if (tlen + 2 > tcap) {
+                            tcap *= 2;
+                            char *grown = realloc(tok, tcap);
+                            if (!grown) { free(tok); tok = NULL; break; }
+                            tok = grown;
+                        }
                         tok[tlen++] = *p++;
                     }
                     if (*p == q) p++;
                 } else if (c == '\\' && *p) {
-                    if (tlen + 2 > tcap) { tcap *= 2; tok = realloc(tok, tcap); }
+                    if (tlen + 2 > tcap) {
+                        tcap *= 2;
+                        char *grown = realloc(tok, tcap);
+                        if (!grown) { free(tok); tok = NULL; break; }
+                        tok = grown;
+                    }
                     tok[tlen++] = *p++;
                 } else {
-                    if (tlen + 2 > tcap) { tcap *= 2; tok = realloc(tok, tcap); }
+                    if (tlen + 2 > tcap) {
+                        tcap *= 2;
+                        char *grown = realloc(tok, tcap);
+                        if (!grown) { free(tok); tok = NULL; break; }
+                        tok = grown;
+                    }
                     tok[tlen++] = c;
                 }
             }
+            if (!tok) break;
             tok[tlen] = '\0';
             if (count + 2 > cap) {
                 cap = cap ? cap * 2 : 8;
-                arr = realloc(arr, sizeof(char *) * (size_t)cap);
+                char **grown = realloc(arr, sizeof(char *) * (size_t)cap);
+                if (!grown) { free(tok); break; }
+                arr = grown;
             }
             arr[count++] = tok;
         }
@@ -966,6 +984,9 @@ static void cpuid_segv_handler(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     if (!uc) { cpuid_chain(sig, si, uctx); return; }
     unsigned long rip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
+    /* Only emulate when the fault address is the faulting instruction itself;
+     * reading code[] otherwise could fault again inside the handler. */
+    if (!si || (unsigned long)si->si_addr != rip) { cpuid_chain(sig, si, uctx); return; }
     const unsigned char *code = (const unsigned char *)rip;
     if (tsc_active && code && code[0] == 0x0f && code[1] == 0x31) {
         unsigned long long v = tsc_in_vdso(rip) ? tsc_read_real() : tsc_fake_value();
@@ -1087,9 +1108,16 @@ static void spoof_cpuid_init(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = cpuid_segv_handler;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     if (real_sigaction(SIGSEGV, &sa, &cpuid_prev_sigsegv) != 0) return;
+    /* A handler installed before our constructor (e.g. by a NEEDED library)
+     * is only captured in cpuid_prev_sigsegv; chain to it so a genuine
+     * non-CPUID SIGSEGV still reaches the application. */
+    if (cpuid_prev_sigsegv.sa_handler != SIG_DFL && cpuid_prev_sigsegv.sa_handler != SIG_IGN) {
+        cpuid_app_sigsegv = cpuid_prev_sigsegv;
+        cpuid_app_sigsegv_set = 1;
+    }
     cpuid_installing = 1;
     if (syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0) != 0) {
         real_sigaction(SIGSEGV, &cpuid_prev_sigsegv, NULL);
@@ -1152,9 +1180,13 @@ static void spoof_tsc_init(void) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = cpuid_segv_handler;
-        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sa.sa_flags = SA_SIGINFO;
         sigemptyset(&sa.sa_mask);
         if (real_sigaction(SIGSEGV, &sa, &cpuid_prev_sigsegv) != 0) return;
+        if (cpuid_prev_sigsegv.sa_handler != SIG_DFL && cpuid_prev_sigsegv.sa_handler != SIG_IGN) {
+            cpuid_app_sigsegv = cpuid_prev_sigsegv;
+            cpuid_app_sigsegv_set = 1;
+        }
     }
     tsc_installing = 1;
     if (prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0) != 0) {
@@ -1842,12 +1874,16 @@ int ioctl(int fd, unsigned long request, ...) {
         const char *model = getenv("SANDBOX_SPOOF_GPU_MODEL");
         if (v && v->name && drm_name_len > 0 && driver && driver[0]) {
             snprintf(v->name, drm_name_len, "%s", driver);
+            /* Kernel contract: *_len is the actual string length on return. */
+            v->name_len = strlen(v->name);
         }
         if (v && v->date && drm_date_len > 0) {
             snprintf(v->date, drm_date_len, "%s", "20240101");
+            v->date_len = strlen(v->date);
         }
         if (v && v->desc && drm_desc_len > 0 && model && model[0]) {
             snprintf(v->desc, drm_desc_len, "%s", model);
+            v->desc_len = strlen(v->desc);
         }
     }
     return rc;

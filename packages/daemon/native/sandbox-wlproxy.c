@@ -88,7 +88,15 @@ static ssize_t recv_with_fds(int fd, void *buf, size_t len, FdList *fds) {
     if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
       int cnt = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
       int *vals = (int *)CMSG_DATA(c);
-      for (int i = 0; i < cnt && fds->count < MAX_FDS; i++) fds->fds[fds->count++] = vals[i];
+      for (int i = 0; i < cnt; i++) {
+        if (fds->count < MAX_FDS) {
+          fds->fds[fds->count++] = vals[i];
+        } else {
+          /* recvmsg installed every delivered fd into this process; close
+           * any beyond capacity so clients cannot drain the fd table. */
+          close(vals[i]);
+        }
+      }
     }
   }
   return n;

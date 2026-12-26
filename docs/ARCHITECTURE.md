@@ -44,9 +44,9 @@ Long-running per-user daemon listening on a Unix socket
 | `boxes.export` | `{name, path?, format?, encrypt?, password?, snapshots?}` | `{path, size, encrypted}` — `.box` image or `tar`/`tar.gz`/`tar.xz`/`7z` archive (box stopped) |
 | `boxes.import` | `{path, name?, password?}` | `{name, config}` — auto-detect `.box` / tar / tar.gz / tar.xz / 7z, validate paths, extract |
 | `snapshots.list` | `{name}` | `SnapshotInfo[]` (kind/parent/encrypted/keyMode) |
-| `snapshots.create` | `{name, incremental?, native?, encrypt?, password?, note?}` | `SnapshotInfo` (box stopped; container unlocked if encryption enabled) |
-| `snapshots.restore` | `{name, id, paths?, password?}` | `{restored, id, paths?}` — full or selective (upper-relative paths) |
-| `snapshots.listFiles` | `{name, id, password?}` | `SnapshotFileEntry[]` — materialized file tree for selective recovery |
+| `snapshots.create` | `{name, incremental?, native?, reflink?, encrypt?, password?, note?}` | `SnapshotInfo` (box stopped; container unlocked if encryption enabled) |
+| `snapshots.restore` | `{name, id, paths?, password?}` | `{restored, id, paths?}` — full or selective (upper-relative paths); microVM boxes restore the whole image |
+| `snapshots.listFiles` | `{name, id, password?}` | `SnapshotFileEntry[]` — materialized file tree for selective recovery (microVM: debugfs walk of the image) |
 | `snapshots.delete` | `{name, id}` | `{deleted}` — refuses to delete a parent with incremental children |
 | `events.subscribe` | `{name?, tab?, lines?, intervalMs?}` | `{subscribed:true}` then server-pushed notifications `{event:"tick", data:{boxes, processes, preview, ts}}` until socket closes |
 | `events.setFilter` | `{name?, tab?, lines?, intervalMs?}` | `{updated:true}` — updates the subscription filter and triggers an immediate tick |
@@ -162,10 +162,21 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   seccomp-bpf filter generated in `packages/daemon/src/seccomp.ts` and passed via `--seccomp 3`
   (the same filter file is bound at `/tmp/.sandbox-seccomp.bpf` and applied with `setpriv`
   for `nsenter` commands). `seccompMode = "deny"` uses a deny-list (always blocked: bpf,
-  perf_event_open, userfaultfd, mount/umount/pivot_root, setns, keyctl/add_key, io_uring,
-  modules/kexec, clock/time/reboot/syslog, open_by_handle_at, memfd_secret, etc.; strict mode
-  adds ptrace/chroot/unshare; compat allows them for Chromium). `seccompMode = "allowlist"`
-  allows only the generated safe syscall set and returns EPERM for everything else.
+  perf_event_open, userfaultfd, setns, keyctl/add_key, io_uring, modules/kexec,
+  clock/time/reboot/syslog, open_by_handle_at, memfd_secret, etc.; strict mode adds
+  ptrace/chroot/unshare/mount/umount2/pivot_root; compat allows ptrace/chroot/unshare for
+  Chromium). When user namespaces are allowed, `mount`/`umount2`/`pivot_root` are allowed in
+  both compat deny-list and allowlist so nested bwrap tools (GTK/glycin SVG loaders,
+  Firefox/Tor Browser) can set up their own user namespace; strict mode (`--disable-userns`)
+  keeps them blocked. `seccompMode = "allowlist"` allows only the generated safe syscall set
+  (plus those three with userns) and returns EPERM for everything else.
+- Package-install + user isolation (`privileged.packageInstall` with `user.enabled`):
+  `sandbox-launcher --pkg-sudo` keeps ambient `CAP_SETUID|CAP_SETGID|CAP_NET_RAW` (`0x20c0`)
+  for the `sudo`/`su`/`ping` shims. Bubblewrap refuses to run as non-root when effective
+  capabilities are present, so `/usr/bin/bwrap` is bind-mounted to `sandbox-pkg-bwrap` (real
+  binary at `/tmp/.sandbox-bwrap-real`); for non-root invocations it clears ambient/permitted/
+  effective caps and execs the real bwrap, letting GTK/glycin and Firefox/Tor Browser start
+  nested sandboxes while the shell keeps its capabilities.
 - Confidential Box (`security.confidential`): `sandbox-init.c` (bound as `/tmp/.sandbox-init`)
   wraps `/bin/sh -c <command>` as a dumpable supervisor (`PR_SET_DUMPABLE=1`, comm
   `sandbox-init`); the LD_PRELOAD shim (`SANDBOX_CONFIDENTIAL=1`) sets `PR_SET_DUMPABLE=0` in
@@ -298,7 +309,7 @@ bwrap --unshare-all --unshare-user --hostname <name> --clearenv
   Limitations: static binaries bypass shim-based spoofing (bind mounts still work); CPUID
   namespace spoofing only with Intel CPUID faulting (microVM uses QEMU CPU model); RDTSC covers
   dynamic binaries (microVM/namespace); exact TCP stack, UPower/UDisks2/audio/X RandR spoofing,
-  microVM GUI/encryption/changes/snapshots remain in `docs/PLAN.md`.
+  Layered microVM images (`isolation.microvm.imageMode=layered`, opt-in): immutable `base.img` + reflink-CoW `session.img`; `boxes.changes` walks the ext4 upper via debugfs, `boxes.commit` swaps the session into the base, snapshots are CoW image copies (kind `image`), encryption = LUKS2 base/session via cryptsetup + QEMU `format=luks,key-secret` (password file 0600, removed on exit). Namespace `reflink` snapshots copy the upper as a CoW directory (whiteouts recorded in meta, excluded on restore).
 - Launcher (`packages/daemon/native/sandbox-launcher.c`): bound into the box as
   `/tmp/.sandbox-launcher` when Landlock or per-process memory limit is enabled. Applies
   `RLIMIT_AS` (`limits.processMemoryMb`), then Landlock rules from `landlock.conf`

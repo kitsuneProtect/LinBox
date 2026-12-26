@@ -136,7 +136,9 @@ export async function createPtySession(
   };
   let proc: Bun.Subprocess;
   try {
-    proc = Bun.spawn(["nsenter", ...built.args], { terminal: term, env });
+    const setsidBin = ["/usr/bin/setsid", "/bin/setsid"].find((p) => existsSync(p)) ?? Bun.which("setsid");
+    const argv = setsidBin ? [setsidBin, "-c", "nsenter", ...built.args] : ["nsenter", ...built.args];
+    proc = Bun.spawn(argv, { terminal: term, env });
   } catch (error) {
     try {
       term.close();

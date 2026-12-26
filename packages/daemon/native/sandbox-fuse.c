@@ -53,6 +53,9 @@ static char mount_point[PATH_MAX];
 static pid_t daemon_pid = 0;
 static uid_t host_uid = 0;
 static gid_t host_gid = 0;
+static uid_t alt_uid = 0;
+static gid_t alt_gid = 0;
+static char alt_prefix[PATH_MAX] = "";
 static struct fuse *g_fuse = NULL;
 static volatile int shutting_down = 0;
 static pthread_t g_main_thread;
@@ -187,9 +190,25 @@ static int map_path(const char *path, char *out, size_t outsz) {
   return 0;
 }
 
-static void fix_stat_ownership(struct stat *st) {
-  st->st_uid = host_uid;
-  st->st_gid = host_gid;
+static int path_uses_alt(const char *path) {
+  if (!alt_prefix[0] || alt_uid == 0) return 0;
+  size_t n = strlen(alt_prefix);
+  return strncmp(path, alt_prefix, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
+static void fix_stat_ownership_path(const char *path, struct stat *st) {
+  if (path_uses_alt(path)) {
+    st->st_uid = alt_uid;
+    st->st_gid = alt_gid;
+  } else {
+    st->st_uid = host_uid;
+    st->st_gid = host_gid;
+  }
+}
+
+static void child_fuse_path(const char *parent, const char *name, char *out, size_t outsz) {
+  if (!strcmp(parent, "/")) snprintf(out, outsz, "/%s", name);
+  else snprintf(out, outsz, "%s/%s", parent, name);
 }
 
 static int sf_getattr(const char *path, struct stat *st, struct fuse_file_info *fi) {
@@ -199,7 +218,7 @@ static int sf_getattr(const char *path, struct stat *st, struct fuse_file_info *
   int rc = map_path(path, full, sizeof(full));
   if (rc) return rc;
   if (lstat(full, st) != 0) return -errno;
-  fix_stat_ownership(st);
+  fix_stat_ownership_path(path, st);
   return 0;
 }
 
@@ -473,14 +492,22 @@ static int sf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t
     struct stat st;
     memset(&st, 0, sizeof(st));
     char child[PATH_MAX];
+    char child_path[PATH_MAX];
     int n = snprintf(child, sizeof(child), "%s/%s", full, ent->d_name);
+    child_fuse_path(path, ent->d_name, child_path, sizeof(child_path));
     if (n > 0 && (size_t)n < sizeof(child)) {
       if (lstat(child, &st) == 0) {
-        fix_stat_ownership(&st);
-      } else {
+        fix_stat_ownership_path(child_path, &st);
+      } else if (ent->d_type != DT_UNKNOWN) {
+        memset(&st, 0, sizeof(st));
         st.st_mode = (mode_t)ent->d_type << 12;
-        st.st_uid = host_uid;
-        st.st_gid = host_gid;
+        fix_stat_ownership_path(child_path, &st);
+      } else {
+        /* Unknown d_type: report no stat rather than a zero-mode entry
+         * that default_permissions would treat as inaccessible. */
+        memset(&st, 0, sizeof(st));
+        st.st_mode = S_IFREG | 0644;
+        fix_stat_ownership_path(child_path, &st);
       }
     }
     off_t next_off = telldir(d);
@@ -509,13 +536,21 @@ static int sf_access(const char *path, int mask) {
   uid_t uid = ctx ? ctx->uid : host_uid;
   gid_t gid = ctx ? ctx->gid : host_gid;
   if (uid == 0) return 0;
+  /* Alt-prefix files are reported as alt_uid/alt_gid by getattr; evaluate
+   * the owner/group classes against the same mapped ids here. */
+  uid_t owner_uid = host_uid;
+  gid_t owner_gid = host_gid;
+  if (path_uses_alt(full) && alt_uid != 0) {
+    owner_uid = alt_uid;
+    owner_gid = alt_gid;
+  }
   mode_t mode = st.st_mode;
   int ok = 1;
-  if (uid == host_uid) {
+  if (uid == owner_uid) {
     if ((mask & R_OK) && !(mode & S_IRUSR)) ok = 0;
     if ((mask & W_OK) && !(mode & S_IWUSR)) ok = 0;
     if ((mask & X_OK) && !(mode & S_IXUSR)) ok = 0;
-  } else if (gid == host_gid) {
+  } else if (gid == owner_gid) {
     if ((mask & R_OK) && !(mode & S_IRGRP)) ok = 0;
     if ((mask & W_OK) && !(mode & S_IWGRP)) ok = 0;
     if ((mask & X_OK) && !(mode & S_IXGRP)) ok = 0;
@@ -557,7 +592,14 @@ static off_t sf_lseek(const char *path, off_t off, int whence, struct fuse_file_
   return rc;
 }
 
+static void *sf_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
+  (void)cfg;
+  if (conn->capable & FUSE_CAP_POSIX_ACL) conn->want |= FUSE_CAP_POSIX_ACL;
+  return NULL;
+}
+
 static const struct fuse_operations sf_ops = {
+    .init = sf_init,
     .getattr = sf_getattr,
     .readlink = sf_readlink,
     .mknod = sf_mknod,
@@ -936,6 +978,12 @@ int main(int argc, char **argv) {
       host_uid = (uid_t)atoi(argv[++i]);
     } else if (!strcmp(argv[i], "--gid") && i + 1 < argc) {
       host_gid = (gid_t)atoi(argv[++i]);
+    } else if (!strcmp(argv[i], "--alt-prefix") && i + 1 < argc) {
+      snprintf(alt_prefix, sizeof(alt_prefix), "%s", argv[++i]);
+    } else if (!strcmp(argv[i], "--alt-uid") && i + 1 < argc) {
+      alt_uid = (uid_t)atoi(argv[++i]);
+    } else if (!strcmp(argv[i], "--alt-gid") && i + 1 < argc) {
+      alt_gid = (gid_t)atoi(argv[++i]);
     } else if (!strcmp(argv[i], "--data") && i + 1 < argc) {
       enc_path = argv[++i];
     } else if (!strcmp(argv[i], "--size-mb") && i + 1 < argc) {

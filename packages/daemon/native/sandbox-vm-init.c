@@ -635,7 +635,30 @@ static int mount_rootfs(void) {
         return -1;
       }
     } else {
-      if (mount("/dev/vda", "/mnt/disk", "ext4", 0, "rw") != 0) {
+      int mounted = mount("/dev/vda", "/mnt/disk", "ext4", 0, "rw") == 0;
+      if (!mounted) {
+        /* First boot of a LUKS-encrypted layered image: the payload is
+         * empty until the guest formats it (the host cannot mkfs inside
+         * LUKS). Host binaries run via the host dynamic loader against the
+         * read-only 9p share (the initramfs has no libc of its own). */
+        char mkfs_flag[16];
+        cmdline_param("sandbox.mkfs", mkfs_flag, sizeof(mkfs_flag));
+        if (strcmp(mkfs_flag, "1") == 0) {
+          msg("vm-init: formatting the upper disk (first boot)\n");
+          pid_t pid = fork();
+          if (pid == 0) {
+            /* mke2fs.conf ships in the initramfs; libs come from the host share. */
+            const char *ld = "/mnt/host/usr/lib64/ld-linux-x86-64.so.2";
+            const char *libpath = "/mnt/host/usr/lib64:/mnt/host/usr/lib:/mnt/host/lib64:/mnt/host/lib";
+            execl(ld, "ld.so", "--library-path", libpath, "/mnt/host/usr/sbin/mke2fs", "-q", "-F", "/dev/vda", (char *)NULL);
+            _exit(127);
+          }
+          int st = 0;
+          if (pid > 0) waitpid(pid, &st, 0);
+          mounted = mount("/dev/vda", "/mnt/disk", "ext4", 0, "rw") == 0;
+        }
+      }
+      if (!mounted) {
         msg("vm-init: mount ext4 upper failed: %s\n", strerror(errno));
         return -1;
       }
@@ -1132,8 +1155,14 @@ static void exec_child(const char *command, const char *cwd, const char *env_b64
     }
   }
 
-  if (gid >= 0) setgid((gid_t)gid);
-  if (uid >= 0) setuid((uid_t)uid);
+  if (gid >= 0 && setgid((gid_t)gid) != 0) {
+    fprintf(stderr, "vm-init: setgid(%d): %s\n", gid, strerror(errno));
+    _exit(126);
+  }
+  if (uid >= 0 && setuid((uid_t)uid) != 0) {
+    fprintf(stderr, "vm-init: setuid(%d): %s\n", uid, strerror(errno));
+    _exit(126);
+  }
 
   if (cwd && *cwd) {
     if (chdir(cwd) != 0) chdir("/");
@@ -1401,7 +1430,12 @@ static void handle_procs(int ctrl_fd, const char *id) {
       if (rn > 0) {
         if (len + (size_t)rn + 1 > cap) {
           while (len + (size_t)rn + 1 > cap) cap *= 2;
-          buf = realloc(buf, cap);
+          char *grown = realloc(buf, cap);
+          if (!grown) {
+            /* Out of memory: send what was collected so far. */
+            break;
+          }
+          buf = grown;
         }
         memcpy(buf + len, rec, (size_t)rn);
         len += (size_t)rn;

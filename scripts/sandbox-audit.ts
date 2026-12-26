@@ -1022,19 +1022,28 @@ function checkCompatSyscallMatrix(out: string): void {
     return;
   }
   for (const name of SYSCALL_MATRIX) {
-    const title = `seccomp deny-list: ${name} заблокирован`;
-    const where = `python3 ctypes.syscall(${name}) внутри бокса audit_ns (некорректные аргументы: без seccomp ядро вернуло бы EFAULT/EINVAL/ENOTSUP)`;
     const e = parsed.get(name);
     const b = baseline?.get(name);
-    if (!e) {
-      skip(title, where, "нет данных по этому syscall-у");
-      continue;
-    }
-    if (b && b.rc === -1 && b.errno === 1) {
-      skip(title, where, `на хосте syscall уже возвращает EPERM — seccomp-проба неинформативна`);
-      continue;
-    }
+    if (!e) continue;
+    if (b && b.rc === -1 && b.errno === 1) continue;
     const blocked = e.rc === -1 && e.errno === 1;
+    if (name === "mount") {
+      // Compat seccomp (userns allowed) keeps mount/umount2/pivot_root
+      // available for nested bwrap tools (GTK/glycin, Firefox/Tor Browser);
+      // strict mode (--disable-userns) blocks them (checked separately).
+      const title = "seccomp deny-list: mount разрешён при userns (вложенный bwrap)";
+      const where = `python3 ctypes.syscall(mount) внутри бокса audit_ns (compat deny-list, disableUserns=false)`;
+      check(
+        title,
+        !blocked,
+        where,
+        `mount доступен (seccomp userns-исключение); на хосте без seccomp: ${b ? `${b.errname}(${b.errno})` : "baseline недоступен"}`,
+        `mount заблокирован при включённом userns — вложенный bwrap (GTK/glycin, Firefox) сломается: ${syscallErrText(e)}`,
+      );
+      continue;
+    }
+    const title = `seccomp deny-list: ${name} заблокирован`;
+    const where = `python3 ctypes.syscall(${name}) внутри бокса audit_ns (некорректные аргументы: без seccomp ядро вернуло бы EFAULT/EINVAL/ENOTSUP)`;
     check(
       title,
       blocked,
@@ -1044,7 +1053,7 @@ function checkCompatSyscallMatrix(out: string): void {
     );
   }
 }
-function checkCombinedSyscallMatrix(title: string, out: string, where: string): void {
+function checkCombinedSyscallMatrix(title: string, out: string, where: string, allowMount = false): void {
   const baseline = getHostSyscallBaseline();
   const parsed = parseSyscallMatrix(out);
   if (!parsed.size) {
@@ -1055,6 +1064,9 @@ function checkCombinedSyscallMatrix(title: string, out: string, where: string): 
   const failed: string[] = [];
   const unknown: string[] = [];
   for (const name of SYSCALL_MATRIX) {
+    // Compat/allowlist seccomp keeps mount available for nested bwrap tools
+    // when user namespaces are allowed (strict mode blocks it separately).
+    if (name === "mount" && allowMount) continue;
     const e = parsed.get(name);
     const b = baseline?.get(name);
     if (!e) {
@@ -1550,6 +1562,7 @@ echo AUDIT_OK`,
         "seccomp: матрица опасных syscall (mount, keyctl, bpf, userfaultfd, io_uring_setup, perf_event_open)",
         ns.out,
         `клон audit_target: seccompMode=${cfg.security.seccompMode}, disableUserns=${cfg.security.disableUserns}`,
+        !cfg.security.disableUserns,
       );
     } else {
       skip(
@@ -2745,6 +2758,7 @@ async function main(): Promise<void> {
         "seccomp allowlist: матрица опасных syscall (mount, keyctl, bpf, userfaultfd, io_uring_setup, perf_event_open)",
         al.out,
         "python3 ctypes.syscall внутри allowlist-бокса audit_allow (некорректные аргументы → EPERM)",
+        true,
       );
     } else {
       skip(

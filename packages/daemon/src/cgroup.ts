@@ -223,10 +223,25 @@ export function killCgroup(cgroupDir: string | undefined): void {
 
 export function removeCgroup(cgroupDir: string | undefined): void {
   if (!cgroupDir) return;
-  try {
-    rmdirSync(cgroupDir);
-  } catch {
-    /* still populated or already gone */
+  // cgroup.kill is asynchronous with process reaping: wait (bounded) for the
+  // group to drain, then retry the rmdir a few times before giving up.
+  const procsFile = path.join(cgroupDir, "cgroup.procs");
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    try {
+      if (readFileSync(procsFile, "utf8").trim() === "") break;
+    } catch {
+      return; // already gone
+    }
+    Bun.sleepSync(25);
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      rmdirSync(cgroupDir);
+      return;
+    } catch {
+      Bun.sleepSync(50);
+    }
   }
 }
 

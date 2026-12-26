@@ -11,6 +11,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   statSync,
@@ -22,7 +23,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import type { BoxConfig, ExecResult, MicroVmStatus, PtyEvent } from "@sandbox/shared";
+import type {
+  BoxConfig,
+  ChangeEntry,
+  ChangesResult,
+  CommitResult,
+  ExecResult,
+  MicroVmStatus,
+  PtyEvent,
+  SnapshotFileEntry,
+  SnapshotInfo,
+} from "@sandbox/shared";
 import { DEFAULT_SECRET_MASK_PATHS } from "@sandbox/shared";
 import { boxPaths, configDir, dataDir, runtimeDir } from "./paths";
 import { readRuntime, writeRuntime, RpcError } from "./store";
@@ -559,6 +570,7 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
 
   const entries: CpioEntry[] = [
     { name: "dev", mode: 0o040755, data: Buffer.alloc(0) },
+    { name: "etc", mode: 0o040755, data: Buffer.alloc(0) },
     { name: "proc", mode: 0o040755, data: Buffer.alloc(0) },
     { name: "sys", mode: 0o040755, data: Buffer.alloc(0) },
     { name: "tmp", mode: 0o041777, data: Buffer.alloc(0) },
@@ -578,6 +590,13 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
   }
   if (vmTlsRelay && existsSync(vmTlsRelay)) {
     entries.push({ name: "sandbox-vm-tlsrelay", mode: 0o100755, data: readFileSync(vmTlsRelay) });
+  }
+  try {
+    const conf = readFileSync("/etc/mke2fs.conf");
+    entries.push({ name: "etc/mke2fs.conf", mode: 0o100644, data: conf });
+    hash.update("\0mke2fs.conf");
+  } catch {
+    /* mke2fs uses built-in defaults */
   }
   const loadList: string[] = [];
   let idx = 0;
@@ -628,12 +647,19 @@ function vmSocketPath(name: string, suffix = ""): string {
   return path.join(fallbackDir, `vm-${safe}-${hash}${suffix}.sock`);
 }
 
-function ensureRootDisk(name: string, config: BoxConfig): string | null {
+function ensureRootDisk(
+  name: string,
+  config: BoxConfig,
+  password?: string,
+): { image: string; luks: boolean; secretFile: string | null; mkfsPending: boolean } | null {
   if (config.filesystem.mode !== "overlay") return null;
   const dir = vmBaseDir(name, config);
   ensureDir(dir);
+  if (config.isolation.microvm.imageMode === "layered") {
+    return ensureLayeredImages(name, config, password);
+  }
   const image = path.join(dir, "root.img");
-  if (existsSync(image) && statSync(image).size > 0) return image;
+  if (existsSync(image) && statSync(image).size > 0) return { image, luks: false, secretFile: null, mkfsPending: false };
   const bytes = config.isolation.microvm.diskMb * 1024 * 1024;
   const fd = openSync(image, "w", 0o600);
   try {
@@ -653,12 +679,523 @@ function ensureRootDisk(name: string, config: BoxConfig): string | null {
       `Failed to create microVM ext4 disk image (mkfs.ext4/e2fsprogs required): ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
     );
   }
-  return image;
+  return { image, luks: false, secretFile: null, mkfsPending: false };
+}
+
+/* ------------------------------------------------------------------ */
+/* layered persistence (base + reflink CoW session)                    */
+/* ------------------------------------------------------------------ */
+
+const LUKS_MAGIC = Buffer.from([0x4c, 0x55, 0x4b, 0x53, 0xba, 0xbe]);
+
+function isLuksImage(file: string): boolean {
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(6);
+      const read = readSync(fd, buf, 0, 6, 0);
+      return read === 6 && buf.equals(LUKS_MAGIC);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** CoW clone of a disk image (reflink on btrfs/xfs; sparse copy fallback). */
+function reflinkImage(src: string, dst: string): void {
+  let res = spawnSync("cp", ["--reflink=always", src, dst], { encoding: "utf8" });
+  if (res.status === 0 && existsSync(dst)) return;
+  res = spawnSync("cp", ["--sparse=always", src, dst], { encoding: "utf8" });
+  if (res.status !== 0 || !existsSync(dst)) {
+    throw new RpcError(
+      "MICROVM_DISK",
+      `Failed to clone disk image ${src} -> ${dst}: ${(res.stderr || res.stdout || `cp exited ${res.status}`).trim()}`,
+    );
+  }
+}
+
+function luksFormatImage(image: string, password: string): void {
+  const keyFile = `${image}.luks-key`;
+  try {
+    writeFileSync(keyFile, password, { mode: 0o600 });
+    // LUKS1: some QEMU builds (block/luks) do not open LUKS2 headers.
+    const res = spawnSync(
+      "cryptsetup",
+      [
+        "luksFormat",
+        "--type",
+        "luks1",
+        "--batch-mode",
+        "--iter-time",
+        "500",
+        "--key-file",
+        keyFile,
+        image,
+      ],
+      { encoding: "utf8", timeout: 120000 },
+    );
+    if (res.status !== 0) {
+      throw new RpcError(
+        "MICROVM_DISK",
+        `cryptsetup luksFormat failed: ${(res.stderr || res.stdout || `exited ${res.status}`).trim()}`,
+      );
+    }
+  } finally {
+    try {
+      unlinkSync(keyFile);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function vmLuksSecretPath(name: string, config: BoxConfig): string {
+  return path.join(vmBaseDir(name, config), ".luks-secret");
+}
+
+function ensureLayeredImages(
+  name: string,
+  config: BoxConfig,
+  password?: string,
+): { image: string; luks: boolean; secretFile: string | null; mkfsPending: boolean } {
+  const dir = vmBaseDir(name, config);
+  ensureDir(dir);
+  const base = path.join(dir, "base.img");
+  const session = path.join(dir, "session.img");
+  const luksWanted = Boolean(config.encryption?.enabled);
+  let mkfsPending = false;
+  if (!existsSync(base)) {
+    const bytes = config.isolation.microvm.diskMb * 1024 * 1024;
+    const raw = `${base}.mkfs`;
+    const fd = openSync(raw, "w", 0o600);
+    try {
+      ftruncateSync(fd, bytes);
+    } finally {
+      closeSync(fd);
+    }
+    if (luksWanted) {
+      if (!password) {
+        try {
+          unlinkSync(raw);
+        } catch {
+          /* ignore */
+        }
+        throw new RpcError("PASSWORD_REQUIRED", "Layered microVM encryption requires the container password on first start");
+      }
+      // LUKS1: header at offset 0, encrypted payload behind it. The host
+      // cannot write plaintext into the payload, so the guest formats the
+      // disk on first boot (sandbox.mkfs=1) with the host mke2fs binary
+      // exposed via the read-only 9p share.
+      luksFormatImage(raw, password);
+      renameSync(raw, base);
+      mkfsPending = true;
+      writeFileSync(path.join(dir, ".mkfs-pending"), "1\n", { mode: 0o600 });
+    } else {
+      const res = spawnSync("mkfs.ext4", ["-q", "-F", raw], { encoding: "utf8", timeout: 60000 });
+      if (res.error || res.status !== 0) {
+        try {
+          unlinkSync(raw);
+        } catch {
+          /* ignore */
+        }
+        throw new RpcError(
+          "MICROVM_DISK",
+          `Failed to create microVM ext4 base image (mkfs.ext4 required): ${(res.stderr || res.stdout || String(res.error ?? "unknown error")).trim()}`,
+        );
+      }
+      renameSync(raw, base);
+    }
+  }
+  const luks = isLuksImage(base);
+  if (luks !== luksWanted) {
+    throw new RpcError(
+      "MICROVM_DISK",
+      luks
+        ? `base.img is LUKS-encrypted but box encryption is disabled; enable encryption or remove the image`
+        : `box encryption is enabled but base.img is not LUKS; disable encryption or recreate the base image`,
+    );
+  }
+  if (luks && existsSync(path.join(dir, ".mkfs-pending"))) mkfsPending = true;
+  if (!existsSync(session)) reflinkImage(base, session);
+  let secretFile: string | null = null;
+  if (luks) {
+    if (!password) {
+      throw new RpcError("PASSWORD_REQUIRED", "Layered microVM with encryption requires the container password on every start");
+    }
+    secretFile = vmLuksSecretPath(name, config);
+    writeFileSync(secretFile, password, { mode: 0o600 });
+  }
+  return { image: session, luks, secretFile, mkfsPending };
+}
+
+/**
+ * Commit the layered session image into the immutable base: the current
+ * session state becomes the new base and a fresh session is started from it.
+ * reflink CoW makes this instant (btrfs/xfs); LUKS images stay encrypted.
+ */
+export function commitMicroVmImage(config: BoxConfig): CommitResult {
+  const result: CommitResult = { committed: 0, deleted: 0, skipped: 0, errors: [] };
+  if (!isMicroVmConfig(config)) {
+    result.errors.push("Only microVM boxes support image commit");
+    return result;
+  }
+  if (config.filesystem.mode !== "overlay") {
+    result.errors.push("Only overlay boxes can commit changes");
+    return result;
+  }
+  if (config.isolation.microvm.imageMode !== "layered") {
+    result.errors.push("Image commit requires vm image mode = layered");
+    return result;
+  }
+  const dir = vmBaseDir(config.name, config);
+  const base = path.join(dir, "base.img");
+  const session = path.join(dir, "session.img");
+  if (!existsSync(session)) {
+    result.skipped++;
+    return result;
+  }
+  // Count the session's file changes before the swap (the fresh session is empty).
+  try {
+    result.committed = microVmChanges(config).changes.filter((c) => c.action !== "deleted").length;
+  } catch {
+    /* encrypted image: file count unknown */
+  }
+  reflinkImage(session, `${base}.commit`);
+  try {
+    renameSync(session, `${session}.committed`);
+  } catch (error) {
+    try {
+      unlinkSync(`${base}.commit`);
+    } catch {
+      /* ignore */
+    }
+    throw new RpcError("COMMIT_FAILED", error instanceof Error ? error.message : String(error));
+  }
+  renameSync(`${base}.commit`, base);
+  try {
+    unlinkSync(`${session}.committed`);
+  } catch {
+    /* ignore */
+  }
+  return result;
+}
+
+interface DebugFsEntry {
+  rel: string;
+  type: "file" | "dir" | "symlink" | "char";
+  size: number;
+  mode: number;
+}
+
+/** Walk the guest overlay upper inside an ext4 image with debugfs (no root, no mount). */
+export function debugfsWalkUpper(image: string): DebugFsEntry[] {
+  const out: DebugFsEntry[] = [];
+  const seen = new Set<string>();
+  let pending = ["/upper"];
+  seen.add("/upper");
+  for (let pass = 0; pass < 32 && pending.length > 0; pass++) {
+    const script = pending.map((d) => `ls -l ${d}`).join("\n");
+    const scriptFile = `${image}.debugfs-cmds`;
+    try {
+      writeFileSync(scriptFile, `${script}\nquit\n`, { mode: 0o600 });
+      const res = spawnSync("debugfs", ["-f", scriptFile, image], { encoding: "utf8", timeout: 120000 });
+      if (res.status !== 0) {
+        throw new RpcError(
+          "MICROVM_DISK",
+          `debugfs failed (e2fsprogs required): ${(res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 400)}`,
+        );
+      }
+      const lines = String(res.stdout ?? "").split("\n");
+      const nextDirs: string[] = [];
+      let current = "";
+      for (const line of lines) {
+        const m = /^debugfs:\s*ls -l\s+(\S+)/.exec(line);
+        if (m) {
+          current = m[1];
+          continue;
+        }
+        // inode  mode (links)  uid  gid  size  date  time  name
+        const e = /^\s*(\d+)\s+(\d{4,6})\s+\(\d+\)\s+\d+\s+\d+\s+(\d+)\s+\S+\s+\S+\s+(.+)$/.exec(line);
+        if (!e || !current) continue;
+        const mode = parseInt(e[2], 8);
+        const name = e[4];
+        if (!name || name === "." || name === "..") continue;
+        const rel = `${current}/${name}`.replace(/^\/upper\/?/, "");
+        if (rel === "") continue;
+        // debugfs prints the full octal mode: 4xxxx dir, 10xxxx file,
+        // 12xxxx symlink, 2xxxx char device (overlayfs whiteout).
+        const modeStr = e[2];
+        if (modeStr.startsWith("4")) {
+          const full = `${current}/${name}`;
+          if (!seen.has(full)) {
+            seen.add(full);
+            nextDirs.push(full);
+          }
+          out.push({ rel, type: "dir", size: 0, mode: mode & 0o7777 });
+        } else if (modeStr.startsWith("12")) {
+          out.push({ rel, type: "symlink", size: Number(e[3]), mode: mode & 0o7777 });
+        } else if (modeStr.startsWith("10")) {
+          out.push({ rel, type: "file", size: Number(e[3]), mode: mode & 0o7777 });
+        } else if (modeStr.startsWith("2")) {
+          out.push({ rel, type: "char", size: 0, mode: mode & 0o7777 });
+        }
+      }
+      pending = nextDirs;
+    } finally {
+      try {
+        unlinkSync(scriptFile);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * File-level changes of a microVM session vs the host filesystem.
+ * The guest upper lives inside the ext4 session image and is read with
+ * debugfs, mirroring the namespace upperdir diff semantics.
+ */
+export function microVmChanges(config: BoxConfig): ChangesResult {
+  const changes: ChangeEntry[] = [];
+  let totalSize = 0;
+  if (config.filesystem.mode !== "overlay") return { changes, totalSize };
+  if (config.isolation.microvm.imageMode === "layered" && config.encryption?.enabled) {
+    throw new RpcError(
+      "UNSUPPORTED",
+      "File-level changes are unavailable for LUKS-encrypted microVM images; use image commit and snapshots instead",
+    );
+  }
+  const dir = vmBaseDir(config.name, config);
+  const image =
+    config.isolation.microvm.imageMode === "layered" ? path.join(dir, "session.img") : path.join(dir, "root.img");
+  if (!existsSync(image)) return { changes, totalSize };
+  const entries = debugfsWalkUpper(image);
+  for (const entry of entries) {
+    if (entry.type === "dir") continue;
+    const target = `/${entry.rel}`;
+    let action: ChangeEntry["action"];
+    let size = entry.size;
+    if (entry.type === "char") {
+      // overlayfs whiteout inside the image upper
+      action = "deleted";
+      size = 0;
+      if (!existsSync(target)) continue;
+    } else {
+      action = existsSync(target) ? "modified" : "added";
+    }
+    changes.push({ path: target, rel: entry.rel, index: 0, action, size, mode: entry.mode });
+    totalSize += size;
+  }
+  changes.sort((a, b) => a.path.localeCompare(b.path));
+  return { changes, totalSize };
+}
+
+/* microVM image snapshots (kind "image"): reflink CoW copies of the session image.
+ * Meta files use the same sidecar JSON shape as namespace snapshots; the helpers
+ * here are local to avoid a circular import with snapshots.ts. */
+
+interface MicroVmSnapshotOptions {
+  note?: string;
+}
+
+interface MicroVmSnapshotMeta {
+  id: string;
+  kind: "image";
+  createdAt: string;
+  file: string;
+  encrypted: boolean;
+  note?: string;
+}
+
+function microSnapshotDir(name: string, config: BoxConfig): string {
+  const p = boxPaths(name, config.storagePath, config.ramDisk);
+  const dir = path.join(p.root, "snapshots");
+  ensureDir(dir);
+  return dir;
+}
+
+function microSessionImage(config: BoxConfig): string {
+  const dir2 = vmBaseDir(config.name, config);
+  return config.isolation.microvm.imageMode === "layered" ? path.join(dir2, "session.img") : path.join(dir2, "root.img");
+}
+
+function metaToInfo(dir: string, meta: MicroVmSnapshotMeta): SnapshotInfo {
+  const file = path.join(dir, meta.file);
+  let size = 0;
+  try {
+    const st = statSync(file);
+    // Report actual disk usage (reflink CoW: apparent size of a sparse image is misleading).
+    size = st.blocks * 512 || st.size;
+  } catch {
+    /* ignore */
+  }
+  return {
+    id: meta.id,
+    path: file,
+    size,
+    createdAt: meta.createdAt,
+    kind: "image",
+    encrypted: meta.encrypted,
+    note: meta.note,
+  };
+}
+
+function readImageMeta(dir: string, id: string): MicroVmSnapshotMeta | null {
+  const file = path.join(dir, `${id}.json`);
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as MicroVmSnapshotMeta;
+    if (!parsed || parsed.id !== id || parsed.kind !== "image") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeImageMeta(dir: string, meta: MicroVmSnapshotMeta): void {
+  const file = path.join(dir, `${meta.id}.json`);
+  writeFileSync(file, JSON.stringify(meta, null, 2) + "\n", { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function listMicroVmSnapshots(name: string, config: BoxConfig): SnapshotInfo[] {
+  const dir = microSnapshotDir(name, config);
+  const out: SnapshotInfo[] = [];
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".img")) continue;
+    const id = entry.name.slice(0, -4);
+    if (id.startsWith(".")) continue;
+    const meta = readImageMeta(dir, id);
+    if (meta) out.push(metaToInfo(dir, meta));
+    else out.push({ id, path: path.join(dir, entry.name), size: 0, createdAt: "", kind: "image", encrypted: false });
+  }
+  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+}
+
+export function createMicroVmSnapshot(name: string, config: BoxConfig, opts: MicroVmSnapshotOptions): SnapshotInfo {
+  const dir = microSnapshotDir(name, config);
+  const dir2 = vmBaseDir(name, config);
+  // Prefer the session (current state); after a commit the session does not
+  // exist yet and the base carries the committed state.
+  const session = microSessionImage(config);
+  const source = existsSync(session) ? session : path.join(dir2, "base.img");
+  if (!existsSync(source)) throw new RpcError("NOT_FOUND", "microVM disk image not found; start the box once first");
+  const now = new Date();
+  const baseId = now.toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
+  let id = baseId;
+  let n = 1;
+  const idTaken = (candidate: string) =>
+    existsSync(path.join(dir, `${candidate}.img`)) || existsSync(path.join(dir, `${candidate}.json`));
+  while (idTaken(id)) id = `${baseId}-${n++}`;
+  const file = `${id}.img`;
+  reflinkImage(source, path.join(dir, file));
+  const meta: MicroVmSnapshotMeta = {
+    id,
+    kind: "image",
+    createdAt: now.toISOString(),
+    file,
+    encrypted: isLuksImage(source),
+    note: opts.note,
+  };
+  writeImageMeta(dir, meta);
+  return metaToInfo(dir, meta);
+}
+
+export function restoreMicroVmSnapshot(name: string, config: BoxConfig, id: string): { restored: true; id: string } {
+  const dir = microSnapshotDir(name, config);
+  const meta = readImageMeta(dir, id) ?? (existsSync(path.join(dir, `${id}.img`)) ? {
+    id,
+    kind: "image" as const,
+    createdAt: "",
+    file: `${id}.img`,
+    encrypted: false,
+  } : null);
+  if (!meta) throw new RpcError("NOT_FOUND", `Snapshot "${id}" not found`);
+  const snapshotFile = path.join(dir, meta.file);
+  if (!existsSync(snapshotFile)) throw new RpcError("NOT_FOUND", `Snapshot image for "${id}" not found: ${snapshotFile}`);
+  const session = microSessionImage(config);
+  if (existsSync(session)) {
+    try {
+      unlinkSync(session);
+    } catch (error) {
+      throw new RpcError("RESTORE_FAILED", error instanceof Error ? error.message : String(error));
+    }
+  }
+  reflinkImage(snapshotFile, session);
+  return { restored: true, id };
+}
+
+export function deleteMicroVmSnapshot(name: string, config: BoxConfig, id: string): { deleted: true } {
+  const dir = microSnapshotDir(name, config);
+  const meta = readImageMeta(dir, id);
+  const file = path.join(dir, `${id}.img`);
+  if (!meta && !existsSync(file)) throw new RpcError("NOT_FOUND", `Snapshot "${id}" not found`);
+  try {
+    if (existsSync(file)) unlinkSync(file);
+  } catch (error) {
+    throw new RpcError("DELETE_FAILED", error instanceof Error ? error.message : String(error));
+  }
+  try {
+    const metaFile = path.join(dir, `${id}.json`);
+    if (existsSync(metaFile)) unlinkSync(metaFile);
+  } catch {
+    /* ignore */
+  }
+  return { deleted: true };
+}
+
+/** File listing inside a microVM image snapshot (debugfs, no mount needed). */
+export function listMicroVmSnapshotFiles(
+  name: string,
+  config: BoxConfig,
+  id: string,
+): SnapshotFileEntry[] {
+  const dir = microSnapshotDir(name, config);
+  const meta = readImageMeta(dir, id);
+  if (!meta) throw new RpcError("NOT_FOUND", `Snapshot "${id}" not found`);
+  const file = path.join(dir, meta.file);
+  if (!existsSync(file)) throw new RpcError("NOT_FOUND", `Snapshot image not found: ${file}`);
+  if (meta.encrypted || isLuksImage(file)) {
+    throw new RpcError(
+      "UNSUPPORTED",
+      "File listing is unavailable for LUKS-encrypted image snapshots; restore the snapshot to browse it",
+    );
+  }
+  return debugfsWalkUpper(file).map((e) => ({
+    path: e.rel,
+    size: e.size,
+    type: e.type === "char" ? ("other" as const) : e.type,
+  }));
 }
 
 export function validateMicroVmConfig(config: BoxConfig): void {
   if (process.arch !== "x64") {
     throw new RpcError("MICROVM_ARCH", `microVM backend currently supports x86_64 guests only (host arch: ${process.arch})`);
+  }
+  if (
+    config.isolation.microvm.imageMode === "layered" &&
+    config.filesystem.mode === "overlay" &&
+    config.encryption?.enabled &&
+    spawnSync("cryptsetup", ["--version"], { stdio: "ignore" }).status !== 0
+  ) {
+    throw new RpcError(
+      "MICROVM_DISK",
+      "Layered microVM encryption requires cryptsetup (cryptsetup package) to create the LUKS base image",
+    );
   }
   const qemu = findQemu();
   if (!qemu) {
@@ -675,10 +1212,10 @@ export function validateMicroVmConfig(config: BoxConfig): void {
   }
   resolveVmKernel(config);
   ensureVmAgentBin();
-  if (config.encryption.enabled) {
+  if (config.encryption.enabled && !(config.filesystem.mode === "overlay" && config.isolation.microvm.imageMode === "layered")) {
     throw new RpcError(
       "MICROVM_UNSUPPORTED",
-      "Encrypted container (encryption.enabled) is not supported together with isolation.backend=microvm; disable encryption or use the namespace backend",
+      "Encrypted container (encryption.enabled) with microVM requires filesystem.mode=overlay and vm image mode = layered (LUKS base image); disable encryption or use the namespace backend",
     );
   }
   const net = config.network;
@@ -718,6 +1255,7 @@ interface VmLaunchPlan {
   spoofMounts: Array<{ rel: string; target: string }>;
   tlsGuestDir: string | null;
   ioDir: string | null;
+  mkfsPending: boolean;
 }
 
 export interface VmGuestSetup {
@@ -737,6 +1275,8 @@ export interface VmLaunchOptions {
   tlsGuestDir?: string | null;
   ioDir?: string | null;
   guestSetup?: VmGuestSetup;
+  /** Container password forwarded to layered-mode LUKS image setup/unlock. */
+  password?: string;
 }
 
 function shellQuote(value: string): string {
@@ -779,7 +1319,7 @@ function buildQemuArgs(
   initrd: string,
   rootImage: string | null,
   spoofRoot: string | null,
-  opts: VmLaunchOptions = {},
+  opts: VmLaunchOptions & { rootLuks?: { secretFile: string } | null; mkfsPending?: boolean } = {},
 ): string[] {
   const vm = config.isolation.microvm;
   const mode = config.filesystem.mode;
@@ -807,7 +1347,7 @@ function buildQemuArgs(
     "-initrd",
     initrd,
     "-append",
-    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"} sandbox.spoof=${spoofRoot ? 1 : 0} sandbox.tls=${opts.tlsGuestDir ? 1 : 0} sandbox.io=${opts.ioDir ? 1 : 0}${clocksource}`,
+    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"} sandbox.spoof=${spoofRoot ? 1 : 0} sandbox.tls=${opts.tlsGuestDir ? 1 : 0} sandbox.io=${opts.ioDir ? 1 : 0}${opts.mkfsPending ? " sandbox.mkfs=1" : ""}${clocksource}`,
     "-display",
     "none",
     "-serial",
@@ -851,12 +1391,19 @@ function buildQemuArgs(
     "virtserialport,chardev=ctrl,name=sandbox.ctrl",
   ];
   if (rootImage) {
+    const luks = opts.rootLuks ?? null;
     const diskSerial = spoofModel && antiVm && sp.antiVm.diskSerial
       ? `,serial=${spoofModel.disk.serial.replace(/[^A-Za-z0-9_-]/g, "")}`
       : "";
+    // -object must precede -drive that references the secret id.
+    if (luks) {
+      args.push("-object", `secret,id=sec0,file=${luks.secretFile}`);
+    }
     args.push(
       "-drive",
-      `id=rootdisk,file=${rootImage},format=raw,if=none,cache=writeback`,
+      `id=rootdisk,file=${rootImage},format=${luks ? "luks" : "raw"},if=none,cache=writeback${luks ? ",key-secret=sec0" : ""}`,
+    );
+    args.push(
       "-device",
       `virtio-blk-device,drive=rootdisk${diskSerial}`,
     );
@@ -894,7 +1441,10 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOp
   const qemu = findQemu();
   if (!qemu) throw new RpcError("MICROVM_UNAVAILABLE", "QEMU not found");
   const initrd = ensureInitramfs(kernel, modulesDir);
-  const rootImage = ensureRootDisk(config.name, config);
+  const rootDisk = ensureRootDisk(config.name, config, opts.password);
+  const rootImage = rootDisk?.image ?? null;
+  const rootLuks = rootDisk?.luks ? { secretFile: rootDisk.secretFile as string } : null;
+  const mkfsPending = rootDisk?.mkfsPending === true;
   const spoof = config.spoofing?.enabled ? ensureSpoofingTree(config.name, config) : null;
   const spoofRoot = spoof?.root ?? null;
   const spoofMounts = spoof
@@ -902,8 +1452,13 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOp
     : [];
   const tlsGuestDir = opts.tlsGuestDir ?? null;
   const ioDir = opts.ioDir ?? null;
-  const args = buildQemuArgs(config, socketPath, kernel, initrd, rootImage, spoofRoot, { tlsGuestDir, ioDir });
-  return { qemu, kernel, initrd, rootImage, socketPath, args, spoofRoot, spoofMounts, tlsGuestDir, ioDir };
+  const args = buildQemuArgs(config, socketPath, kernel, initrd, rootImage, spoofRoot, {
+    tlsGuestDir,
+    ioDir,
+    rootLuks,
+    mkfsPending,
+  });
+  return { qemu, kernel, initrd, rootImage, socketPath, args, spoofRoot, spoofMounts, tlsGuestDir, ioDir, mkfsPending };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1602,6 +2157,11 @@ export async function startMicroVm(
     if (finalized) return;
     finalized = true;
     vmChildren.delete(name);
+    try {
+      unlinkSync(vmLuksSecretPath(name, config));
+    } catch {
+      /* not created / already removed */
+    }
     const conn = vmConnections.get(name);
     if (conn) {
       vmConnections.delete(name);
@@ -1704,6 +2264,14 @@ export async function startMicroVm(
       },
     });
     ready = true;
+    if (plan.mkfsPending) {
+      // The guest formatted the upper on first boot; never re-format.
+      try {
+        unlinkSync(path.join(vmBaseDir(name, config), ".mkfs-pending"));
+      } catch {
+        /* ignore */
+      }
+    }
     if (exitInfo) {
       const info = exitInfo as { code: number | null; signal: NodeJS.Signals | null };
       finalize(info.code, info.signal);

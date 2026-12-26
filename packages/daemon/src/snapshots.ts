@@ -10,6 +10,7 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
+  symlinkSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -52,11 +53,15 @@ interface SnapshotMeta {
   nativeDataset?: string;
   nativeSnapshot?: string;
   nativePath?: string;
+  /** Reflink snapshots: whiteout (deleted) paths relative to the upper dir */
+  deleted?: string[];
 }
 
 export interface CreateSnapshotOptions {
   incremental?: boolean;
   native?: boolean;
+  /** Directory snapshot via reflink CoW (instant on btrfs/xfs; plain copy fallback). */
+  reflink?: boolean;
   encrypt?: boolean;
   password?: string;
   note?: string;
@@ -137,7 +142,7 @@ function readMetaFile(dir: string, id: string): SnapshotMeta | null {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as SnapshotMeta;
     if (!parsed || parsed.id !== id) return null;
-    if (parsed.kind !== "full" && parsed.kind !== "incremental" && parsed.kind !== "btrfs" && parsed.kind !== "zfs") {
+    if (parsed.kind !== "full" && parsed.kind !== "incremental" && parsed.kind !== "btrfs" && parsed.kind !== "zfs" && parsed.kind !== "reflink" && parsed.kind !== "image") {
       parsed.kind = "full";
     }
     return parsed;
@@ -157,10 +162,125 @@ function writeMetaFile(dir: string, meta: SnapshotMeta): void {
   }
 }
 
+function reflinkCopyContents(src: string, dst: string): void {
+  // Copy directory CONTENTS (note "/."): dst may pre-exist.
+  const res = spawnSync("cp", ["-a", "--reflink=auto", `${src}/.`, `${dst}/`], { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new RpcError("SNAPSHOT_FAILED", (res.stderr || res.stdout || `cp exited ${res.status}`).trim());
+  }
+}
+
+/** Copy a single upper tree entry, skipping overlayfs whiteouts (chardev 0:0). */
+function copyTreeEntrySkippingWhiteouts(srcRoot: string, dstRoot: string, deleted: string[]): void {
+  const walk = (sDir: string, dDir: string, rel: string) => {
+    ensureDir(dDir);
+    let entries;
+    try {
+      entries = readdirSync(sDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(sDir, entry.name);
+      const relFull = rel ? `${rel}/${entry.name}` : entry.name;
+      const dstFull = path.join(dDir, entry.name);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isCharacterDevice() && (st as unknown as { rdev: number }).rdev === 0) {
+        deleted.push(relFull);
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(full, dstFull, relFull);
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        try {
+          unlinkSync(dstFull);
+        } catch {
+          /* absent */
+        }
+        symlinkSync(readlinkSync(full), dstFull);
+        continue;
+      }
+      if (!st.isFile()) continue;
+      try {
+        unlinkSync(dstFull);
+      } catch {
+        /* absent */
+      }
+      const res = spawnSync("cp", ["-a", "--reflink=auto", full, dstFull], { stdio: "ignore" });
+      if (res.status !== 0) {
+        const res2 = spawnSync("cp", ["-a", full, dstFull], { stdio: "ignore" });
+        if (res2.status !== 0) {
+          throw new RpcError("SNAPSHOT_FAILED", `cp failed for ${relFull}`);
+        }
+      }
+    }
+  };
+  walk(srcRoot, dstRoot, "");
+}
+
+function createReflinkSnapshot(p: { upper: string; work: string }, dir: string, id: string, note?: string): SnapshotMeta {
+  const dst = path.join(dir, id);
+  ensureDir(dst);
+  // Whiteouts (char devices 0:0) record deletions: cp cannot create them
+  // unprivileged, so they are collected and stored in the meta.
+  const deleted: string[] = [];
+  const collectWhiteouts = (root: string, rel: string) => {
+    let entries;
+    try {
+      entries = readdirSync(root, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(root, entry.name);
+      const relFull = rel ? `${rel}/${entry.name}` : entry.name;
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isCharacterDevice() && (st as unknown as { rdev: number }).rdev === 0) {
+        deleted.push(relFull);
+      } else if (st.isDirectory()) {
+        collectWhiteouts(full, relFull);
+      }
+    }
+  };
+  collectWhiteouts(p.upper, "");
+  if (deleted.length === 0) {
+    // Fast path: single CoW copy (btrfs/xfs reflinks; plain copy fallback).
+    reflinkCopyContents(p.upper, dst);
+  } else {
+    copyTreeEntrySkippingWhiteouts(p.upper, dst, deleted);
+  }
+  const meta: SnapshotMeta = {
+    id,
+    kind: "reflink",
+    createdAt: new Date().toISOString(),
+    note,
+    deleted: deleted.length > 0 ? deleted : undefined,
+  };
+  try {
+    chmodSync(dst, 0o700);
+  } catch {
+    /* ignore */
+  }
+  return meta;
+}
+
 function snapshotPath(dir: string, meta: SnapshotMeta): string {
   if (meta.kind === "btrfs" || meta.kind === "zfs") {
     return meta.nativePath ?? path.join(dir, `${meta.id}.btrfs`);
   }
+  if (meta.kind === "reflink") return path.join(dir, meta.id);
   if (meta.file) return path.join(dir, meta.file);
   return path.join(dir, `${meta.id}.tar.gz${meta.encrypted ? ".enc" : ""}`);
 }
@@ -170,7 +290,7 @@ function metaToInfo(dir: string, meta: SnapshotMeta): SnapshotInfo {
   let size = 0;
   let createdAt = meta.createdAt;
   try {
-    if (meta.kind === "btrfs" || meta.kind === "zfs") {
+    if (meta.kind === "btrfs" || meta.kind === "zfs" || meta.kind === "reflink") {
       size = dirSize(full);
       if (!createdAt) createdAt = statSync(full).mtime.toISOString();
     } else {
@@ -222,6 +342,22 @@ function loadMeta(dir: string, id: string): SnapshotMeta {
       nativePath,
     };
   }
+  if (existsSync(path.join(dir, id)) && statSync(path.join(dir, id)).isDirectory()) {
+    const reflinkPath = path.join(dir, id);
+    let deleted: string[] | undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(metaPath(dir, id), "utf8")) as SnapshotMeta;
+      deleted = parsed.deleted;
+    } catch {
+      /* ignore */
+    }
+    return {
+      id,
+      kind: "reflink",
+      createdAt: statSync(reflinkPath).mtime.toISOString(),
+      deleted,
+    };
+  }
   throw new RpcError("NOT_FOUND", `Snapshot "${id}" not found`);
 }
 
@@ -238,6 +374,11 @@ function listAllMetas(dir: string): SnapshotMeta[] {
       ids.add(name.slice(0, -11));
     } else if (entry.isDirectory() && name.endsWith(".btrfs")) {
       ids.add(name.slice(0, -6));
+    } else if (entry.isFile() && name.endsWith(".img")) {
+      ids.add(name.slice(0, -4));
+    } else if (entry.isDirectory()) {
+      // reflink (directory) snapshot without a sidecar meta
+      ids.add(name);
     }
   }
   const metas: SnapshotMeta[] = [];
@@ -393,6 +534,8 @@ export function createSnapshot(name: string, opts: CreateSnapshotOptions = {}): 
     existsSync(path.join(dir, `${candidate}.tar.gz`)) ||
     existsSync(path.join(dir, `${candidate}.tar.gz.enc`)) ||
     existsSync(path.join(dir, `${candidate}.btrfs`)) ||
+    existsSync(path.join(dir, `${candidate}.img`)) ||
+    existsSync(path.join(dir, candidate)) ||
     listAllMetas(dir).some((m) => m.id === candidate);
   while (idTaken(id)) id = `${baseId}-${n++}`;
   const wantsEncrypt = opts.encrypt ?? cfg.encryption.encryptSnapshots;
@@ -405,6 +548,17 @@ export function createSnapshot(name: string, opts: CreateSnapshotOptions = {}): 
     }
     const meta = createNativeSnapshot(name, cfg, p, dir, id);
     if (opts.note) meta.note = opts.note;
+    writeMetaFile(dir, meta);
+    return metaToInfo(dir, meta);
+  }
+  if (opts.reflink) {
+    if (usesProtectedContainer(cfg.encryption)) {
+      throw new RpcError("UNSUPPORTED", "Reflink snapshots are not supported with encryption.rootProtection; use tar snapshots");
+    }
+    if (wantsEncrypt) {
+      throw new RpcError("INVALID_ARGUMENT", "Reflink (directory) snapshots cannot be encrypted; use a full tar snapshot with encryption");
+    }
+    const meta = createReflinkSnapshot(p, dir, id, opts.note);
     writeMetaFile(dir, meta);
     return metaToInfo(dir, meta);
   }
@@ -578,6 +732,14 @@ function materializeSnapshot(name: string, id: string, password?: string): Mater
     if (!existsSync(root)) throw new RpcError("NOT_FOUND", `Native snapshot data for "${id}" not found at ${root}`);
     return { root, meta };
   }
+  if (meta.kind === "reflink") {
+    const root = snapshotPath(dir, meta);
+    if (!existsSync(root)) throw new RpcError("NOT_FOUND", `Reflink snapshot data for "${id}" not found at ${root}`);
+    return { root, meta };
+  }
+  if (meta.kind === "image") {
+    throw new RpcError("UNSUPPORTED", "microVM image snapshots are restored as whole images, not as file trees");
+  }
   // Build incremental chain root -> target
   const chain: SnapshotMeta[] = [];
   let cur: SnapshotMeta | undefined = meta;
@@ -687,7 +849,14 @@ export function restoreSnapshot(
       forceRemoveTree(p.work);
       ensureDir(p.upper);
       ensureDir(p.work);
-      copyTree(mat.root, p.upper);
+      if (mat.meta.kind === "reflink") {
+        // Reflink restore: the upper was just wiped; CoW-copy the snapshot
+        // contents back. Whiteout paths recorded in the meta are absent from
+        // the snapshot, so deletions are restored automatically.
+        reflinkCopyContents(mat.root, p.upper);
+      } else {
+        copyTree(mat.root, p.upper);
+      }
     } else {
       ensureDir(p.upper);
       for (const rel of relPaths) {
@@ -805,6 +974,8 @@ export function deleteSnapshot(name: string, id: string): { deleted: true } {
         }
       }
     }
+  } else if (meta.kind === "reflink") {
+    forceRemoveTree(snapshotPath(dir, meta));
   } else {
     const archive = snapshotPath(dir, meta);
     try {
@@ -844,6 +1015,8 @@ export function wipeAllSnapshots(name: string, cfg: BoxConfig): number {
           const res = spawnSync("btrfs", ["subvolume", "delete", nativePath], { encoding: "utf8" });
           if (res.status !== 0) forceRemoveTree(nativePath);
         }
+      } else if (meta.kind === "reflink") {
+        forceRemoveTree(snapshotPath(dir, meta));
       }
       count++;
     } catch {

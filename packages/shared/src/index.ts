@@ -1551,12 +1551,20 @@ export interface PrivilegedConfig {
   uid?: number;
   /** Optional custom GID inside the sandbox user namespace (bwrap --gid) */
   gid?: number;
+  /**
+   * Root-in-userns package install mode: run as uid 0 inside the user namespace,
+   * overlay /usr /etc /var/lib /var/cache /var/log /opt with a writable directory
+   * skeleton, patch pacman.conf for the userns (no DownloadUser/sandbox), and
+   * provide a no-op sudo shim. Host files stay protected by the user namespace.
+   */
+  packageInstall: boolean;
 }
 
 export interface PrivilegedInput {
   enabled?: boolean;
   uid?: number | null;
   gid?: number | null;
+  packageInstall?: boolean;
 }
 
 /** Dedicated in-sandbox Linux profile/user (separate home and host subordinate UID). */
@@ -1584,6 +1592,12 @@ export interface MicroVmConfig {
   memoryMb: number;
   /** Persistent ext4 upper disk image size in MiB (overlay mode) */
   diskMb: number;
+  /**
+   * Root upper disk image layout: "raw" — single ext4 image (legacy);
+   * "layered" — immutable base + reflink-CoW session image with commit,
+   * snapshots and optional LUKS encryption (opt-in).
+   */
+  imageMode?: "raw" | "layered";
   /** Optional guest kernel bzImage path (default: host /usr/lib/modules/<release>/vmlinuz) */
   kernel?: string;
 }
@@ -1826,7 +1840,7 @@ export interface CommitResult {
   errors: string[];
 }
 
-export type SnapshotKind = "full" | "incremental" | "btrfs" | "zfs";
+export type SnapshotKind = "full" | "incremental" | "btrfs" | "zfs" | "reflink" | "image";
 
 export interface SnapshotInfo {
   id: string;
@@ -1958,8 +1972,11 @@ export interface RpcResponse {
   error?: { code: string; message: string };
 }
 
-export function defaultCommand(): string {
-  return "/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep 3600'";
+export const DEFAULT_SLEEP_SEC = 10000;
+
+export function defaultCommand(sleepSec = DEFAULT_SLEEP_SEC): string {
+  const sec = Number.isFinite(sleepSec) && sleepSec > 0 ? Math.floor(sleepSec) : DEFAULT_SLEEP_SEC;
+  return `/bin/sh -c 'echo Sandbox ready; id; pwd; exec sleep ${sec}'`;
 }
 
 export function normalizeGuiConfig(input?: GuiInput | null): GuiConfig {
@@ -2154,6 +2171,7 @@ export function normalizePrivilegedConfig(input?: PrivilegedInput | null): Privi
     enabled: raw.enabled ?? false,
     uid: id(raw.uid),
     gid: id(raw.gid),
+    packageInstall: raw.packageInstall === true,
   };
 }
 
@@ -2198,6 +2216,8 @@ export function normalizeIsolationConfig(input?: IsolationInput | null): Isolati
       vcpus: intInRange(vm.vcpus, 2, 1, 64),
       memoryMb: intInRange(vm.memoryMb, 1024, 128, 262144),
       diskMb: intInRange(vm.diskMb, 2048, 256, 1048576),
+      // Legacy configs stay on the raw layout; layered is opt-in.
+      imageMode: vm.imageMode === "layered" ? "layered" : "raw",
       kernel: typeof vm.kernel === "string" && vm.kernel.trim() ? vm.kernel.trim() : undefined,
     },
   };
@@ -2928,7 +2948,7 @@ export const PRESET_ALIASES: Readonly<Record<string, string>> = {
 
 export function resolvePresetName(name: string): string {
   const trimmed = name.trim();
-  return PRESET_ALIASES[trimmed] ?? trimmed;
+  return Object.hasOwn(PRESET_ALIASES, trimmed) ? PRESET_ALIASES[trimmed] : trimmed;
 }
 
 export const PRESET_NAMES = ["none", ...PRESETS.map((p) => p.name)] as const;

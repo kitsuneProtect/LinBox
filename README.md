@@ -64,7 +64,7 @@ TUI/CLI запускаются **не от root**: демон работает �
 | QEMU/KVM, гостевое ядро, `zstd`, `e2fsprogs` | MicroVM |
 | Go 1.24+ или готовый `sandbox-tlsproxy` | TLS/HTTP2-спуфинг |
 
-Опционально: `slirp4netns` (fallback сети), `wlroots 0.20` + Wayland (nested Wayland), `btrfs-progs`/ZFS (native-снапшоты), setuid `sandbox-privhelper` (порты `<1024`), `sandbox-nethelper` (veth).
+Опционально: `slirp4netns` (fallback сети), `wlroots 0.20` + Wayland (nested Wayland), `btrfs-progs`/ZFS (native-снапшоты), setuid `sandbox-privhelper` (порты `<1024`), `sandbox-nethelper` (veth), `cryptsetup` (LUKS layered microVM).
 
 ```sh
 # setuid helpers (опционально)
@@ -93,10 +93,10 @@ sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-privhelper /usr
 | | Namespace | MicroVM |
 |---|---|---|
 | Ядро | общее с хостом | отдельное, KVM |
-| Файловая система | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` |
+| Файловая система | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (или layered base+session) |
 | Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless |
 | Сеть | isolated / host / managed (`pasta`/`slirp4netns`/`veth`) | isolated / host / managed (QEMU user-net + guest nftables/DNS) |
-| Шифрование и снапшоты | контейнер, `rootProtection`, snapshots, changes/commit | не поддерживаются для `root.img` |
+| Шифрование и снапшоты | контейнер, `rootProtection`, snapshots, changes/commit | layered-режим: LUKS base, changes/commit/снапшоты образа; raw — как раньше |
 | Спуфинг | fake fs + LD_PRELOAD shim, CPUID Intel, Wayland-мониторы | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + guest network |
 | User / security / audit | да | да, внутри гостя |
 
@@ -140,6 +140,7 @@ MicroVM (KVM)       ── MicroVM · Network · Hardening · Privacy · Spoofin
 - **`Spoofing → OS`**: поле `OS preset` (`auto`/Ubuntu/Debian/Fedora/Arch/Android/Windows/…), выбор заполняет поля ОС.
 - **`Spoofing → Browser/TLS`**: `enabled`, `profile`, `bypass hosts`, `fail mode`, `Block QUIC`, `JS patch`.
 - **`Spoofing → CPU`**: `RDTSC spoof` — эмуляция RDTSC/RDTSCP.
+- **`Privileged → Package install`** (namespace): root в userns, overlay `/usr /etc /var/lib /var/cache /var/log /opt`, `sudo pacman -S ...` без host root; `User isolation` on → консоль/приложения от пользователя (`uid 1000`, `/home/<name>`), `sudo`/`su` → переключение root ↔ user (`sudo -u <user>`, `sudo -g <group>` поддерживаются); off → консоль сразу root, `su <user>` переключает на пользователя.
 - **Совместимость**: `⚠` предупреждение, `⊘` заблокировано, `↳` значение приведено к совместимому, `✗` ошибка. Причина видна в строке; заблокированное поле не редактируется.
 
 ---
@@ -187,6 +188,11 @@ $CLI update work --user-name alice --user-home /home/alice
 $CLI create apps --force-programs "firefox,code" --start-programs "xterm"
 $CLI launch -- firefox --new-window
 
+# root-пакетный режим в namespace (pacman без host root)
+$CLI create pkg --package-install --net-mode host --no-gui \
+  --command 'sleep 10000'
+$CLI start pkg && $CLI exec pkg -- 'sudo pacman -S --noconfirm tree'
+
 # microVM и пресеты
 $CLI microvm && $CLI create vmbox --preset virtual
 $CLI start vmbox && $CLI exec vmbox -- 'uname -r; cat /proc/cmdline'
@@ -210,13 +216,14 @@ namespaces (user, pid, ipc, uts, net, mount, cgroup)
 
 | Слой | Поведение |
 |---|---|
-| **Seccomp** | `deny` (compat) — deny-list опасных syscall; `strict` — плюс `ptrace`/`chroot`/`unshare` и `--disable-userns`; `allowlist` — только разрешённый набор syscall |
+| **Seccomp** | `deny` (compat) — deny-list опасных syscall; `mount`/`umount2`/`pivot_root` разрешены при userns (нужны вложенному bwrap: GTK/glycin, Firefox/Tor Browser); `strict` — плюс `ptrace`/`chroot`/`unshare`/`mount`/`umount2`/`pivot_root` и `--disable-userns`; `allowlist` — только разрешённый набор syscall (плюс `mount`/`umount2`/`pivot_root` при userns) |
 | **Файловая система** | `overlay` — ro `/` + overlay `overlayPaths` (по умолчанию `$HOME`), `changes`/`commit`; `ephemeral` — tmpfs; `readonly` — только чтение |
 | **Пользователь** | `user.enabled`: отдельный профиль `/home/<name>`, passwd/group, `USER/HOME`; в namespace — subordinate host UID из `/etc/subuid`/`/etc/subgid` + ACL, в microVM — пользователь внутри гостя |
 | **Landlock** | allowlist/denylist путей, read/write/full, опционально TCP connect/bind порты |
 | **Лимиты** | cgroup v2 (`memory`, `memoryHigh`, `swapMax`, `pids`, `cpu`, `cpuWeight`, `ioWeight`, `ioMax`, `cpuset`); `processMemoryMb` — `RLIMIT_AS` через `sandbox-launcher` |
 | **Confidential Box** | `PR_SET_DUMPABLE=0` для процессов (через shim), `sandbox-init` для `nsenter`/exec/PTY |
 | **Root protection** | `sandbox-fuse` держит plaintext `upper/`/`work/` в private tmpfs; host-процессы получают EACCES |
+| **Package install** | `privileged.packageInstall` / `--package-install`: uid 0 в userns, overlay `/usr /etc /var/lib /var/cache /var/log /opt` с writable-скелетом, патч `/etc/pacman.conf` (без `DownloadUser`/sandbox), шимы `sudo` и `su`; с `user.enabled` консоль идёт от пользователя, `sudo`/`su` переключают root ↔ user внутри userns; ambient `CAP_NET_RAW` для `ping` в netns песочницы; вложенный bwrap получает шим `sandbox-pkg-bwrap`, сбрасывающий ambient caps только для bwrap; host не меняется |
 
 ```
 box
@@ -344,7 +351,8 @@ QEMU -M microvm + KVM
 - **Сеть:** `isolated|host|managed`; QEMU user-net; nftables/rules, DNS-политика (`sandbox-vm-dns`), ports `>=1024`, static MAC, `incoming=allow`, proxy `env|transparent|both` (guest relay); `staticIp` — только `10.0.2.15/24`.
 - **Спуфинг:** CPUID, `hideHypervisor` (`hypervisor=off,kvm=off` + `clocksource=tsc tsc_early_khz`), `smbios`, `diskSerial`, MAC, RDTSC/RDTSCP, OS/hardware/browser/TLS — в госте.
 - **Browser/TLS:** host-хелпер на loopback (`10.0.2.2:<port>`), env proxy + Chromium flags через cmdline rules, прозрачный TLS 443 через guest relay, CA/trust/NSS/JS в госте.
-- **Ограничения:** нет Wayland/X11/GPU/D-Bus/audio, `monitors` форсится off; encryption/rootProtection не поддерживаются; `changes`/`commit` и tar-снапшоты не покрывают `root.img`; `overlayPaths` игнорируются; `staticIp` фиксирован; порты `<1024` требуют privhelper. Практическое ограничение текущего QEMU/ядра: RAM `2048` MB не грузит initramfs — используйте `512–1792` MB.
+- **Layered persistence (opt-in, `--vm-image-mode layered` / TUI `Image mode`):** неизменяемый `base.img` + CoW-сессия `session.img` (reflink на btrfs/xfs — мгновенно; иначе sparse-copy). `changes` — file-level diff upper'а (debugfs; для LUKS недоступен), `commit` — сессия становится новым base, снапшоты — CoW-копии образа (kind `image`), шифрование — LUKS2 (пароль на каждом старте). raw-режим и старые конфиги работают как раньше.
+- **Ограничения:** нет Wayland/X11/GPU/D-Bus/audio, `monitors` форсится off; `rootProtection` не поддерживается; `overlayPaths` игнорируются; `staticIp` фиксирован; порты `<1024` требуют privhelper. Практическое ограничение текущего QEMU/ядра: RAM `2048` MB не грузит initramfs — используйте `512–1792` MB.
 
 ---
 
@@ -355,7 +363,7 @@ QEMU -M microvm + KVM
 | **Шифрованный контейнер** | `encryption.enabled`; пароль → scrypt → ключ для AES-256-GCM; при lock `upper/` → `container/data.enc`; `autoLock`; `backup-key` (0600). Пароль не хранится |
 | **Root protection** | `sandbox-fuse` (fuse3) держит plaintext в private tmpfs; host-процессы получают EACCES; фиксируется при создании контейнера |
 | **Confidential Box** | `PR_SET_DUMPABLE=0` через shim; `sandbox-init` для `nsenter`/exec/PTY; в microVM — внутри гостя |
-| **Снапшоты** | только остановленная песочница: `full`, `incremental`, `native` (btrfs/zfs), `encrypted`; selective recovery `--path` |
+| **Снапшоты** | только остановленная песочница: `full`, `incremental`, `native` (btrfs/zfs), **`reflink`** (CoW-каталог, мгновенно на btrfs/xfs), `encrypted`; selective recovery `--path` |
 | **`.box`** | plain `SBXBOX0` или encrypted `SBXENC1`; manifest + config + upper/container + snapshots; импорт с `--name` |
 | **Архивы** | `tar`, `tar.gz`, `tar.xz`, `7z`; шифрование только для `.box` |
 | **Secure erase** | `erase --snapshots --logs --passes N`; best effort |
@@ -438,7 +446,7 @@ BoxConfig
 ├─ spoofing { enabled, seed, random, hardwarePreset?, browser{...}, cpu{...rdtsc},
 │             memory, dmi, disks, gpu, network, monitors, input, audio, usb, pci, os{...}, sensors, tcp{...}, antiVm{...} }
 ├─ isolation { backend: namespace|microvm, microvm { vcpus, memoryMb, diskMb, kernel? } }
-├─ limits, privileged, user { enabled, name, home? }, encryption { ... }
+├─ limits, privileged { enabled, uid?, gid?, packageInstall }, user { enabled, name, home? }, encryption { ... }
 └─ triggers, programs, audit, trace, env, ramDisk, storagePath?
 ```
 
@@ -476,7 +484,7 @@ BoxConfig
 ## Ограничения
 
 - **Namespace** использует общее ядро хоста; kernel-level граница — только MicroVM.
-- **MicroVM** headless: нет Wayland/X11/GPU/D-Bus/audio; encryption/rootProtection и changes/commit/снапшоты для `root.img` не поддерживаются; `staticIp` только `10.0.2.15/24`; порты `<1024` требуют privhelper; RAM 2048 MB упирается в initrd-баг QEMU/ядра (используйте `512–1792` MB).
+- **MicroVM** headless: нет Wayland/X11/GPU/D-Bus/audio; `rootProtection` не поддерживается; `staticIp` только `10.0.2.15/24`; порты `<1024` требуют privhelper; RAM 2048 MB упирается в initrd-баг QEMU/ядра (используйте `512–1792` MB). LUKS/changes/commit/снапшоты требуют opt-in layered-режима образа; file-level `changes` недоступны для LUKS-образов.
 - **Спуфинг:** статические бинарники обходят LD_PRELOAD shim (fake-монтирования работают); CPUID в namespace — только Intel; RDTSC — динамические бинарники; точный TCP-стек, UPower/UDisks2/audio/X RandR и нативные GPU/WebGL-строки не реализованы; Windows-пресет — косметика OS-слоя, не Windows.
 - **TLS/UA/JS:** реальный ECH/pinning/mTLS — через `bypass`/`fail-open`; ECH GREASE Chromium игнорируется; JS-патч только для Chromium/Helium/Firefox (Firefox XPI/policy генерируются, runtime не проверялся на машине с Firefox).
 - **slirp4netns:** IPv4-only, фиксированный IP `10.0.2.100/24`, без `staticIp`/IPv6. **Transparent proxy + TCP hostfwd:** ответы host→box могут перехватываться; используйте `proxyMode=env`/`off`.
@@ -484,6 +492,8 @@ BoxConfig
 - **Confidential Box:** `PR_SET_DUMPABLE=0` только для динамических бинарников; host-процесс того же UID видит `/proc` и может слать сигналы; в microVM не защищает от host-процессов.
 - **Шифрование:** пароль контейнера не хранится; после рестарта демона ключ нужно ввести снова. **Root protection** требует fuse3/libcrypto/gcc; при аварийном завершении незафиксированные изменения теряются.
 - **Пользователь:** отдельный host UID требует `/etc/subuid`/`/etc/subgid` + `newuidmap/newgidmap` + `setfacl`; иначе fallback на host UID; в microVM пользователь создаётся внутри гостя.
+- **Package install (namespace):** только `filesystem.mode=overlay` и namespace backend; работает как root-консоль, так и с `User isolation` (консоль от uid 1000, `sudo`/`su` переключают root ↔ user внутри userns без пароля; нужны `/etc/subuid`/`/etc/subgid`, `newuidmap`/`newgidmap`, `setfacl`); изменения пакетов лежат в upper-overlay и видны в `changes`/`commit` (commit в системные пути меняет host); `sudo`/`su` в этом режиме — шимы, host root не выдаётся; `/etc/pacman.conf` патчится bind-монтированием.
+- **Strict seccomp / `--disable-userns`:** блокирует `mount`/`umount2`/`pivot_root` и вложенные userns; приложения с вложенным bwrap (GTK/glycin SVG, Firefox/Tor Browser) в этом режиме не запустятся — используйте compat seccomp (`deny`) с userns.
 - **Secure erase** — best effort (CoW/SSD); **native snapshots** требуют btrfs/zfs и прав; **порты `<1024` / privileged mode** требуют setuid `sandbox-privhelper`, veth — `sandbox-nethelper`.
 
 ---

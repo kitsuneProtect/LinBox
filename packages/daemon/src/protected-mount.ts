@@ -5,6 +5,7 @@ import path from "node:path";
 import type { BoxConfig } from "@sandbox/shared";
 import { usesProtectedContainer } from "@sandbox/shared";
 import { boxPaths } from "./paths";
+import { effectiveOverlaySpecs, resolveBoxUser } from "./user";
 
 interface ProtectedMount {
   name: string;
@@ -111,6 +112,37 @@ export async function startProtectedMount(name: string, config: BoxConfig, key?:
   const log = path.join(p.root, "protected-mount.log");
   const logFd = openSync(log, "a");
   const dataPath = path.join(p.root, "container", "data.enc");
+  const altArgs: string[] = [];
+  const boxUser = resolveBoxUser(config);
+  if (boxUser.subuid && boxUser.subuidStart && boxUser.subgidStart) {
+    // Derive the upper-dir index exactly like buildBwrapArgs: iterate the
+    // overlay specs, skipping non-clean specs whose host source does not
+    // exist (no index bump), counting clean specs unconditionally.
+    let cleanIndex = -1;
+    let index = 0;
+    const fsMode = config.filesystem.mode;
+    for (const spec of effectiveOverlaySpecs(config)) {
+      if (spec.clean) {
+        if (cleanIndex < 0 && (spec.path === "/home" || spec.path.startsWith("/home/"))) {
+          cleanIndex = index;
+        }
+        index++;
+        continue;
+      }
+      if (!existsSync(spec.source)) continue;
+      if (fsMode === "overlay" || fsMode === "ephemeral") index++;
+    }
+    if (cleanIndex >= 0) {
+      altArgs.push(
+        "--alt-prefix",
+        `/upper/${cleanIndex}`,
+        "--alt-uid",
+        String(boxUser.subuidStart),
+        "--alt-gid",
+        String(boxUser.subgidStart),
+      );
+    }
+  }
   let child: ChildProcess;
   try {
     child = spawn(
@@ -124,6 +156,7 @@ export async function startProtectedMount(name: string, config: BoxConfig, key?:
         String(typeof process.getuid === "function" ? process.getuid() : 0),
         "--gid",
         String(typeof process.getgid === "function" ? process.getgid() : 0),
+        ...altArgs,
         "--data",
         dataPath,
       ],

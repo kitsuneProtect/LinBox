@@ -17,6 +17,7 @@ import {
   readdirSync,
   unlinkSync,
   chmodSync,
+  rmSync,
 } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -31,14 +32,17 @@ import type {
 } from "@sandbox/shared";
 import { DEFAULT_SECRET_MASK_PATHS, usesProtectedContainer } from "@sandbox/shared";
 import { boxPaths, dataDir } from "./paths";
-import { ensureAuditLib } from "./auditlib";
 import { readConfig, readRuntime, updateBox, writeRuntime, RpcError } from "./store";
+import { ensureAuditLib } from "./auditlib";
 import {
+  PACKAGE_INSTALL_OVERLAY_PATHS,
   applyUpperAcl,
   effectiveOverlayPaths,
   effectiveOverlaySpecs,
+  packageInstallEnabled,
   repairUpperPermissions,
   resolveBoxUser,
+  resolvePackageAccount,
 } from "./user";
 import { buildSeccompFilter } from "./seccomp";
 import { joinCgroup, joinCgroupTree, killCgroup, removeCgroup, setupCgroup } from "./cgroup";
@@ -144,8 +148,24 @@ function userName(): string {
   }
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+/** Shell-style exit code for a signal death: 128 + signal number. */
+function signalNumber(signal: NodeJS.Signals): number {
+  const m = /^SIG([A-Z0-9]+)$/.exec(signal);
+  if (m) {
+    const names: Record<string, number> = {
+      HUP: 1, INT: 2, QUIT: 3, ILL: 4, TRAP: 5, ABRT: 6, BUS: 7, FPE: 8,
+      KILL: 9, USR1: 10, SEGV: 11, USR2: 12, PIPE: 13, ALRM: 14, TERM: 15,
+      STKFLT: 16, CHLD: 17, CONT: 18, STOP: 19, TSTP: 20, TTIN: 21, TTOU: 22,
+      URG: 23, XCPU: 24, XFSZ: 25, VTALRM: 26, PROF: 27, WINCH: 28, IO: 29,
+      PWR: 30, SYS: 31,
+    };
+    const n = names[m[1]];
+    if (n) return n;
+  }
+  return 15;
+}
+
+function shellQuote(value: string): string {  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function overlayIndexDirs(name: string, config: BoxConfig, index: number) {
@@ -155,6 +175,83 @@ function overlayIndexDirs(name: string, config: BoxConfig, index: number) {
   ensureDir(upper);
   ensureDir(work);
   return { upper, work };
+}
+
+/**
+ * Ephemeral filesystems must discard previous changes on every start.
+ * A plain tmpfs `--tmp-overlay` upper is root-owned, so a mapped sandbox
+ * user could not create files; user-mode boxes use a real per-start
+ * overlay upper wiped here instead.
+ */
+function resetEphemeralOverlay(dirs: { upper: string; work: string }): void {
+  try {
+    rmSync(dirs.upper, { recursive: true, force: true });
+    rmSync(dirs.work, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
+  ensureDir(dirs.upper);
+  ensureDir(dirs.work);
+}
+
+/**
+ * Create a writable directory skeleton in the overlay upper dir. Lower host
+ * system dirs are owned by the unmapped host root, so inside the user
+ * namespace (uid 0 mapped to the host user) they are not writable without
+ * CAP_DAC_OVERRIDE; mirroring directory entries in the upper dir (owned by
+ * the mapped root) makes package managers able to write into them.
+ */
+function ensurePackageOverlaySkeleton(lower: string, upper: string): void {
+  ensureDir(upper);
+  const walk = (rel: string) => {
+    let entries;
+    try {
+      entries = readdirSync(rel ? path.join(lower, rel) : lower, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const childRel = rel ? path.join(rel, entry.name) : entry.name;
+      const dest = path.join(upper, childRel);
+      try {
+        if (!existsSync(dest)) mkdirSync(dest, { mode: 0o755 });
+      } catch {
+        /* ignore permission/race errors */
+      }
+      walk(childRel);
+    }
+  };
+  walk("");
+}
+
+function writePackagePacmanConf(pRoot: string, etcUpper: string): string | null {
+  const upperConf = path.join(etcUpper, "pacman.conf");
+  let text: string;
+  try {
+    text = existsSync(upperConf) ? readFileSync(upperConf, "utf8") : readFileSync("/etc/pacman.conf", "utf8");
+  } catch {
+    return null;
+  }
+  text = text.replace(/^(\s*)DownloadUser\s*=.*$/gm, "$1#DownloadUser disabled in sandbox package mode");
+  const required = ["DisableSandboxFilesystem", "DisableSandboxSyscalls", "DisableSandboxNetwork"];
+  const firstOtherSection = text.search(/^\[(?!options\])/m);
+  const optionsPart = firstOtherSection >= 0 ? text.slice(0, firstOtherSection) : text;
+  const missing = required.filter((opt) => !new RegExp(`^\\s*${opt}\\b`, "m").test(optionsPart));
+  if (missing.length > 0) {
+    const header = /^\[options\][ \t]*$/m.exec(text);
+    const block = missing.join("\n") + "\n";
+    if (header && header.index !== undefined) {
+      const lineEnd = text.indexOf("\n", header.index);
+      const insertAt = lineEnd >= 0 ? lineEnd + 1 : text.length;
+      text = text.slice(0, insertAt) + block + text.slice(insertAt);
+    } else {
+      text = `[options]\n${block}` + text;
+    }
+  }
+  const out = path.join(pRoot, "package-pacman.conf");
+  writeFileSync(out, text, { mode: 0o644 });
+  return out;
 }
 
 interface GuiHostInfo {
@@ -262,6 +359,57 @@ export function ensureLauncherBin(): string | null {
 export function ensureConfidentialInitBin(): string | null {
   const src = fileURLToPath(new URL("../native/sandbox-init.c", import.meta.url));
   const bin = fileURLToPath(new URL("../bin/sandbox-init", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+export function ensurePackageSudoBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-pkg-sudo.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-pkg-sudo", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+export function ensurePackageSuBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-pkg-su.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-pkg-su", import.meta.url));
+  try {
+    if (!existsSync(src)) return null;
+    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+      mkdirSync(path.dirname(bin), { recursive: true });
+      const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
+      if (res.status !== 0 || !existsSync(bin)) return null;
+      chmodSync(bin, 0o755);
+    }
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
+export function ensurePackageBwrapBin(): string | null {
+  const src = fileURLToPath(new URL("../native/sandbox-pkg-bwrap.c", import.meta.url));
+  const bin = fileURLToPath(new URL("../bin/sandbox-pkg-bwrap", import.meta.url));
   try {
     if (!existsSync(src)) return null;
     if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
@@ -525,6 +673,7 @@ function launcherArgs(config: BoxConfig): string[] {
   }
   if (config.security.dropCaps) out.push("--drop-caps");
   if (config.security.landlock.enabled) out.push("--landlock", "/tmp/.sandbox-landlock.conf");
+  if (packageInstallEnabled(config) && user.subuid) out.push("--pkg-sudo");
   if (user.enabled && user.subuid) {
     out.push("--uid", String(user.insideUid), "--gid", String(user.insideGid));
     const gui = getGuiHostInfo();
@@ -876,6 +1025,13 @@ function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), proxyEnv
     }
   }
   Object.assign(env, browserTlsEnv(config));
+  if (packageInstallEnabled(config)) {
+    const account = resolvePackageAccount(config);
+    env.SANDBOX_PKG_USER = account.name;
+    env.SANDBOX_PKG_HOME = account.home;
+    env.SANDBOX_PKG_UID = String(account.uid);
+    env.SANDBOX_PKG_GID = String(account.gid);
+  }
   Object.assign(env, config.env);
   const proxyMode = config.network.proxyMode;
   const proxyUrl =
@@ -1283,20 +1439,25 @@ function ensurePasswdFiles(name: string, config: BoxConfig): { passwd: string; g
   ensureDir(p.root);
   const info = safeUserInfo();
   const user = resolveBoxUser(config);
+  const pkgAccount = packageInstallEnabled(config) ? resolvePackageAccount(config) : null;
   const passwdFile = path.join(p.root, "passwd");
   const groupFile = path.join(p.root, "group");
   const passwdLines: string[] = [];
   const groupLines: string[] = [];
-  if (user.enabled) {
-    if (user.insideUid === 0) {
-      passwdLines.push(`root:x:0:0:root:${user.home}:/bin/sh`);
+  if (user.enabled || pkgAccount) {
+    const acctName = user.enabled ? user.name : pkgAccount!.name;
+    const acctHome = user.enabled ? user.home : pkgAccount!.home;
+    const acctUid = user.enabled ? user.insideUid : pkgAccount!.uid;
+    const acctGid = user.enabled ? user.insideGid : pkgAccount!.gid;
+    if (acctUid === 0) {
+      passwdLines.push(`root:x:0:0:root:${acctHome}:/bin/sh`);
     } else {
       passwdLines.push("root:x:0:0:root:/root:/bin/sh");
-      passwdLines.push(`${user.name}:x:${user.insideUid}:${user.insideGid}:${user.name}:${user.home}:/bin/sh`);
+      passwdLines.push(`${acctName}:x:${acctUid}:${acctGid}:${acctName}:${acctHome}:/bin/sh`);
     }
     passwdLines.push("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin");
     groupLines.push("root:x:0:");
-    if (user.insideGid !== 0) groupLines.push(`${user.name}:x:${user.insideGid}:`);
+    if (acctGid !== 0) groupLines.push(`${acctName}:x:${acctGid}:`);
     groupLines.push("nogroup:x:65534:");
   } else {
     if (info.uid === 0) {
@@ -1379,7 +1540,7 @@ function applyPrivacyMounts(args: string[], name: string, config: BoxConfig): vo
       /* ignore */
     }
   }
-  if (fp.passwd || user.enabled) {
+  if (fp.passwd || user.enabled || packageInstallEnabled(config)) {
     const { passwd, group } = ensurePasswdFiles(name, config);
     args.push("--ro-bind", passwd, "/etc/passwd", "--ro-bind", group, "/etc/group");
     if (existsSync("/etc/shadow")) args.push("--ro-bind", getEmpty(), "/etc/shadow");
@@ -1473,7 +1634,10 @@ function buildBwrapArgs(
   const netMode = config.network.mode;
   const user = resolveBoxUser(config);
   const userMode = user.enabled;
-  const outerUserns = userMode && user.subuid;
+  const pkgInstall = packageInstallEnabled(config);
+  const outerUserns = user.subuid && (userMode || pkgInstall);
+  let managedResolv: string | null = null;
+  let pkgEtcUpper: string | null = null;
 
   const args: string[] = [];
   if (outerUserns) {
@@ -1489,6 +1653,8 @@ function buildBwrapArgs(
     // bwrap runs as uid 0 in the pre-mapped user namespace; the launcher drops to the sandbox user.
   } else if (userMode) {
     args.push("--uid", String(user.insideUid), "--gid", String(user.insideGid));
+  } else if (pkgInstall) {
+    args.push("--uid", "0", "--gid", "0");
   } else {
     if (config.privileged?.uid !== undefined) args.push("--uid", String(config.privileged.uid));
     if (config.privileged?.gid !== undefined) args.push("--gid", String(config.privileged.gid));
@@ -1513,6 +1679,7 @@ function buildBwrapArgs(
   if (netMode === "managed") {
     const resolv = path.join(p.root, "resolv.conf");
     writeFileSync(resolv, resolvConfContent());
+    managedResolv = resolv;
     args.push("--ro-bind", resolv, "/etc/resolv.conf");
     // Prevent glibc's systemd-resolved NSS module from bypassing the box DNS policy.
     if (existsSync("/run/systemd/resolve")) args.push("--tmpfs", "/run/systemd/resolve");
@@ -1626,7 +1793,10 @@ function buildBwrapArgs(
           applyUpperAcl(dirs.upper, config);
           args.push("--overlay-src", homeLower, "--overlay", dirs.upper, dirs.work, spec.path);
         } else if (fs.mode === "ephemeral") {
-          args.push("--tmp-overlay", spec.path);
+          const dirs = overlayIndexDirs(name, config, index);
+          resetEphemeralOverlay(dirs);
+          applyUpperAcl(dirs.upper, config);
+          args.push("--overlay-src", homeLower, "--overlay", dirs.upper, dirs.work, spec.path);
         } else {
           args.push("--ro-bind", homeLower, spec.path);
         }
@@ -1636,26 +1806,63 @@ function buildBwrapArgs(
       if (!existsSync(spec.source)) continue;
       if (fs.mode === "overlay" || fs.mode === "ephemeral") {
         if (fs.mode === "ephemeral") {
-          args.push("--overlay-src", spec.source, "--tmp-overlay", spec.path);
+          const dirs = overlayIndexDirs(name, config, index);
+          resetEphemeralOverlay(dirs);
+          applyUpperAcl(dirs.upper, config);
+          args.push("--overlay-src", spec.source, "--overlay", dirs.upper, dirs.work, spec.path);
         } else {
           const dirs = overlayIndexDirs(name, config, index);
-          applyUpperAcl(dirs.upper, config);
+          const isPkgPath = pkgInstall && (PACKAGE_INSTALL_OVERLAY_PATHS as readonly string[]).includes(spec.path);
+          if (isPkgPath) {
+            ensurePackageOverlaySkeleton(spec.source, dirs.upper);
+            if (spec.path === "/etc") pkgEtcUpper = dirs.upper;
+          } else {
+            applyUpperAcl(dirs.upper, config);
+          }
           args.push("--overlay-src", spec.source, "--overlay", dirs.upper, dirs.work, spec.path);
         }
         index++;
       }
     }
   } else {
-    const overlayPaths = fs.overlayPaths.length > 0 ? fs.overlayPaths : [homePath()];
+    const overlaySpecs = effectiveOverlaySpecs(config);
+    const homeLower = path.join(p.root, "home-lower");
+    const isHomePath = (p: string) => p === "/home" || p.startsWith("/home/");
+    const needsHomeTmpfs = pkgInstall && overlaySpecs.some((spec) => spec.clean && isHomePath(spec.path));
+    if (needsHomeTmpfs) {
+      ensureDir(homeLower);
+      args.push("--tmpfs", "/home");
+      overlaySpecs.forEach((spec) => {
+        if (spec.clean || isHomePath(spec.path)) args.push("--dir", spec.path);
+      });
+    }
     if (fs.mode === "overlay" || fs.mode === "ephemeral") {
       let index = 0;
-      for (const overlayPath of overlayPaths) {
+      for (const spec of overlaySpecs) {
+        if (spec.clean) {
+          if (fs.mode === "overlay") {
+            const dirs = overlayIndexDirs(name, config, index);
+            applyUpperAcl(dirs.upper, config);
+            args.push("--overlay-src", homeLower, "--overlay", dirs.upper, dirs.work, spec.path);
+          } else if (fs.mode === "ephemeral") {
+            args.push("--overlay-src", homeLower, "--tmp-overlay", spec.path);
+          } else {
+            args.push("--ro-bind", homeLower, spec.path);
+          }
+          index++;
+          continue;
+        }
+        const overlayPath = spec.path;
         if (!existsSync(overlayPath)) continue;
         if (fs.mode === "ephemeral") {
-          args.push("--overlay-src", overlayPath, "--tmp-overlay", overlayPath);
+          args.push("--overlay-src", spec.source, "--tmp-overlay", overlayPath);
         } else {
           const dirs = overlayIndexDirs(name, config, index);
-          args.push("--overlay-src", overlayPath, "--overlay", dirs.upper, dirs.work, overlayPath);
+          if (pkgInstall && (PACKAGE_INSTALL_OVERLAY_PATHS as readonly string[]).includes(overlayPath)) {
+            ensurePackageOverlaySkeleton(overlayPath, dirs.upper);
+            if (overlayPath === "/etc") pkgEtcUpper = dirs.upper;
+          }
+          args.push("--overlay-src", spec.source, "--overlay", dirs.upper, dirs.work, overlayPath);
         }
         index++;
       }
@@ -1703,6 +1910,33 @@ function buildBwrapArgs(
       const src = target.includes("firefox") ? tlsPlan.firefoxPolicyPath : tlsPlan.chromiumPolicyPath;
       if (existsSync(src) && existsSync(target)) args.push("--ro-bind", src, target);
     }
+  }
+
+  if (pkgInstall) {
+    if (pkgEtcUpper) {
+      const conf = writePackagePacmanConf(p.root, pkgEtcUpper);
+      if (conf) args.push("--ro-bind", conf, "/etc/pacman.conf");
+    }
+    if (existsSync("/usr/bin/sudo")) {
+      const shim = ensurePackageSudoBin();
+      if (!shim) throw new RpcError("PACKAGE_SUDO_FAILED", "Failed to build sandbox-pkg-sudo helper (gcc is required)");
+      args.push("--ro-bind", shim, "/usr/bin/sudo");
+    }
+    if (existsSync("/usr/bin/su")) {
+      const suShim = ensurePackageSuBin();
+      if (!suShim) throw new RpcError("PACKAGE_SU_FAILED", "Failed to build sandbox-pkg-su helper (gcc is required)");
+      args.push("--ro-bind", suShim, "/usr/bin/su");
+    }
+    if (user.enabled && user.subuid && existsSync("/usr/bin/bwrap")) {
+      const bwrapShim = ensurePackageBwrapBin();
+      if (!bwrapShim) {
+        throw new RpcError("PACKAGE_BWRAP_FAILED", "Failed to build sandbox-pkg-bwrap helper (gcc is required)");
+      }
+      args.push("--ro-bind", "/usr/bin/bwrap", "/tmp/.sandbox-bwrap-real");
+      args.push("--ro-bind", bwrapShim, "/usr/bin/bwrap");
+    }
+    // /etc is overlaid in package-install mode; re-apply the managed DNS config on top.
+    if (managedResolv) args.push("--ro-bind", managedResolv, "/etc/resolv.conf");
   }
 
   // Hide Sandbox's own state from the sandboxed process.
@@ -1818,7 +2052,17 @@ function buildBwrapArgs(
 }
 
 function userMapUnshareArgs(user: ReturnType<typeof resolveBoxUser>): string[] {
-  if (!user.enabled || !user.subuid || !user.subuidStart || !user.subgidStart) return [];
+  if (!user.subuid || !user.subuidStart || !user.subgidStart || user.insideUid <= 0 || user.insideGid <= 0) return [];
+  if (!unshareMapUsersColonForm()) {
+    // util-linux < 2.39 expects the deprecated comma form (outer first).
+    return [
+      "--user",
+      `--map-users=${user.daemonUid},0,1`,
+      `--map-users=${user.subuidStart},${user.insideUid},1`,
+      `--map-groups=${user.daemonGid},0,1`,
+      `--map-groups=${user.subgidStart},${user.insideGid},1`,
+    ];
+  }
   return [
     "--user",
     `--map-users=0:${user.daemonUid}:1`,
@@ -1828,9 +2072,45 @@ function userMapUnshareArgs(user: ReturnType<typeof resolveBoxUser>): string[] {
   ];
 }
 
+let cachedMapUsersColon: boolean | undefined;
+
+/**
+ * The inneruid:outeruid:count colon form of --map-users is only accepted by
+ * util-linux >= 2.39; older releases parse the comma form and fail on colons.
+ */
+function unshareMapUsersColonForm(): boolean {
+  if (cachedMapUsersColon !== undefined) return cachedMapUsersColon;
+  try {
+    const res = spawnSync(findUnshare(), ["--version"], { encoding: "utf8", timeout: 5000 });
+    const m = /util-linux\s+(\d+)\.(\d+)/i.exec(`${res.stdout ?? ""} ${res.stderr ?? ""}`);
+    if (m) {
+      const major = Number(m[1]);
+      const minor = Number(m[2]);
+      cachedMapUsersColon = major > 2 || (major === 2 && minor >= 39);
+      return cachedMapUsersColon;
+    }
+  } catch {
+    /* ignore */
+  }
+  // Unparseable version: assume a modern release (colon form).
+  cachedMapUsersColon = true;
+  return cachedMapUsersColon;
+}
+
+/** Verify a pid read from the agent pid file is actually this box's bwrap
+ * supervisor, not a recycled pid (the agent writes the file before waiting). */
+function pidIsBoxSupervisor(pid: number): boolean {
+  try {
+    const comm = readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+    return comm === "bwrap" || comm === "sandbox-init";
+  } catch {
+    return false;
+  }
+}
+
 function bwrapCommand(config: BoxConfig, bwrapArgs: string[]): { bin: string; args: string[] } {
   const user = resolveBoxUser(config);
-  if (!user.enabled || !user.subuid) {
+  if (!user.subuid || !user.subuidStart || !user.subgidStart || user.insideUid <= 0) {
     return { bin: "bwrap", args: bwrapArgs };
   }
   return {
@@ -2039,7 +2319,7 @@ async function prepareManagedNetwork(
   const agentScript = fileURLToPath(new URL("./netns-agent.ts", import.meta.url));
   const agentCommand = [process.execPath, "run", agentScript, "--config", paths.netnsJson];
   const managedUser = resolveBoxUser(config);
-  const managedOuter = Boolean(managedUser.enabled && managedUser.subuid);
+  const managedOuter = Boolean(managedUser.subuid && (managedUser.enabled || packageInstallEnabled(config)));
   const bwrapSpec = managedOuter ? { bin: "bwrap", args: bwrapArgs } : bwrapCommand(config, bwrapArgs);
   const agentConfig = {
     bwrapBin: bwrapSpec.bin,
@@ -2117,9 +2397,19 @@ async function prepareManagedNetwork(
     const bin = findPasta();
     if (!bin) throw new RpcError("NETWORK_BACKEND_MISSING", "Managed network mode requires pasta (install the passt package)");
     const pastaArgs = buildPastaArgs(backendNetwork, identity, agentCommand, { ipv6: ipv6Enabled });
-    pasta = managedOuter
-      ? { bin: findUnshare(), args: [...userMapUnshareArgs(managedUser), "--", bin, ...pastaArgs] }
-      : { bin, args: pastaArgs };
+    if (managedOuter) {
+      // Pasta normally creates its own nested user namespace with only uid 0
+      // mapped; keep the pre-mapped outer namespace (root + sandbox user) so
+      // the agent can spawn bwrap with both UIDs mapped.
+      const sep = pastaArgs.lastIndexOf("--");
+      const pastaWithUserns =
+        sep >= 0
+          ? [...pastaArgs.slice(0, sep), "--userns", "/proc/self/ns/user", "--netns-only", ...pastaArgs.slice(sep)]
+          : [...pastaArgs, "--userns", "/proc/self/ns/user", "--netns-only"];
+      pasta = { bin: findUnshare(), args: [...userMapUnshareArgs(managedUser), "--", bin, ...pastaWithUserns] };
+    } else {
+      pasta = { bin, args: pastaArgs };
+    }
     spawnCommand = agentCommand;
   } else if (backend === "slirp4netns") {
     const bin = findSlirp4netns();
@@ -2358,8 +2648,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
   let ready = false;
   let finalized = false;
   let bwrapPid: number | undefined;
-  const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
-    if (finalized) return;
+  const finalize = (code: number | null, signal: NodeJS.Signals | null) => {    if (finalized) return;
     finalized = true;
     children.delete(name);
     const prev = readRuntime(name);
@@ -2394,7 +2683,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
         netBackend: undefined,
         netProxyUrl: undefined,
         exitedAt: prev.exitedAt ?? new Date().toISOString(),
-        exitCode: prev.exitCode ?? code ?? (signal ? 128 : null),
+        exitCode: prev.exitCode ?? code ?? (signal ? 128 + signalNumber(signal) : null),
         cgroup: undefined,
       });
       repairUpperPermissions(config);
@@ -2424,7 +2713,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
   while (Date.now() < deadline) {
     if (existsSync(prep.pidFile)) {
       const n = Number(readFileSync(prep.pidFile, "utf8").trim());
-      if (Number.isFinite(n) && n > 0) {
+      if (Number.isFinite(n) && n > 0 && pidIsBoxSupervisor(n)) {
         bwrapPid = n;
         break;
       }
@@ -2500,6 +2789,20 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
   } catch (error) {
     throw new RpcError("INVALID_ARGUMENT", error instanceof Error ? error.message : String(error));
   }
+  if (packageInstallEnabled(config)) {
+    if (isMicroVmConfig(config)) {
+      throw new RpcError("INVALID_ARGUMENT", "Package install mode is supported only with isolation.backend=namespace");
+    }
+    if (config.filesystem.mode !== "overlay") {
+      throw new RpcError("INVALID_ARGUMENT", "Package install mode requires filesystem.mode=overlay");
+    }
+    if (config.user?.enabled && !resolveBoxUser(config).subuid) {
+      throw new RpcError(
+        "INVALID_ARGUMENT",
+        "Package install with user isolation requires /etc/subuid, /etc/subgid, newuidmap/newgidmap and setfacl",
+      );
+    }
+  }
   const current = readRuntime(name);
   if (current.status === "running" && current.pid) {
     throw new RpcError("ALREADY_RUNNING", `Box "${name}" is already running (pid ${current.pid})`);
@@ -2523,6 +2826,7 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
         ioDir: prep.ioDir,
         guestSetup: prep.guestSetup,
         proxyUrl: prep.proxyUrl,
+        password,
         onExit: () => stopHostTlsHelper(name, config),
       });
     } catch (error) {
@@ -2781,7 +3085,9 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     netBackend: undefined,
     netProxyUrl: undefined,
     exitedAt: new Date().toISOString(),
-    exitCode: null,
+    // Preserve an exit code already recorded by the finalize path (e.g. the
+    // command exited just before stop) instead of blanking it.
+    exitCode: next.exitCode ?? null,
     cgroup: undefined,
   });
   stopHostTlsHelper(name, config);

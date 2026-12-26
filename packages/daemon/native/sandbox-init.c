@@ -33,12 +33,27 @@ int main(int argc, char **argv) {
   prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
   signal(SIGPIPE, SIG_IGN);
 
+  /* Block termination signals across fork() so a signal arriving before the
+   * handlers are installed (or before g_child is set) cannot kill the
+   * supervisor and orphan the child. */
+  sigset_t block, oldmask;
+  sigemptyset(&block);
+  sigaddset(&block, SIGTERM);
+  sigaddset(&block, SIGINT);
+  sigaddset(&block, SIGHUP);
+  if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) {
+    sigemptyset(&oldmask);
+  }
+
   pid_t pid = fork();
   if (pid < 0) {
     fprintf(stderr, "sandbox-init: fork: %s\n", strerror(errno));
     return 126;
   }
   if (pid == 0) {
+    /* Child inherits the blocked mask; restore the default (unblocked) mask
+     * so the sandboxed command receives signals normally. */
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
     signal(SIGHUP, SIG_DFL);
@@ -54,6 +69,7 @@ int main(int argc, char **argv) {
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGINT, &sa, NULL);
   sigaction(SIGHUP, &sa, NULL);
+  sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
   int status = 0;
   for (;;) {

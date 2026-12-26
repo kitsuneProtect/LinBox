@@ -419,6 +419,38 @@ static void clear_caps_after_drop(void) {
   prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 }
 
+#ifndef PR_SET_KEEPCAPS
+#define PR_SET_KEEPCAPS 8
+#endif
+
+/* Keep CAP_SETGID/CAP_SETUID (in-box sudo/su shims) and CAP_NET_RAW
+ * (ping in userns-owned network namespaces) as ambient caps. */
+static void trim_bounding_for_sudo(void) {
+  prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+  for (int cap = 0; cap <= CAP_LAST_CAP; cap++) {
+    if (cap == 6 || cap == 7 || cap == 13) continue;
+    prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+  }
+}
+
+static int setup_sudo_caps(void) {
+  struct __user_cap_header_struct hdr;
+  struct __user_cap_data_struct data[2];
+  memset(&hdr, 0, sizeof(hdr));
+  memset(data, 0, sizeof(data));
+  hdr.version = _LINUX_CAPABILITY_VERSION_3;
+  hdr.pid = 0;
+  unsigned long long mask = (1ULL << 6) | (1ULL << 7) | (1ULL << 13);
+  data[0].effective = data[0].permitted = data[0].inheritable = (unsigned int)(mask & 0xffffffffULL);
+  data[1].effective = data[1].permitted = data[1].inheritable = (unsigned int)(mask >> 32);
+  if (syscall(SYS_capset, &hdr, data) != 0) return -1;
+  if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 6, 0, 0) != 0) return -1;
+  if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 7, 0, 0) != 0) return -1;
+  if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 13, 0, 0) != 0) return -1;
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+  return 0;
+}
+
 /* Best-effort capability drop for nsenter-spawned commands (not children of bwrap). */
 static void drop_caps(void) {
   clear_caps_after_drop();
@@ -477,6 +509,7 @@ int main(int argc, char **argv) {
   const char *landlock_conf = NULL;
   const char *seccomp_file = NULL;
   int drop_caps_flag = 0;
+  int pkg_sudo_flag = 0;
   long target_uid = -1;
   long target_gid = -1;
   const char *own_runtime = NULL;
@@ -493,6 +526,8 @@ int main(int argc, char **argv) {
       seccomp_file = argv[++i];
     } else if (!strcmp(argv[i], "--drop-caps")) {
       drop_caps_flag = 1;
+    } else if (!strcmp(argv[i], "--pkg-sudo")) {
+      pkg_sudo_flag = 1;
     } else if (!strcmp(argv[i], "--uid") && i + 1 < argc) {
       target_uid = atol(argv[++i]);
     } else if (!strcmp(argv[i], "--gid") && i + 1 < argc) {
@@ -531,20 +566,55 @@ int main(int argc, char **argv) {
   int dropping = target_uid >= 0 || target_gid >= 0;
   if (dropping) {
     if (geteuid() == 0) {
-      drop_bounding_and_ambient();
-      if (setgroups(0, NULL) != 0) {
-        fprintf(stderr, "sandbox-launcher: setgroups: %s\n", strerror(errno));
+      if (pkg_sudo_flag) {
+        trim_bounding_for_sudo();
+        if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) {
+          fprintf(stderr, "sandbox-launcher: prctl(KEEPCAPS): %s\n", strerror(errno));
+          return 126;
+        }
+        if (setgroups(0, NULL) != 0) {
+          /* Keeping root's supplementary groups through the uid drop would
+           * leak credentials (wheel/disk/video); refuse to continue. */
+          fprintf(stderr, "sandbox-launcher: setgroups: %s\n", strerror(errno));
+          return 126;
+        }
+        if (target_gid >= 0 && setgid((gid_t)target_gid) != 0) {
+          fprintf(stderr, "sandbox-launcher: setgid(%ld): %s\n", target_gid, strerror(errno));
+          return 126;
+        }
+        if (target_uid >= 0 && setuid((uid_t)target_uid) != 0) {
+          fprintf(stderr, "sandbox-launcher: setuid(%ld): %s\n", target_uid, strerror(errno));
+          return 126;
+        }
+        if (setup_sudo_caps() != 0) {
+          fprintf(stderr, "sandbox-launcher: sudo caps: %s\n", strerror(errno));
+          return 126;
+        }
+      } else {
+        drop_bounding_and_ambient();
+        if (setgroups(0, NULL) != 0) {
+          fprintf(stderr, "sandbox-launcher: setgroups: %s\n", strerror(errno));
+          return 126;
+        }
+        if (target_gid >= 0 && setgid((gid_t)target_gid) != 0) {
+          fprintf(stderr, "sandbox-launcher: setgid(%ld): %s\n", target_gid, strerror(errno));
+          return 126;
+        }
+        if (target_uid >= 0 && setuid((uid_t)target_uid) != 0) {
+          fprintf(stderr, "sandbox-launcher: setuid(%ld): %s\n", target_uid, strerror(errno));
+          return 126;
+        }
+        clear_caps_after_drop();
       }
-      if (target_gid >= 0 && setgid((gid_t)target_gid) != 0) {
-        fprintf(stderr, "sandbox-launcher: setgid(%ld): %s\n", target_gid, strerror(errno));
-        return 126;
-      }
-      if (target_uid >= 0 && setuid((uid_t)target_uid) != 0) {
-        fprintf(stderr, "sandbox-launcher: setuid(%ld): %s\n", target_uid, strerror(errno));
-        return 126;
-      }
+    } else {
+      clear_caps_after_drop();
     }
-    clear_caps_after_drop();
+  } else if (pkg_sudo_flag) {
+    trim_bounding_for_sudo();
+    if (setup_sudo_caps() != 0) {
+      fprintf(stderr, "sandbox-launcher: sudo caps: %s\n", strerror(errno));
+      return 126;
+    }
   } else if (drop_caps_flag) {
     drop_caps();
   }
