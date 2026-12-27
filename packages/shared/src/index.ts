@@ -1585,7 +1585,47 @@ export interface UserInput {
   home?: string | null;
 }
 
-export type IsolationBackend = "namespace" | "microvm";
+export type IsolationBackend = "namespace" | "microvm" | "wine";
+
+/**
+ * Wine (WinVM) runtime layer. Wine itself is NOT an isolation boundary — the box
+ * still runs on the namespace backend (bwrap + seccomp/Landlock/userns/network);
+ * these options only configure how Windows applications execute inside it:
+ * a per-box WINEPREFIX, the DOS drive view, and the reported Windows version.
+ */
+export interface WineConfig {
+  /** Windows version reported to applications (registry HKCU\Software\Wine "Version") */
+  windowsVersion: "win11" | "win10" | "win8" | "win7" | "winxp";
+  /** Prefix architecture: 64-bit (default) or 32-bit (WINEARCH at prefix init) */
+  arch: "win64" | "win32";
+  /** Hide the host filesystem from Windows apps: drop the Z: drive, keep only the prefix (W:) and explicit drives */
+  hideHostFs: boolean;
+  /** Explicit host paths exposed to Windows apps as DOS drive letters (letters are normalized, e.g. C=/path) */
+  drives: WineDriveConfig[];
+  /** Run Windows apps in a Wine virtual desktop ("WxH", e.g. 1280x800); empty = native windows */
+  virtualDesktop: string;
+  /** Opt-in esync eventfd synchronization (WINEESYNC=1) */
+  esync: boolean;
+  /** Opt-in fsync futex2 synchronization (WINEFSYNC=1) */
+  fsync: boolean;
+}
+
+export interface WineDriveConfig {
+  /** Single DOS drive letter A-Z */
+  letter: string;
+  /** Host path exposed inside the box (mounted read-only unless it is a box filesystem overlay) */
+  path: string;
+}
+
+export interface WineInput {
+  windowsVersion?: WineConfig["windowsVersion"];
+  arch?: WineConfig["arch"];
+  hideHostFs?: boolean;
+  drives?: Array<{ letter?: string; path?: string }>;
+  virtualDesktop?: string | null;
+  esync?: boolean;
+  fsync?: boolean;
+}
 
 export interface MicroVmConfig {
   /** Guest vCPUs (KVM) */
@@ -1617,14 +1657,16 @@ export interface MicroVmConfig {
 }
 
 export interface IsolationConfig {
-  /** How box commands are launched: namespaces (bwrap) or a KVM microVM with its own guest kernel */
+  /** How box commands are launched: namespaces (bwrap), a KVM microVM with its own guest kernel, or namespaces + Wine (WinVM) */
   backend: IsolationBackend;
   microvm: MicroVmConfig;
+  wine: WineConfig;
 }
 
 export interface IsolationInput {
   backend?: IsolationBackend;
   microvm?: Partial<MicroVmConfig>;
+  wine?: WineInput;
 }
 
 export interface MicroVmStatus {
@@ -1634,6 +1676,17 @@ export interface MicroVmStatus {
   kernel: string | null;
   modulesDir: string | null;
   agent: string | null;
+  message: string;
+}
+
+export interface WineStatus {
+  available: boolean;
+  wine: string | null;
+  version: string | null;
+  /** wine-mono installed on the host (needed for .NET applications) */
+  mono: boolean;
+  /** wine-gecko installed on the host (needed for embedded HTML) */
+  gecko: boolean;
   message: string;
 }
 
@@ -2227,6 +2280,41 @@ export function normalizeEncryptionConfig(input?: EncryptionInput | null): Encry
   };
 }
 
+export function normalizeWineConfig(input?: WineInput | null): WineConfig {
+  const raw = input ?? {};
+  const version: WineConfig["windowsVersion"] =
+    raw.windowsVersion === "win11" ||
+    raw.windowsVersion === "win10" ||
+    raw.windowsVersion === "win8" ||
+    raw.windowsVersion === "win7" ||
+    raw.windowsVersion === "winxp"
+      ? raw.windowsVersion
+      : "win10";
+  const arch: WineConfig["arch"] = raw.arch === "win32" ? "win32" : "win64";
+  const virtualDesktop =
+    typeof raw.virtualDesktop === "string" && /^\d{2,5}x\d{2,5}$/.test(raw.virtualDesktop.trim())
+      ? raw.virtualDesktop.trim()
+      : "";
+  const seen = new Set<string>();
+  const drives: WineDriveConfig[] = (Array.isArray(raw.drives) ? raw.drives : [])
+    .map((d) => ({ letter: String(d.letter ?? "").trim().toUpperCase().replace(/:$/, ""), path: String(d.path ?? "").trim() }))
+    .filter((d) => /^[A-Z]$/.test(d.letter) && d.path.startsWith("/") && !d.path.includes(".."))
+    .filter((d) => {
+      if (seen.has(d.letter)) return false;
+      seen.add(d.letter);
+      return true;
+    });
+  return {
+    windowsVersion: version,
+    arch,
+    hideHostFs: raw.hideHostFs !== false,
+    drives,
+    virtualDesktop,
+    esync: raw.esync === true,
+    fsync: raw.fsync === true,
+  };
+}
+
 export function normalizeIsolationConfig(input?: IsolationInput | null): IsolationConfig {
   const raw = input ?? {};
   const vm = (raw.microvm ?? {}) as Partial<MicroVmConfig>;
@@ -2235,7 +2323,7 @@ export function normalizeIsolationConfig(input?: IsolationInput | null): Isolati
     return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
   };
   return {
-    backend: raw.backend === "microvm" ? "microvm" : "namespace",
+    backend: raw.backend === "microvm" ? "microvm" : raw.backend === "wine" ? "wine" : "namespace",
     microvm: {
       vcpus: intInRange(vm.vcpus, 2, 1, 64),
       memoryMb: intInRange(vm.memoryMb, 1024, 128, 262144),
@@ -2246,6 +2334,7 @@ export function normalizeIsolationConfig(input?: IsolationInput | null): Isolati
       userns: vm.userns === true,
       vsock: vm.vsock === true,
     },
+    wine: normalizeWineConfig(raw.wine),
   };
 }
 
@@ -2918,6 +3007,61 @@ export const PRESETS: PresetDefinition[] = [
     },
   },
   {
+    name: "windows",
+    label: "Windows (Wine)",
+    description:
+      "Wine (WinVM) runtime: Windows apps in a per-box WINEPREFIX inside the namespace stack; prefix view limited to W: + explicit drives, compat seccomp, GUI + audio",
+    traits: {
+      securityHardened: false,
+      dataProtection: false,
+      compatibility: true,
+      virtualization: false,
+      encrypted: false,
+      confidential: false,
+    },
+    patch: {
+      filesystem: { mode: "overlay" },
+      isolation: {
+        backend: "wine",
+        wine: {
+          windowsVersion: "win10",
+          arch: "win64",
+          hideHostFs: true,
+          virtualDesktop: undefined,
+          esync: true,
+          fsync: true,
+        },
+      },
+      security: {
+        seccomp: true,
+        seccompMode: "deny",
+        disableUserns: false,
+        dropCaps: false,
+        confidential: false,
+        landlock: { enabled: false },
+      },
+      privacy: {
+        maskSecrets: false,
+        maskPaths: [],
+        antiFingerprint: false,
+        fingerprint: { machineId: false, passwd: false, mac: false, ip: false },
+      },
+      gui: {
+        enabled: true,
+        wayland: true,
+        x11: true,
+        audio: true,
+        gpu: true,
+        dbus: true,
+        dbusFilter: true,
+        nestedWayland: false,
+        clipboard: "host",
+        audioPolicy: "full",
+        protect: false,
+      },
+    },
+  },
+  {
     name: "vault",
     label: "Confidential Vault",
     description:
@@ -2971,6 +3115,8 @@ export const PRESET_ALIASES: Readonly<Record<string, string>> = {
   "compat-chromium": "compat",
   "compat-headless": "headless",
   "privacy-compat": "private-compat",
+  wine: "windows",
+  winvm: "windows",
 };
 
 export function resolvePresetName(name: string): string {

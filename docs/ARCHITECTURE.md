@@ -19,15 +19,16 @@ Linux-нативный менеджер изолированных песочн�
 │  store ── конфиги/рантайм     runtime ── bwrap/nsenter   │
 │  netns/dns ── сеть            desktop ── GUI-прокси      │
 │  spoofing/tls ── маскировка   microvm ── QEMU/KVM        │
-│  container/snapshots/crypto ── данные                    │
+│  container/snapshots/crypto ── данные     wine ── WinVM  │
 │  events/pty ── живой поток    triggers/programs/addons   │
-└───────────────┬──────────────────────────┬───────────────┘
-                ▼                          ▼
-   Namespace (bubblewrap)            MicroVM (QEMU/KVM)
-   общее ядро хоста                  своё гостевое ядро
+└───────────────┬──────────────┬───────────┬───────────────┘
+                ▼              ▼           ▼
+   Namespace (bubblewrap)  MicroVM (QEMU)  Wine (WinVM)
+   общее ядро хоста        своё ядро       Windows-слой
+                                           поверх namespace
 ```
 
-Выбор бэкенда — `isolation.backend`: `"namespace"` (по умолчанию) или `"microvm"`; один конфиг работает в обоих режимах.
+Выбор бэкенда — `isolation.backend`: `"namespace"` (по умолчанию), `"microvm"` или `"wine"`; один конфиг работает во всех режимах.
 
 Вход RPC считается недоверенным: имена валидируются, пути принимаются только из доверенного конфига, сокет лежит в `0700`-каталоге с правами `0600`.
 
@@ -190,6 +191,25 @@ QEMU (-M microvm < 2 GB RAM; ≥ 2 GB автоматически -M pc) + KVM
 - **Сеть**: `staticIp` — любой адрес `10.0.2.0/24` (кроме `.2`/`.3`), vm-init применяет его в госте, hostfwd таргетится туда; порты `<1024`/privileged — setuid `sandbox-privhelper` relay (PID'ы в runtime-состоянии для зачистки).
 - **Аудио (opt-in, `gui.audio`)**: per-box `pipewire-pulse` на хосте (TCP `127.0.0.1:<port>`); гость получает `PULSE_SERVER=tcp:10.0.2.2:<port>`, гостевой nftables — allow-правило; порт в `runtime.audioPort`, env — `microVmEnv`.
 - **Ограничения**: headless (Wayland/X11/GPU/D-Bus не пробрасываются; аудио — PulseAudio-over-TCP), контейнерное шифрование недоступно (эквивалент — layered+LUKS), file-level `changes` не работают на LUKS-образах; без layered `changes`/`commit` не покрывают `root.img`.
+
+---
+
+## Wine (WinVM)
+
+```
+namespace-стек (bwrap + seccomp + Landlock + userns + сеть + спуфинг)
+└─ Wine (WinVM): isolation.backend = "wine"
+   ├─ WINEPREFIX   $HOME/.wine — per-box, живёт в overlay/контейнере
+   ├─ wineserver   свой экземпляр в боксе (PID-namespace)
+   ├─ drives       read-only binds + dosdevices-симлинки; hideHostFs → без Z:
+   ├─ реестр       HKCU\Software\Wine → Version; Explorer\Desktops → virtual desktop
+   └─ env          WINEPREFIX, WINEESYNC/WINEFSYNC, WINEDLLOVERRIDES
+```
+
+- **Не граница изоляции**: граница — namespace-стек (bwrap/seccomp/Landlock/cgroup); wine.ts только добавляет слой запуска Windows-приложений (`wineWrapCommand` оборачивает команду: prefix init → registry → drives → `wine <cmd>`/`msiexec`).
+- **Prefix на overlay** (`$HOME/.wine`): снапшоты/erase/changes/контейнерное шифрование покрывают его автоматически; bwrap-созданный home (uid 0) чинится `mkdir -p` от box-пользователя (wine проверяет owner).
+- **RPC**: `wine.status` (wine/версия); CLI `--wine*` флаги, TUI-группа `Wine (WinVM)`; пресет `windows` (алиасы `wine`/`winvm`).
+- **Ограничения**: LD_PRELOAD-шим не загружается в PE-процессы (спуфинг Windows-версии — реестром); NT-ядро/kernel-mode проверки не эмулируются.
 
 ---
 

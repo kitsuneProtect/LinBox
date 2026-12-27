@@ -4,32 +4,33 @@
 
 [![Demo](1.webp)](1.mp4)
 
-Linux-native manager of isolated sandboxes: **TUI**, **CLI**, a JSON-RPC daemon and two backends — **Namespace** (bubblewrap) and **MicroVM** (QEMU/KVM). One config, shared presets, audit and spoofing across both modes. Runs without root: namespaces, overlayfs, seccomp-bpf, Landlock, cgroup v2 — mainline kernel primitives, no kernel modules.
+Linux-native manager of isolated sandboxes: **TUI**, **CLI**, a JSON-RPC daemon and three application run types — **Namespace** (bubblewrap), **MicroVM** (QEMU/KVM) and **Wine/WinVM** (Windows applications in a per-box WINEPREFIX on top of the namespace stack). One config, shared presets, audit and spoofing across all modes. Runs without root: namespaces, overlayfs, seccomp-bpf, Landlock, cgroup v2 — mainline kernel primitives, no kernel modules.
 
-## Two backends
+## Backends
 
 ```
                   ┌───────────────────────────────┐
    TUI / CLI ───► │ sandboxd (JSON-RPC, Unix sock)│
                   └───────────────┬───────────────┘
                                   │
-               ┌──────────────────┴──────────────────┐
-               ▼                                     ▼
-   Namespace (bubblewrap)                    MicroVM (QEMU/KVM)
-   shared host kernel                        own kernel + root.img
+            ┌─────────────────────┼─────────────────────┐
+            ▼                     ▼                     ▼
+   Namespace (bubblewrap)    MicroVM (QEMU/KVM)      Wine (WinVM)
+   shared host kernel        own kernel + root.img   Windows layer on top of namespace
 ```
 
-| | Namespace | MicroVM |
-|---|---|---|
-| Kernel | shared with host | separate, KVM |
-| Filesystem | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (or layered base+session) |
-| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless; audio — PulseAudio over TCP (opt-in `gui.audio`) |
-| Network | isolated / host / managed (`pasta`/`slirp4netns`/`veth`/`tap`) | isolated / host / managed (QEMU user-net + guest nftables/DNS) |
-| Encryption & snapshots | container, `rootProtection`, snapshots, changes/commit | layered mode: LUKS base, changes/commit/image snapshots; raw — as before |
-| Spoofing | fake fs + LD_PRELOAD shim + seccomp user-notif | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + guest network |
-| User / security / audit | yes | yes, inside the guest |
+| | Namespace | MicroVM | Wine (WinVM) |
+|---|---|---|---|
+| Kernel | shared with host | separate, KVM | shared with host (namespace stack) |
+| Filesystem | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (or layered base+session) | namespace filesystem + per-box `WINEPREFIX` (`$HOME/.wine`) |
+| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless; audio — PulseAudio over TCP (opt-in `gui.audio`) | same as namespace (GUI/audio/GPU/D-Bus) |
+| Network | isolated / host / managed (`pasta`/`slirp4netns`/`veth`/`tap`) | isolated / host / managed (QEMU user-net + guest nftables/DNS) | same as namespace |
+| Windows applications | no | no | `.exe`/`.msi` run via `wine`, the Windows version is set through the registry |
+| Encryption & snapshots | container, `rootProtection`, snapshots, changes/commit | layered mode: LUKS base, changes/commit/image snapshots; raw — as before | same as namespace (the prefix lives in the overlay/container) |
+| Spoofing | fake fs + LD_PRELOAD shim + seccomp user-notif | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + guest network | namespace spoofing for unix processes; Windows apps do not see it |
+| User / security / audit | yes | yes, inside the guest | yes, same as namespace |
 
-Backend selection — `isolation.backend` (`namespace` by default) or the `virtual` preset.
+Backend selection — `isolation.backend` (`namespace` by default) or the `virtual`/`windows` presets.
 
 ## Quick start
 
@@ -99,6 +100,7 @@ TUI/CLI run **as non-root**: the daemon works as the user, sandboxes use unprivi
 | libdbus-1; fuse3 + OpenSSL `libcrypto` | D-Bus proxy; `sandbox-fuse` (rootProtection) |
 | cgroup v2 (optional) | memory/CPU/PID/IO limits |
 | QEMU/KVM, guest kernel, `zstd`, `e2fsprogs` | MicroVM |
+| Wine (`wine`, `wineboot`, `wineserver`) | Wine/WinVM backend |
 | Go 1.24+ or prebuilt `sandbox-tlsproxy` | TLS/HTTP2 spoofing |
 
 Optional: `slirp4netns` (network fallback), `wlroots 0.20` (nested Wayland), `btrfs-progs`/ZFS (native snapshots), `cryptsetup` (LUKS layered microVM).
@@ -123,7 +125,7 @@ sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-nethelper /usr/
 | `p` / `Ctrl+F` / `?` / `q` | presets / search / help / quit |
 | `Shift+D` | daemon restart (with confirmation) |
 
-The create/edit form is a hierarchical menu with search; the **`Mode`** switch (`Namespace (seccomp)` / `MicroVM (KVM)`) changes the field set. Compatibility marks: `⚠` warning, `⊘` locked, `↳` value coerced, `✗` error — locked fields are not editable. Updates use an event stream (`events.subscribe`), no polling; preview `log`/`files`/`net` — log tail, file graph, live connections + trace.
+The create/edit form is a hierarchical menu with search; the **`Mode`** switch (`Namespace (seccomp)` / `MicroVM (KVM)` / `Wine (WinVM)`) changes the field set. Compatibility marks: `⚠` warning, `⊘` locked, `↳` value coerced, `✗` error — locked fields are not editable. Updates use an event stream (`events.subscribe`), no polling; preview `log`/`files`/`net` — log tail, file graph, live connections + trace.
 
 ## CLI
 
@@ -151,6 +153,9 @@ $CLI create strictbox --no-gui --strict --seccomp-mode deny --landlock \
 
 # spoofing: Windows + Browser/TLS + RDTSC in microVM
 $CLI create win --microvm --net --no-gui --spoof --spoof-os-preset windows --spoof-browser --spoof-rdtsc
+
+# Wine (WinVM): Windows apps in a per-box WINEPREFIX on top of the namespace stack
+$CLI create winapp --wine --wine-version win10 --wine-drive "C=/mnt/games" --command 'C:/setup.exe'
 
 # tap backend: attach to a host bridge (setuid nethelper required)
 $CLI create bridged --net --net-backend tap --tap-bridge br0
@@ -291,6 +296,29 @@ QEMU -M microvm (< 2 GB RAM; ≥ 2 GB → -M pc) + KVM
 - **Layered persistence (opt-in, `--vm-image-mode layered`):** immutable `base.img` + CoW `session.img` (reflink on btrfs/xfs — instant). `changes` — file-level diff (debugfs), `commit` — session becomes the new base, snapshots — CoW image copies, encryption — LUKS (password on every start). Raw mode and old configs work as before.
 - **Limitations:** headless (Wayland/X11/GPU/D-Bus are not passed through); encrypted container/rootProtection replaced by layered+LUKS; file-level `changes` unavailable for LUKS images; `RAM ≥ 2048 MB` — automatic `-M pc`.
 
+## Wine (WinVM)
+
+A third run type: Windows applications on top of the namespace stack. Wine is **not** an isolation boundary (like namespace, the boundary is bwrap/seccomp/Landlock/cgroup); it only adds a Windows application layer with per-box state.
+
+```
+namespace stack (bwrap + seccomp + Landlock + userns + network + spoofing)
+└─ Wine (WinVM)
+   ├─ WINEPREFIX      $HOME/.wine (per-box, lives in the overlay/container → snapshots/erase/changes cover it)
+   ├─ wineserver      its own instance inside the box (PID namespace, host processes invisible)
+   ├─ drive view      prefix + explicit drives; hideHostFs removes Z: (host fs invisible to Windows apps)
+   ├─ registry        Version (win11/win10/win8/win7/winxp), virtual desktop WxH
+   └─ env             WINEPREFIX, WINEESYNC/WINEFSYNC, WINEDLLOVERRIDES (winemenubuilder=d)
+```
+
+- Enabled by `isolation.backend = "wine"`, the `--wine` flag or the `windows` preset (aliases `wine`/`winvm`); requires the `wine` package (`sandbox wine` — status/version).
+- **Prefix:** created on the first start (`WINEARCH=win64|win32`); unix commands work as usual in a wine box; `.exe`/`.msi` automatically run through `wine`/`wine msiexec /i`.
+- **Drives:** `--wine-drive "C=/mnt/games"` — a read-only host path bind into the box plus a `dosdevices/C:` symlink; `--wine-drive-clear` resets; `hideHostFs` (on by default) — no Z:.
+- **Windows version:** `--wine-version win11|win10|win8|win7|winxp` — via `HKCU\Software\Wine` → `Version` (applications see the Wine implementation of the selected Windows API version).
+- **Virtual desktop:** `--wine-vd 1280x800` — application windows in a virtual desktop (the `Explorer\Desktops` registry).
+- **esync/fsync:** `--wine-esync`/`--wine-fsync` (opt-in; the `windows` preset defaults to both on).
+- **Spoofing/audit:** the LD_PRELOAD shim affects unix processes of the box; Windows (PE) applications do not load it — the Windows version is spoofed via the registry, the rest is Wine specifics. GUI/audio/D-Bus/GPU — as in namespace.
+- **Limitations:** the NT kernel and kernel-mode checks are not emulated (fundamental); protectors that verify drivers will not work.
+
 ## Encryption, snapshots, images
 
 | Feature | Behavior |
@@ -323,11 +351,12 @@ $CLI import demo.box --name demo-copy --password 'img-pw'
 | `private-compat` | Data + Compatibility | — | ✅ | ✅ | — | — | — |
 | `compat` | Compatibility | — | — | ✅ | — | — | — |
 | `virtual` | Virtual | — | — | — | ✅ | — | — |
+| `windows` | Windows (Wine) | — | — | ✅ | — | — | — |
 | `vault` | Confidential Vault | — | — | ✅ | — | ✅ | ✅ |
 
 - **Security:** strict userns, seccomp allowlist, Landlock. **Data:** `maskSecrets` + `antiFingerprint`; `private`/`hardened` add nested Wayland, `protect`, private clipboard, pulse-only.
-- **Compatibility:** compat seccomp + full GUI. **Virtual:** microVM (QEMU/KVM, own kernel, `root.img`, headless). **Encrypted:** encrypted container. **Confidential:** container + autoLock + encrypted snapshots + `rootProtection` + `confidential`.
-- Aliases: `security → hardened`, `privacy → private`, `compat-chromium → compat`, `compat-headless → headless`, `privacy-compat → private-compat`.
+- **Compatibility:** compat seccomp + full GUI. **Virtual:** microVM (QEMU/KVM, own kernel, `root.img`, headless). **Windows (Wine):** the Wine/WinVM backend (per-box prefix, hideHostFs, esync/fsync, compat seccomp + full GUI). **Encrypted:** encrypted container. **Confidential:** container + autoLock + encrypted snapshots + `rootProtection` + `confidential`.
+- Aliases: `security → hardened`, `privacy → private`, `compat-chromium → compat`, `compat-headless → headless`, `privacy-compat → private-compat`, `wine`/`winvm → windows`.
 
 ## Configuration and storage
 
@@ -395,7 +424,7 @@ Spins up a temporary portable instance (`SANDBOX_HOME=/tmp/…`, its own daemon 
 | **Secure erase** on CoW/SSD | SSD FTL/wear leveling/filesystem journals keep data beyond OS control | LUKS: destroying the key = destroying the data |
 | **Landlock denylist**: sibling names remain visible in listings | Path-based MAC: names live in the parent directory | Deny the parent (breaks the listing entirely) |
 | **Confidential**: a host process with the same UID sees `/proc` and can send signals | POSIX DAC within one UID | `user.enabled` — a separate UID via subuid |
-| **Windows preset** is OS-layer cosmetics | Userspace cannot emulate the NT kernel and kernel-mode checks | Wine / a Windows VM (out of scope) |
+| **Windows preset** is OS-layer cosmetics | Userspace cannot emulate the NT kernel and kernel-mode checks | Wine (the `wine`/WinVM backend) / a Windows VM |
 | **Side channels** (cache/timing on shared hardware) | Physics of shared hardware; RDTSC is spoofable, cache is not | None (MicroVM separates the kernel, not the die) |
 
 **Fundamental for Namespace** (shared kernel; the boundary is MicroVM only): kernel-level attacks and kernel fingerprints, raw `RDTSC` outside the vDSO and unpatchable instructions, the host's native GPU/WebGL stack, the host kernel's TCP stack beyond the relays; static binaries outside the seccomp user-notif interception (uname/statfs/open + CPUID via ptrace) are invisible to the shim.

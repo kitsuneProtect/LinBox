@@ -54,6 +54,7 @@ import { runTriggers } from "./triggers";
 import { applyAddon, listAddons } from "./addons";
 import { privilegedStatus } from "./privileged";
 import { microVmStatus } from "./microvm";
+import { wineStatus } from "./wine";
 import { buildSpoofModel, validateSpoofingConfig } from "./spoofing";
 import { applyPreset, PRESETS } from "@sandbox/shared";
 import { attachPtyListener, closeAllPty, closePty, createPtySession, resizePty, writePty } from "./pty";
@@ -295,6 +296,8 @@ async function dispatch(method: string, params: any): Promise<unknown> {
       return privilegedStatus();
     case "microvm.status":
       return microVmStatus();
+    case "wine.status":
+      return wineStatus();
     case "pty.write":
       writePty(String(params?.id ?? ""), String(params?.data ?? ""));
       return { ok: true };

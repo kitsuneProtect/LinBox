@@ -17,6 +17,10 @@ function forceRemoveTree(root: string): void {
       chmodSync(dir, 0o700);
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
+        // Never chmod through symlinks: wine dosdevices links point back into the
+        // prefix tree (c: -> ../drive_c); following them would strip the x bit
+        // from the target directory and make rmSync fail with EACCES.
+        if (entry.isSymbolicLink()) continue;
         if (entry.isDirectory()) fix(full);
         else {
           try {

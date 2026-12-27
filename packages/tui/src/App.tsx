@@ -21,6 +21,7 @@ import type {
   FilesystemMode,
   GuiConfig,
   IsolationBackend,
+  WineConfig,
   LandlockAccess,
   LogsResult,
   NetworkRule,
@@ -84,7 +85,7 @@ const NET_BACKENDS: NetworkBackend[] = ["auto", "pasta", "slirp4netns", "veth"];
 const PROXY_MODES: ProxyMode[] = ["off", "env", "transparent", "both"];
 const SECCOMP_MODES: SeccompMode[] = ["deny", "allowlist"];
 const CLIPBOARD_POLICIES: ClipboardPolicy[] = ["host", "private", "none"];
-const ISOLATION_BACKENDS: IsolationBackend[] = ["namespace", "microvm"];
+const ISOLATION_BACKENDS: IsolationBackend[] = ["namespace", "microvm", "wine"];
 const DNS_MODES = ["any", "allow", "deny"] as const;
 const LANDLOCK_MODES = ["denylist", "allowlist"] as const;
 const LANDLOCK_ACCESS_LEVELS: LandlockAccess[] = ["read", "write", "full"];
@@ -384,6 +385,7 @@ const FORM_FIELDS = [
   "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid", "privPkg",
   "userEnabled", "userName", "userHome",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode",
+  "wineVersion", "wineArch", "wineHideHostFs", "wineVd", "wineDrives", "wineEsync", "wineFsync",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
   "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
@@ -406,6 +408,7 @@ const EDIT_FIELDS = [
   "programForce", "programStart", "cmdlineRules", "privileged", "privUid", "privGid", "privPkg",
   "userEnabled", "userName", "userHome",
   "isolationBackend", "vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode",
+  "wineVersion", "wineArch", "wineHideHostFs", "wineVd", "wineDrives", "wineEsync", "wineFsync",
   "audit", "trace",
   "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
   "cpuWeight", "ioWeight", "ioMax", "cpusetCpus", "cpusetMems",
@@ -549,6 +552,7 @@ const EDIT_TOGGLES = [
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency",
   "privileged", "privPkg", "userEnabled", "isolationBackend", "audit", "trace",
+  "wineHideHostFs", "wineEsync", "wineFsync",
 ] as const;
 const NEW_TOGGLES = [
   "ramDisk", "encrypt", "autoLock", "encryptSnapshots", "rootProtection", "filesystem", "preset",
@@ -559,6 +563,7 @@ const NEW_TOGGLES = [
   "maskSecrets", "antiFingerprint", "fpMachineId", "fpPasswd", "fpMac", "fpIp",
   "spoofEnabled", "spoofProfile", "spoofHardwarePreset", "spoofRandom", "spoofConsistency",
   "privileged", "privPkg", "userEnabled", "isolationBackend", "audit", "trace",
+  "wineHideHostFs", "wineEsync", "wineFsync",
 ] as const;
 
 type SpoofSubgroupId = `spoofing:${(typeof SPOOF_GROUP_KEYS)[number]}`;
@@ -569,7 +574,7 @@ type NestedGroupId =
   | SpoofSubgroupId;
 type GroupId =
   | "network" | "gui" | "protect" | "hardening" | "privacy" | "spoofing"
-  | "triggers" | "programs" | "privileged" | "user" | "isolation" | "microvm" | "audit" | "limits"
+  | "triggers" | "programs" | "privileged" | "user" | "isolation" | "microvm" | "wine" | "audit" | "limits"
   | NestedGroupId;
 type GroupKey = `group:${GroupId}`;
 type AllFormField = FormField | EditField;
@@ -632,6 +637,7 @@ const GROUP_LABELS: Record<GroupId, string> = {
   user: "User",
   isolation: "Isolation",
   microvm: "MicroVM",
+  wine: "Wine (WinVM)",
   audit: "Audit",
   limits: "Limits",
 };
@@ -665,6 +671,7 @@ const GROUP_CHILDREN = {
   user: ["userEnabled", "userName", "userHome"],
   isolation: ["vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode"],
   microvm: ["vmCpus", "vmMemory", "vmDisk", "vmKernel", "vmImageMode"],
+  wine: ["wineVersion", "wineArch", "wineHideHostFs", "wineVd", "wineDrives", "wineEsync", "wineFsync"],
   audit: ["audit", "trace"],
   limits: [
     "memory", "pids", "cpu", "processMemory", "memoryHigh", "swapMax",
@@ -692,13 +699,23 @@ const MICROVM_TREE_FIELDS: FormNode[] = [
   "group:spoofing", "group:triggers", "group:programs", "group:privileged", "group:user", "group:limits", "group:audit",
 ];
 
+const WINE_TREE_FIELDS: FormNode[] = [
+  "name", "description", "command", "hostname", "workingDir", "dataDir", "ramDisk",
+  "filesystem", "preset", "isolationBackend", "group:wine", "group:network", "group:gui", "group:protect",
+  "group:hardening", "group:privacy", "group:spoofing", "group:triggers", "group:programs", "group:privileged",
+  "group:user", "group:limits", "group:audit",
+];
+
 function isolationBackendLabel(value: string): string {
-  return value === "microvm" ? "MicroVM (KVM)" : "Namespace (seccomp)";
+  return value === "microvm" ? "MicroVM (KVM)" : value === "wine" ? "Wine (WinVM)" : "Namespace (seccomp)";
 }
 
 function formTreeFor(mode: "new" | "edit", backend: string): FormNode[] {
   if (backend === "microvm") {
     return mode === "new" ? MICROVM_TREE_FIELDS : MICROVM_TREE_FIELDS.filter((f) => f !== "name");
+  }
+  if (backend === "wine") {
+    return mode === "new" ? WINE_TREE_FIELDS : WINE_TREE_FIELDS.filter((f) => f !== "name");
   }
   return mode === "new" ? NEW_TREE : EDIT_TREE;
 }
@@ -945,6 +962,13 @@ const FIELD_LABELS: Partial<Record<AllFormField, string>> = {
   vmDisk: "VM disk MB",
   vmKernel: "VM kernel",
   vmImageMode: "VM image mode",
+  wineVersion: "Wine Windows version",
+  wineArch: "Wine prefix arch",
+  wineHideHostFs: "Wine hide host fs",
+  wineVd: "Wine virtual desktop",
+  wineDrives: "Wine DOS drives",
+  wineEsync: "Wine esync",
+  wineFsync: "Wine fsync",
   audit: "Audit",
   trace: "Trace",
   memory: "Memory MB",
@@ -967,8 +991,27 @@ function formatBytes(n: number): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-function splitCsvList(value: string): string[] {
-  return value
+function parseWineDrivesField(value: string): Array<{ letter: string; path: string }> {
+  const out: Array<{ letter: string; path: string }> = [];
+  for (const part of value.split(/[;,\n]/)) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
+    if (eq <= 0) continue;
+    const letter = entry.slice(0, eq).trim().toUpperCase().replace(/:$/, "");
+    const dir = entry.slice(eq + 1).trim();
+    if (!/^[A-Z]$/.test(letter) || !dir.startsWith("/") || dir.includes("..")) continue;
+    if (out.some((d) => d.letter === letter)) continue;
+    out.push({ letter, path: dir });
+  }
+  return out;
+}
+
+function formatWineDrivesField(drives: Array<{ letter: string; path: string }> | undefined): string {
+  return (drives ?? []).map((d) => `${d.letter}=${d.path}`).join(";");
+}
+
+function splitCsvList(value: string): string[] {  return value
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
@@ -1270,6 +1313,13 @@ export function App() {
   const [fVmDisk, setFVmDisk] = createSignal("2048");
   const [fVmKernel, setFVmKernel] = createSignal("");
   const [fVmImageMode, setFVmImageMode] = createSignal<"raw" | "layered">("raw");
+  const [fWineVersion, setFWineVersion] = createSignal<WineConfig["windowsVersion"]>("win10");
+  const [fWineArch, setFWineArch] = createSignal<WineConfig["arch"]>("win64");
+  const [fWineHideHostFs, setFWineHideHostFs] = createSignal(true);
+  const [fWineVd, setFWineVd] = createSignal("");
+  const [fWineDrives, setFWineDrives] = createSignal("");
+  const [fWineEsync, setFWineEsync] = createSignal(true);
+  const [fWineFsync, setFWineFsync] = createSignal(true);
   const [fAudit, setFAudit] = createSignal(true);
   const [fTrace, setFTrace] = createSignal(false);
   const [fMem, setFMem] = createSignal("");
@@ -1377,6 +1427,13 @@ export function App() {
   const [eVmDisk, setEVmDisk] = createSignal("2048");
   const [eVmKernel, setEVmKernel] = createSignal("");
   const [eVmImageMode, setEVmImageMode] = createSignal<"raw" | "layered">("raw");
+  const [eWineVersion, setEWineVersion] = createSignal<WineConfig["windowsVersion"]>("win10");
+  const [eWineArch, setEWineArch] = createSignal<WineConfig["arch"]>("win64");
+  const [eWineHideHostFs, setEWineHideHostFs] = createSignal(true);
+  const [eWineVd, setEWineVd] = createSignal("");
+  const [eWineDrives, setEWineDrives] = createSignal("");
+  const [eWineEsync, setEWineEsync] = createSignal(true);
+  const [eWineFsync, setEWineFsync] = createSignal(true);
   const [eAudit, setEAudit] = createSignal(true);
   const [eTrace, setETrace] = createSignal(false);
   const [eMem, setEMem] = createSignal("");
@@ -1662,9 +1719,13 @@ export function App() {
       case "isolation":
         return fIsolationBackend() === "microvm"
           ? `microvm · ${fVmCpus() || "2"} vCPU · ${fVmMemory() || "1024"} MB`
-          : "namespace (shared host kernel)";
+          : fIsolationBackend() === "wine"
+            ? `wine · ${fWineVersion()} · per-box prefix`
+            : "namespace (shared host kernel)";
       case "microvm":
         return `${fVmCpus() || "2"} vCPU · ${fVmMemory() || "1024"} MB · ${fVmDisk() || "2048"} MB`;
+      case "wine":
+        return `${fWineVersion()} · ${fWineArch()}${fWineHideHostFs() ? " · no-Z:" : ""}${fWineVd().trim() ? ` · vd ${fWineVd().trim()}` : ""}${parseWineDrivesField(fWineDrives()).length ? ` · drives:${parseWineDrivesField(fWineDrives()).length}` : ""}${fWineEsync() || fWineFsync() ? " · sync" : ""}`;
       case "audit":
         return [fAudit() ? "audit" : null, fTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
@@ -1761,9 +1822,13 @@ export function App() {
       case "isolation":
         return eIsolationBackend() === "microvm"
           ? `microvm · ${eVmCpus() || "2"} vCPU · ${eVmMemory() || "1024"} MB`
-          : "namespace (shared host kernel)";
+          : eIsolationBackend() === "wine"
+            ? `wine · ${eWineVersion()} · per-box prefix`
+            : "namespace (shared host kernel)";
       case "microvm":
         return `${eVmCpus() || "2"} vCPU · ${eVmMemory() || "1024"} MB · ${eVmDisk() || "2048"} MB`;
+      case "wine":
+        return `${eWineVersion()} · ${eWineArch()}${eWineHideHostFs() ? " · no-Z:" : ""}${eWineVd().trim() ? ` · vd ${eWineVd().trim()}` : ""}${parseWineDrivesField(eWineDrives()).length ? ` · drives:${parseWineDrivesField(eWineDrives()).length}` : ""}${eWineEsync() || eWineFsync() ? " · sync" : ""}`;
       case "audit":
         return [eAudit() ? "audit" : null, eTrace() ? "trace" : null].filter(Boolean).join(" · ") || "off";
       case "limits":
@@ -2505,6 +2570,13 @@ Esc clears the selection.
     setFVmDisk("2048");
     setFVmKernel("");
     setFVmImageMode("raw");
+    setFWineVersion("win10");
+    setFWineArch("win64");
+    setFWineHideHostFs(true);
+    setFWineVd("");
+    setFWineDrives("");
+    setFWineEsync(true);
+    setFWineFsync(true);
     setFAudit(true);
     setFTrace(false);
     setFMem("");
@@ -2637,6 +2709,15 @@ Esc clears the selection.
               diskMb: parseVmInt(fVmDisk(), "VM disk MB", 256, 1048576, 2048),
               imageMode: fVmImageMode(),
               kernel: fVmKernel().trim() || undefined,
+            },
+            wine: {
+              windowsVersion: fWineVersion(),
+              arch: fWineArch(),
+              hideHostFs: fWineHideHostFs(),
+              virtualDesktop: fWineVd().trim() || undefined,
+              drives: parseWineDrivesField(fWineDrives()),
+              esync: fWineEsync(),
+              fsync: fWineFsync(),
             },
           },
           filesystemMode: fMode(),
@@ -2812,12 +2893,19 @@ Esc clears the selection.
     setEUserEnabled(Boolean(c.user?.enabled));
     setEUserName(c.user?.name ?? "sandbox");
     setEUserHome(c.user?.home ?? "");
-    setEIsolationBackend(c.isolation?.backend === "microvm" ? "microvm" : "namespace");
+    setEIsolationBackend(c.isolation?.backend === "microvm" ? "microvm" : c.isolation?.backend === "wine" ? "wine" : "namespace");
     setEVmCpus(String(c.isolation?.microvm?.vcpus ?? 2));
     setEVmMemory(String(c.isolation?.microvm?.memoryMb ?? 1024));
     setEVmDisk(String(c.isolation?.microvm?.diskMb ?? 2048));
     setEVmKernel(c.isolation?.microvm?.kernel ?? "");
     setEVmImageMode(c.isolation?.microvm?.imageMode === "layered" ? "layered" : "raw");
+    setEWineVersion(c.isolation?.wine?.windowsVersion ?? "win10");
+    setEWineArch(c.isolation?.wine?.arch ?? "win64");
+    setEWineHideHostFs(c.isolation?.wine?.hideHostFs !== false);
+    setEWineVd(c.isolation?.wine?.virtualDesktop ?? "");
+    setEWineDrives(formatWineDrivesField(c.isolation?.wine?.drives));
+    setEWineEsync(c.isolation?.wine?.esync === true);
+    setEWineFsync(c.isolation?.wine?.fsync === true);
     setEAudit(c.audit ?? true);
     setETrace(c.trace ?? false);
     setEMem(c.limits.memoryMb !== undefined ? String(c.limits.memoryMb) : "");
@@ -2953,6 +3041,15 @@ Esc clears the selection.
         if (vm.diskMb !== undefined) setFVmDisk(String(vm.diskMb));
         if (vm.kernel !== undefined) setFVmKernel(vm.kernel ?? "");
       }
+      const wine = patch.isolation.wine;
+      if (wine) {
+        if (wine.windowsVersion !== undefined) setFWineVersion(wine.windowsVersion);
+        if (wine.arch !== undefined) setFWineArch(wine.arch);
+        if (wine.hideHostFs !== undefined) setFWineHideHostFs(wine.hideHostFs);
+        if (wine.virtualDesktop !== undefined) setFWineVd(wine.virtualDesktop ?? "");
+        if (wine.esync !== undefined) setFWineEsync(wine.esync);
+        if (wine.fsync !== undefined) setFWineFsync(wine.fsync);
+      }
     }
     if (patch.filesystem?.mode !== undefined) setFMode(patch.filesystem.mode);
     if (patch.encryption) {
@@ -3046,6 +3143,15 @@ Esc clears the selection.
         if (vm.memoryMb !== undefined) setEVmMemory(String(vm.memoryMb));
         if (vm.diskMb !== undefined) setEVmDisk(String(vm.diskMb));
         if (vm.kernel !== undefined) setEVmKernel(vm.kernel ?? "");
+      }
+      const wine = patch.isolation.wine;
+      if (wine) {
+        if (wine.windowsVersion !== undefined) setEWineVersion(wine.windowsVersion);
+        if (wine.arch !== undefined) setEWineArch(wine.arch);
+        if (wine.hideHostFs !== undefined) setEWineHideHostFs(wine.hideHostFs);
+        if (wine.virtualDesktop !== undefined) setEWineVd(wine.virtualDesktop ?? "");
+        if (wine.esync !== undefined) setEWineEsync(wine.esync);
+        if (wine.fsync !== undefined) setEWineFsync(wine.fsync);
       }
     }
     if (patch.filesystem?.mode !== undefined) setEMode(patch.filesystem.mode);
@@ -3220,6 +3326,15 @@ Esc clears the selection.
             diskMb: vmDisk,
             imageMode: eVmImageMode(),
             kernel: eVmKernel().trim() || undefined,
+          },
+          wine: {
+            windowsVersion: eWineVersion(),
+            arch: eWineArch(),
+            hideHostFs: eWineHideHostFs(),
+            virtualDesktop: eWineVd().trim() || undefined,
+            drives: parseWineDrivesField(eWineDrives()),
+            esync: eWineEsync(),
+            fsync: eWineFsync(),
           },
         },
         audit: eAudit(),
@@ -3893,6 +4008,10 @@ Esc clears the selection.
         return { get: fVmKernel, set: setFVmKernel };
       case "vmImageMode":
         return { get: fVmImageMode, set: setFVmImageMode };
+      case "wineVd":
+        return { get: fWineVd, set: setFWineVd };
+      case "wineDrives":
+        return { get: fWineDrives, set: setFWineDrives };
       case "hostname":
         return { get: fHostname, set: setFHostname };
       case "workingDir":
@@ -4018,6 +4137,10 @@ Esc clears the selection.
         return { get: eVmKernel, set: setEVmKernel };
       case "vmImageMode":
         return { get: eVmImageMode, set: setEVmImageMode };
+      case "wineVd":
+        return { get: eWineVd, set: setEWineVd };
+      case "wineDrives":
+        return { get: eWineDrives, set: setEWineDrives };
       case "workingDir":
         return { get: eWorkingDir, set: setEWorkingDir };
       case "dnsAllow":
@@ -4471,6 +4594,20 @@ Esc clears the selection.
             setEIsolationBackend(ISOLATION_BACKENDS[(idx + delta + ISOLATION_BACKENDS.length) % ISOLATION_BACKENDS.length]);
             return;
           }
+          case "wineVersion": {
+            const choices: WineConfig["windowsVersion"][] = ["win11", "win10", "win8", "win7", "winxp"];
+            const idx = choices.indexOf(eWineVersion());
+            const delta = name === "left" ? -1 : 1;
+            setEWineVersion(choices[(idx + delta + choices.length) % choices.length] ?? "win10");
+            return;
+          }
+          case "wineArch": {
+            const choices: WineConfig["arch"][] = ["win64", "win32"];
+            const idx = choices.indexOf(eWineArch());
+            const delta = name === "left" ? -1 : 1;
+            setEWineArch(choices[(idx + delta + choices.length) % choices.length] ?? "win64");
+            return;
+          }
           case "vmImageMode": {
             const choices: Array<"raw" | "layered"> = ["raw", "layered"];
             const idx = choices.indexOf(eVmImageMode());
@@ -4684,6 +4821,15 @@ Esc clears the selection.
           case "trace":
             setETrace(!eTrace());
             return;
+          case "wineHideHostFs":
+            setEWineHideHostFs(!eWineHideHostFs());
+            return;
+          case "wineEsync":
+            setEWineEsync(!eWineEsync());
+            return;
+          case "wineFsync":
+            setEWineFsync(!eWineFsync());
+            return;
         }
       }
       if (name === "return" || name === "enter") {
@@ -4798,6 +4944,20 @@ Esc clears the selection.
             const idx = ISOLATION_BACKENDS.indexOf(fIsolationBackend());
             const delta = name === "left" ? -1 : 1;
             setFIsolationBackend(ISOLATION_BACKENDS[(idx + delta + ISOLATION_BACKENDS.length) % ISOLATION_BACKENDS.length]);
+            return;
+          }
+          case "wineVersion": {
+            const choices: WineConfig["windowsVersion"][] = ["win11", "win10", "win8", "win7", "winxp"];
+            const idx = choices.indexOf(fWineVersion());
+            const delta = name === "left" ? -1 : 1;
+            setFWineVersion(choices[(idx + delta + choices.length) % choices.length] ?? "win10");
+            return;
+          }
+          case "wineArch": {
+            const choices: WineConfig["arch"][] = ["win64", "win32"];
+            const idx = choices.indexOf(fWineArch());
+            const delta = name === "left" ? -1 : 1;
+            setFWineArch(choices[(idx + delta + choices.length) % choices.length] ?? "win64");
             return;
           }
           case "vmImageMode": {
@@ -5012,6 +5172,15 @@ Esc clears the selection.
             return;
           case "trace":
             setFTrace(!fTrace());
+            return;
+          case "wineHideHostFs":
+            setFWineHideHostFs(!fWineHideHostFs());
+            return;
+          case "wineEsync":
+            setFWineEsync(!fWineEsync());
+            return;
+          case "wineFsync":
+            setFWineFsync(!fWineFsync());
             return;
         }
       }
@@ -5527,6 +5696,13 @@ Esc clears the selection.
       case "vmDisk": return pick(fVmDisk, eVmDisk);
       case "vmKernel": return pick(fVmKernel, eVmKernel);
       case "vmImageMode": return pick(fVmImageMode, eVmImageMode);
+      case "wineVersion": return pick(fWineVersion, eWineVersion);
+      case "wineArch": return pick(fWineArch, eWineArch);
+      case "wineHideHostFs": return b(pick(fWineHideHostFs, eWineHideHostFs));
+      case "wineVd": return pick(fWineVd, eWineVd);
+      case "wineDrives": return pick(fWineDrives, eWineDrives);
+      case "wineEsync": return b(pick(fWineEsync, eWineEsync));
+      case "wineFsync": return b(pick(fWineFsync, eWineFsync));
       case "audit": return b(pick(fAudit, eAudit));
       case "trace": return b(pick(fTrace, eTrace));
       case "memory": return pick(fMem, eMem);
@@ -5866,7 +6042,7 @@ Esc clears the selection.
             label="Mode"
             value={isolationBackendLabel(fIsolationBackend())}
             focused={field() === "isolationBackend"} compat={newCompat("isolationBackend")} innerWidth={formInnerWidth()}
-            note={fIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel · только VM-совместимые настройки" : "namespace + seccomp: полный набор настроек"}
+            note={fIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel · только VM-совместимые настройки" : fIsolationBackend() === "wine" ? "namespace + Wine (WinVM): Windows apps в per-box WINEPREFIX" : "namespace + seccomp: полный набор настроек"}
           />
         );
       case "vmCpus":
@@ -5887,6 +6063,36 @@ Esc clears the selection.
             note={fVmImageMode() === "layered" ? "base + session overlay: commit, snapshots, LUKS (reflink CoW)" : "single ext4 root.img (legacy)"}
           />
         );
+      case "wineVersion":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Windows version"
+            value={fWineVersion()}
+            focused={field() === "wineVersion"} compat={newCompat("wineVersion")} innerWidth={formInnerWidth()}
+            note={`registry HKCU\\Software\\Wine Version · prefix: per-box WINEPREFIX at /sandbox/wine`}
+          />
+        );
+      case "wineArch":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Prefix arch"
+            value={fWineArch()}
+            focused={field() === "wineArch"} compat={newCompat("wineArch")} innerWidth={formInnerWidth()}
+            note={fWineArch() === "win32" ? "32-bit prefix (WINEARCH=win32 at init)" : "64-bit prefix (WINEARCH=win64 at init)"}
+          />
+        );
+      case "wineHideHostFs":
+        return <ToggleRow indent={indent} label="Hide host fs" focused={field() === "wineHideHostFs"} compat={newCompat("wineHideHostFs")} innerWidth={formInnerWidth()} on={fWineHideHostFs()} note="no Z: drive for Windows apps · prefix (W:) + explicit drives only" />;
+      case "wineVd":
+        return <FormTextRow indent={indent} label="Virtual desktop" value={fWineVd()} focused={field() === "wineVd"} compat={newCompat("wineVd")} innerWidth={formInnerWidth()} placeholder="1280x800 (empty = native windows)" />;
+      case "wineDrives":
+        return <FormTextRow indent={indent} label="DOS drives" value={fWineDrives()} focused={field() === "wineDrives"} compat={newCompat("wineDrives")} innerWidth={formInnerWidth()} placeholder="C=/mnt/games;D=/home/user/share" />;
+      case "wineEsync":
+        return <ToggleRow indent={indent} label="esync" focused={field() === "wineEsync"} compat={newCompat("wineEsync")} innerWidth={formInnerWidth()} on={fWineEsync()} note="eventfd sync primitives (WINEESYNC=1)" />;
+      case "wineFsync":
+        return <ToggleRow indent={indent} label="fsync" focused={field() === "wineFsync"} compat={newCompat("wineFsync")} innerWidth={formInnerWidth()} on={fWineFsync()} note="futex2 sync primitives (WINEFSYNC=1)" />;
       case "audit":
         return <ToggleRow indent={indent} label="Audit" focused={field() === "audit"} compat={newCompat("audit")} innerWidth={formInnerWidth()} on={fAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":
@@ -6255,7 +6461,7 @@ Esc clears the selection.
             label="Mode"
             value={isolationBackendLabel(eIsolationBackend())}
             focused={eField() === "isolationBackend"} compat={editCompat("isolationBackend")} innerWidth={formInnerWidth()}
-            note={eIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel · только VM-совместимые настройки" : "namespace + seccomp: полный набор настроек"}
+            note={eIsolationBackend() === "microvm" ? "KVM microVM: separate guest kernel · только VM-совместимые настройки" : eIsolationBackend() === "wine" ? "namespace + Wine (WinVM): Windows apps в per-box WINEPREFIX" : "namespace + seccomp: полный набор настроек"}
           />
         );
       case "vmCpus":
@@ -6276,6 +6482,36 @@ Esc clears the selection.
             note={eVmImageMode() === "layered" ? "base + session overlay: commit, snapshots, LUKS (reflink CoW)" : "single ext4 root.img (legacy)"}
           />
         );
+      case "wineVersion":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Windows version"
+            value={eWineVersion()}
+            focused={eField() === "wineVersion"} compat={editCompat("wineVersion")} innerWidth={formInnerWidth()}
+            note={`registry HKCU\\Software\\Wine Version · prefix: per-box WINEPREFIX at /sandbox/wine`}
+          />
+        );
+      case "wineArch":
+        return (
+          <ChoiceRow
+            indent={indent}
+            label="Prefix arch"
+            value={eWineArch()}
+            focused={eField() === "wineArch"} compat={editCompat("wineArch")} innerWidth={formInnerWidth()}
+            note={eWineArch() === "win32" ? "32-bit prefix (WINEARCH=win32 at init)" : "64-bit prefix (WINEARCH=win64 at init)"}
+          />
+        );
+      case "wineHideHostFs":
+        return <ToggleRow indent={indent} label="Hide host fs" focused={eField() === "wineHideHostFs"} compat={editCompat("wineHideHostFs")} innerWidth={formInnerWidth()} on={eWineHideHostFs()} note="no Z: drive for Windows apps · prefix (W:) + explicit drives only" />;
+      case "wineVd":
+        return <FormTextRow indent={indent} label="Virtual desktop" value={eWineVd()} focused={eField() === "wineVd"} compat={editCompat("wineVd")} innerWidth={formInnerWidth()} placeholder="1280x800 (empty = native windows)" />;
+      case "wineDrives":
+        return <FormTextRow indent={indent} label="DOS drives" value={eWineDrives()} focused={eField() === "wineDrives"} compat={editCompat("wineDrives")} innerWidth={formInnerWidth()} placeholder="C=/mnt/games;D=/home/user/share" />;
+      case "wineEsync":
+        return <ToggleRow indent={indent} label="esync" focused={eField() === "wineEsync"} compat={editCompat("wineEsync")} innerWidth={formInnerWidth()} on={eWineEsync()} note="eventfd sync primitives (WINEESYNC=1)" />;
+      case "wineFsync":
+        return <ToggleRow indent={indent} label="fsync" focused={eField() === "wineFsync"} compat={editCompat("wineFsync")} innerWidth={formInnerWidth()} on={eWineFsync()} note="futex2 sync primitives (WINEFSYNC=1)" />;
       case "audit":
         return <ToggleRow indent={indent} label="Audit" focused={eField() === "audit"} compat={editCompat("audit")} innerWidth={formInnerWidth()} on={eAudit()} note="write-only LD_PRELOAD shim" />;
       case "trace":

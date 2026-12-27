@@ -4,32 +4,33 @@
 
 [![Демо](1.webp)](1.mp4)
 
-Linux-native менеджер изолированных песочниц: **TUI**, **CLI**, JSON-RPC-демон и два бэкенда — **Namespace** (bubblewrap) и **MicroVM** (QEMU/KVM). Один конфиг, общие пресеты, аудит и спуфинг для обоих режимов. Работает без root: namespaces, overlayfs, seccomp-bpf, Landlock, cgroup v2 — mainline-примитивы ядра, без kernel-модулей.
+Linux-native менеджер изолированных песочниц: **TUI**, **CLI**, JSON-RPC-демон и три типа запуска приложений — **Namespace** (bubblewrap), **MicroVM** (QEMU/KVM) и **Wine/WinVM** (Windows-приложения в per-box WINEPREFIX поверх namespace-стека). Один конфиг, общие пресеты, аудит и спуфинг для всех режимов. Работает без root: namespaces, overlayfs, seccomp-bpf, Landlock, cgroup v2 — mainline-примитивы ядра, без kernel-модулей.
 
-## Два бэкенда
+## Бэкенды
 
 ```
                   ┌───────────────────────────────┐
    TUI / CLI ───► │ sandboxd (JSON-RPC, Unix sock)│
                   └───────────────┬───────────────┘
                                   │
-               ┌──────────────────┴──────────────────┐
-               ▼                                     ▼
-   Namespace (bubblewrap)                    MicroVM (QEMU/KVM)
-   общее ядро хоста                          своё ядро + root.img
+            ┌─────────────────────┼─────────────────────┐
+            ▼                     ▼                     ▼
+   Namespace (bubblewrap)    MicroVM (QEMU/KVM)      Wine (WinVM)
+   общее ядро хоста          своё ядро + root.img    Windows-слой поверх namespace
 ```
 
-| | Namespace | MicroVM |
-|---|---|---|
-| Ядро | общее с хостом | отдельное, KVM |
-| Файловая система | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (или layered base+session) |
-| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless; audio — PulseAudio over TCP (opt-in `gui.audio`) |
-| Сеть | isolated / host / managed (`pasta`/`slirp4netns`/`veth`/`tap`) | isolated / host / managed (QEMU user-net + гостевые nftables/DNS) |
-| Шифрование и снапшоты | контейнер, `rootProtection`, snapshots, changes/commit | layered-режим: LUKS base, changes/commit/снапшоты образа; raw — как раньше |
-| Спуфинг | fake fs + LD_PRELOAD shim + seccomp user-notif | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + гостевая сеть |
-| User / security / audit | да | да, внутри гостя |
+| | Namespace | MicroVM | Wine (WinVM) |
+|---|---|---|---|
+| Ядро | общее с хостом | отдельное, KVM | общее с хостом (namespace-стек) |
+| Файловая система | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (или layered base+session) | namespace-ФС + per-box `WINEPREFIX` (`$HOME/.wine`) |
+| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless; audio — PulseAudio over TCP (opt-in `gui.audio`) | как в namespace (GUI/audio/GPU/D-Bus) |
+| Сеть | isolated / host / managed (`pasta`/`slirp4netns`/`veth`/`tap`) | isolated / host / managed (QEMU user-net + гостевые nftables/DNS) | как в namespace |
+| Windows-приложения | нет | нет | `.exe`/`.msi` запускаются через `wine`, версия Windows — через реестр |
+| Шифрование и снапшоты | контейнер, `rootProtection`, snapshots, changes/commit | layered-режим: LUKS base, changes/commit/снапшоты образа; raw — как раньше | как в namespace (префикс живёт в overlay/контейнере) |
+| Спуфинг | fake fs + LD_PRELOAD shim + seccomp user-notif | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + гостевая сеть | namespace-спуфинг для unix-процессов; Windows-приложения его не видят |
+| User / security / audit | да | да, внутри гостя | да, как в namespace |
 
-Выбор бэкенда — `isolation.backend` (`namespace` по умолчанию) или пресет `virtual`.
+Выбор бэкенда — `isolation.backend` (`namespace` по умолчанию) или пресеты `virtual`/`windows`.
 
 ## Быстрый старт
 
@@ -101,6 +102,7 @@ TUI/CLI запускаются **не от root**: демон работает �
 | fuse3 + OpenSSL `libcrypto` | `sandbox-fuse` для `rootProtection` |
 | cgroup v2 (опционально) | лимиты памяти/CPU/PID/IO |
 | QEMU/KVM, гостевое ядро, `zstd`, `e2fsprogs` | MicroVM |
+| Wine (`wine`, `wineboot`, `wineserver`) | Wine/WinVM-бэкенд |
 | Go 1.24+ или готовый `sandbox-tlsproxy` | TLS/HTTP2-спуфинг |
 
 Опционально: `slirp4netns` (fallback сети), `wlroots 0.20` (nested Wayland), `btrfs-progs`/ZFS (native-снапшоты), `cryptsetup` (LUKS layered microVM).
@@ -125,7 +127,7 @@ sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-nethelper /usr/
 | `p` / `Ctrl+F` / `?` / `q` | пресеты / поиск / справка / выход |
 | `Shift+D` | перезапуск демона (с подтверждением) |
 
-Форма создания/редактирования — иерархическое меню с поиском; переключатель **`Mode`** (`Namespace (seccomp)` / `MicroVM (KVM)`) меняет набор полей. Совместимость: `⚠` предупреждение, `⊘` заблокировано, `↳` приведено к совместимому, `✗` ошибка — заблокированное поле не редактируется. Обновление — event stream (`events.subscribe`), без polling; preview `log`/`files`/`net` — tail логов, file graph, live-соединения + trace.
+Форма создания/редактирования — иерархическое меню с поиском; переключатель **`Mode`** (`Namespace (seccomp)` / `MicroVM (KVM)` / `Wine (WinVM)`) меняет набор полей. Совместимость: `⚠` предупреждение, `⊘` заблокировано, `↳` приведено к совместимому, `✗` ошибка — заблокированное поле не редактируется. Обновление — event stream (`events.subscribe`), без polling; preview `log`/`files`/`net` — tail логов, file graph, live-соединения + trace.
 
 ## CLI
 
@@ -155,6 +157,9 @@ $CLI create strictbox --no-gui --strict --seccomp-mode deny --landlock \
 # спуфинг: Windows + Browser/TLS + RDTSC в microVM
 $CLI create win --microvm --net --no-gui --spoof --spoof-os-preset windows --spoof-browser --spoof-rdtsc
 
+# Wine (WinVM): Windows-приложения в per-box WINEPREFIX поверх namespace-стека
+$CLI create winapp --wine --wine-version win10 --wine-drive "C=/mnt/games" --command 'C:/setup.exe'
+
 # tap-бэкенд: подключение к мосту хоста (нужен setuid nethelper)
 $CLI create bridged --net --net-backend tap --tap-bridge br0
 
@@ -176,6 +181,7 @@ namespaces (user, pid, ipc, uts, net, mount, cgroup)
 ├─ cgroup v2: memory / pids / cpu / io / cpuset
 ├─ сеть: isolated / host / managed + nftables + DNS + proxy
 ├─ desktop: Wayland / X11 / audio / GPU / D-Bus proxy
+├─ Wine (WinVM, опционально): per-box WINEPREFIX + реестр + DOS drives
 └─ MicroVM (опционально): своё ядро, QEMU/KVM, root.img
 ```
 
@@ -295,6 +301,29 @@ QEMU -M microvm (< 2 GB RAM; ≥ 2 GB → -M pc) + KVM
 - **Layered persistence (opt-in, `--vm-image-mode layered`):** неизменяемый `base.img` + CoW-сессия `session.img` (reflink на btrfs/xfs — мгновенно). `changes` — file-level diff (debugfs), `commit` — сессия становится новым base, снапшоты — CoW-копии образа, шифрование — LUKS (пароль на каждом старте). raw-режим и старые конфиги работают как раньше.
 - **Ограничения:** headless (Wayland/X11/GPU/D-Bus не пробрасываются); шифрованный контейнер/rootProtection заменяются layered+LUKS; file-level `changes` недоступны для LUKS-образов; `RAM ≥ 2048 MB` — автоматом `-M pc`.
 
+## Wine (WinVM)
+
+Третий тип запуска: Windows-приложения поверх namespace-стека. Wine — **не** граница изоляции (как и у namespace, граница — bwrap/seccomp/Landlock/cgroup); он лишь добавляет слой исполнения Windows-приложений с per-box состоянием.
+
+```
+namespace-стек (bwrap + seccomp + Landlock + userns + сеть + спуфинг)
+└─ Wine (WinVM)
+   ├─ WINEPREFIX      $HOME/.wine (per-box, живёт в overlay/контейнере → снапшоты/erase/changes покрывают его)
+   ├─ wineserver      свой экземпляр в боксе (PID-namespace, не видит host-процессы)
+   ├─ drive view      prefix + явные drives; hideHostFs убирает Z: (хост-ФС не видна Windows-приложениям)
+   ├─ реестр          Version (win11/win10/win8/win7/winxp), virtual desktop WxH
+   └─ env             WINEPREFIX, WINEESYNC/WINEFSYNC, WINEDLLOVERRIDES (winemenubuilder=d)
+```
+
+- Включается `isolation.backend = "wine"`, флагом `--wine` или пресетом `windows` (алиасы `wine`/`winvm`); требуется пакет `wine` (`sandbox wine` — статус/версия).
+- **Prefix:** создаётся при первом старте (`WINEARCH=win64|win32`), Unix-команды в wine-боксе работают как обычно; `.exe`/`.msi` запускаются через `wine`/`wine msiexec /i` автоматически.
+- **Drives:** `--wine-drive "C=/mnt/games"` — read-only bind хост-пути в бокс + симлинк `dosdevices/C:`; `--wine-drive-clear` сбрасывает; `hideHostFs` (по умолчанию on) — без Z:.
+- **Windows version:** `--wine-version win11|win10|win8|win7|winxp` — через `HKCU\Software\Wine` → `Version` (приложения видят Wine-реализацию выбранной версии Windows API).
+- **Virtual desktop:** `--wine-vd 1280x800` — окна приложений в виртуальном рабочем столе (реестр `Explorer\Desktops`).
+- **esync/fsync:** `--wine-esync`/`--wine-fsync` (opt-in; дефолт пресета `windows` — оба on).
+- **Спуфинг/аудит:** LD_PRELOAD-шим действует на unix-процессы бокса; Windows-приложения (PE) его не загружают — версия Windows подменяется реестром, остальное Wine-специфика. GUI/audio/D-Bus/GPU — как в namespace.
+- **Ограничения:** NT-ядро и kernel-mode проверки не эмулируются (фундаментально); защитники с проверкой драйверов работать не будут.
+
 ## Шифрование, снапшоты, образы
 
 | Возможность | Поведение |
@@ -327,11 +356,12 @@ $CLI import demo.box --name demo-copy --password 'img-pw'
 | `private-compat` | Data + Compatibility | — | ✅ | ✅ | — | — | — |
 | `compat` | Compatibility | — | — | ✅ | — | — | — |
 | `virtual` | Virtual | — | — | — | ✅ | — | — |
+| `windows` | Windows (Wine) | — | — | ✅ | — | — | — |
 | `vault` | Confidential Vault | — | — | ✅ | — | ✅ | ✅ |
 
 - **Security:** strict userns, seccomp allowlist, Landlock. **Data:** `maskSecrets` + `antiFingerprint`; у `private`/`hardened` — nested Wayland, `protect`, private clipboard, pulse-only.
-- **Compatibility:** compat seccomp + полный GUI. **Virtual:** microVM (QEMU/KVM, своё ядро, `root.img`, headless). **Encrypted:** шифрованный контейнер. **Confidential:** контейнер + autoLock + шифрованные снапшоты + `rootProtection` + `confidential`.
-- Алиасы: `security → hardened`, `privacy → private`, `compat-chromium → compat`, `compat-headless → headless`, `privacy-compat → private-compat`.
+- **Compatibility:** compat seccomp + полный GUI. **Virtual:** microVM (QEMU/KVM, своё ядро, `root.img`, headless). **Windows (Wine):** Wine/WinVM-бэкенд (per-box префикс, hideHostFs, esync/fsync, compat seccomp + полный GUI). **Encrypted:** шифрованный контейнер. **Confidential:** контейнер + autoLock + шифрованные снапшоты + `rootProtection` + `confidential`.
+- Алиасы: `security → hardened`, `privacy → private`, `compat-chromium → compat`, `compat-headless → headless`, `privacy-compat → private-compat`, `wine`/`winvm → windows`.
 
 ## Конфигурация и хранилище
 
@@ -399,7 +429,7 @@ BoxConfig (кратко; полные типы — packages/shared/src/index.ts)
 | **Secure erase** на CoW/SSD | FTL/wear leveling/журналы ФС сохраняют данные вне контроля ОС | LUKS: уничтожение ключа = уничтожение данных |
 | **Landlock denylist**: имена соседей видны в listing | Path-based MAC: имена лежат в родительском каталоге | Deny на родителе (ломает listing целиком) |
 | **Confidential**: host-процесс того же UID видит `/proc` и шлёт сигналы | POSIX DAC внутри одного UID | `user.enabled` — отдельный UID через subuid |
-| **Windows-пресет** — косметика OS-слоя | Userspace не эмулирует NT-ядро и kernel-mode проверки | Wine / Windows-VM (вне скоупа) |
+| **Windows-пресет** — косметика OS-слоя | Userspace не эмулирует NT-ядро и kernel-mode проверки | Wine (бэкенд `wine`/WinVM) / Windows-VM |
 | **Side channels** (кэш/тайминги на общем железе) | Физика shared hardware; RDTSC спуфится, кэш — нет | Нет (MicroVM отделяет ядро, но не кристалл) |
 
 **Фундаментально для Namespace** (общее ядро; граница — только MicroVM): kernel-уровень и kernel-фингерпринты, сырой `RDTSC` вне vDSO и непатчируемые инструкции, нативный GPU/WebGL-стек хоста, TCP-стек ядра хоста за пределами релеев; статические бинарники вне перехвата seccomp user-notif (uname/statfs/open + CPUID через ptrace) шим не видит.

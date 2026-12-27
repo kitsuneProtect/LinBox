@@ -58,6 +58,9 @@ import type {
   SecureEraseResult,
   SecurityConfig,
   UserConfig,
+  WineConfig,
+  WineDriveConfig,
+  WineStatus,
   SnapshotFileEntry,
   SnapshotInfo,
   SpoofingConfig,
@@ -115,13 +118,16 @@ Usage:
                  [--protect|--no-protect] [--nested-wayland|--no-nested-wayland]
                  [--dbus-filter|--no-dbus-filter] [--dbus-allow a,b] [--dbus-deny a,b]
                  [--audio-policy full|pulse] [--clipboard host|private|none]
-                 [--preset hardened|security-only|private|headless|private-compat|compat|virtual|vault]
+                 [--preset hardened|security-only|private|headless|private-compat|compat|virtual|windows|vault]
                  [--trigger-init CMD]... [--trigger-start CMD]... [--trigger-stop CMD]... [--trigger-exit CMD]...
                  [--trigger-recovery CMD]... [--trigger-timeout MS]
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--privileged|--no-privileged]
                  [--package-install|--no-package-install] [--priv-uid N] [--priv-gid N] [--user|--no-user] [--user-name NAME] [--user-home PATH]
-                 [--isolation namespace|microvm] [--microvm|--no-microvm] [--vm-image-mode raw|layered]
+                 [--isolation namespace|microvm|wine] [--microvm|--no-microvm] [--wine|--no-wine] [--vm-image-mode raw|layered]
                  [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH]
+                 [--wine-version win11|win10|win8|win7|winxp] [--wine-arch win64|win32]
+                 [--wine-vd WxH|--no-wine-vd] [--wine-drive "C=/path"] [--wine-drive-clear]
+                 [--wine-share-host|--wine-hide-host] [--wine-esync|--no-wine-esync] [--wine-fsync|--no-wine-fsync]
                  [--audit|--no-audit] [--trace|--no-trace] [--memory MB] [--memory-high MB] [--swap-max MB]
                  [--process-memory MB] [--pids N] [--cpu PERCENT] [--cpu-weight N] [--io-weight N]
                  [--io-max "8:0 rbps=1048576 wbps=524288"] [--cpuset-cpus 0-3] [--cpuset-mems 0]
@@ -172,8 +178,11 @@ Usage:
                  [--force-programs a,b] [--start-programs "cmd1,cmd2"] [--no-programs]
                  [--privileged|--no-privileged] [--package-install|--no-package-install] [--priv-uid N] [--priv-gid N]
                  [--user|--no-user] [--user-name NAME] [--user-home PATH] [--no-user-home]
-                 [--isolation namespace|microvm] [--microvm|--no-microvm] [--vm-image-mode raw|layered]
+                 [--isolation namespace|microvm|wine] [--microvm|--no-microvm] [--wine|--no-wine] [--vm-image-mode raw|layered]
                  [--vm-cpus N] [--vm-memory MB] [--vm-disk MB] [--vm-kernel PATH|--no-vm-kernel]
+                 [--wine-version win11|win10|win8|win7|winxp] [--wine-arch win64|win32]
+                 [--wine-vd WxH|--no-wine-vd] [--wine-drive "C=/path"] [--wine-drive-clear]
+                 [--wine-share-host|--wine-hide-host] [--wine-esync|--no-wine-esync] [--wine-fsync|--no-wine-fsync]
                  [--wayland|--no-wayland] [--x11|--no-x11] [--audio|--no-audio]
                  [--gpu|--no-gpu] [--dbus|--no-dbus] [--audit|--no-audit] [--trace|--no-trace]
                  [--memory MB] [--memory-high MB] [--swap-max MB] [--process-memory MB] [--pids N]
@@ -205,6 +214,7 @@ Usage:
   sandbox addon apply <box> <addon>
   sandbox privileged
   sandbox microvm
+  sandbox wine
   sandbox launch -- <command...>
   sandbox rm <name> [--keep-data]
   sandbox tui
@@ -226,7 +236,7 @@ function parseFlags(args: string[]) {
       const next = args[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
         flags[a] = next;
-        if (/^--(trigger-(init|start|stop|exit|recovery)|cmdline-rule)$/.test(a)) {
+        if (/^--(trigger-(init|start|stop|exit|recovery)|cmdline-rule|wine-drive)$/.test(a)) {
           (repeated[a] ??= []).push(next);
         }
         i++;
@@ -730,8 +740,86 @@ function applyPrivilegedFlags(current: PrivilegedConfig, flags: Record<string, s
 function parseIsolationBackend(value: string | boolean | undefined): IsolationBackend | undefined {
   if (value === undefined) return undefined;
   if (value === true) return undefined;
-  if (value === "namespace" || value === "microvm") return value;
-  throw new Error(`Invalid --isolation: ${value} (use namespace|microvm)`);
+  if (value === "namespace" || value === "microvm" || value === "wine") return value;
+  throw new Error(`Invalid --isolation: ${value} (use namespace|microvm|wine)`);
+}
+
+function parseWineDrives(entries: string[] | undefined): WineDriveConfig[] {
+  const out: WineDriveConfig[] = [];
+  for (const entry of entries ?? []) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) throw new Error(`Invalid --wine-drive: ${entry} (use letter=/host/path, e.g. --wine-drive "C=/mnt/games")`);
+    const letter = entry.slice(0, eq).trim().toUpperCase().replace(/:$/, "");
+    const dir = entry.slice(eq + 1).trim();
+    if (!/^[A-Z]$/.test(letter)) throw new Error(`Invalid --wine-drive letter: ${letter} (use A-Z)`);
+    if (!dir.startsWith("/")) throw new Error(`Invalid --wine-drive path: ${dir} (absolute host path required)`);
+    out.push({ letter, path: dir });
+  }
+  return out;
+}
+
+function applyWineFlags(next: IsolationConfig, flags: Record<string, string | boolean>, repeated: Record<string, string[]>, touched: { value: boolean }): void {
+  const version = flags["--wine-version"];
+  if (typeof version === "string") {
+    const v = version.trim();
+    if (!["win11", "win10", "win8", "win7", "winxp"].includes(v)) {
+      throw new Error(`Invalid --wine-version: ${v} (use win11|win10|win8|win7|winxp)`);
+    }
+    next.wine.windowsVersion = v as WineConfig["windowsVersion"];
+    touched.value = true;
+  }
+  const arch = flags["--wine-arch"];
+  if (typeof arch === "string") {
+    const a = arch.trim();
+    if (a !== "win64" && a !== "win32") throw new Error(`Invalid --wine-arch: ${a} (use win64|win32)`);
+    next.wine.arch = a;
+    touched.value = true;
+  }
+  if (typeof flags["--wine-vd"] === "string") {
+    const vd = flags["--wine-vd"].trim();
+    if (!/^\d{2,5}x\d{2,5}$/.test(vd)) throw new Error(`Invalid --wine-vd: ${vd} (use WxH, e.g. 1280x800)`);
+    next.wine.virtualDesktop = vd;
+    touched.value = true;
+  }
+  if (flags["--no-wine-vd"] === true) {
+    next.wine.virtualDesktop = "";
+    touched.value = true;
+  }
+  const drives = parseWineDrives(repeated["--wine-drive"]);
+  if (drives.length > 0) {
+    const merged = new Map(next.wine.drives.map((d) => [d.letter, d]));
+    for (const d of drives) merged.set(d.letter, d);
+    next.wine.drives = [...merged.values()].sort((a, b) => a.letter.localeCompare(b.letter));
+    touched.value = true;
+  }
+  if (typeof flags["--wine-drive-clear"] === "string" || flags["--wine-drive-clear"] === true) {
+    next.wine.drives = [];
+    touched.value = true;
+  }
+  if (flags["--wine-share-host"] === true) {
+    next.wine.hideHostFs = false;
+    touched.value = true;
+  }
+  if (flags["--wine-hide-host"] === true) {
+    next.wine.hideHostFs = true;
+    touched.value = true;
+  }
+  if (flags["--wine-esync"] === true) {
+    next.wine.esync = true;
+    touched.value = true;
+  }
+  if (flags["--no-wine-esync"] === true) {
+    next.wine.esync = false;
+    touched.value = true;
+  }
+  if (flags["--wine-fsync"] === true) {
+    next.wine.fsync = true;
+    touched.value = true;
+  }
+  if (flags["--no-wine-fsync"] === true) {
+    next.wine.fsync = false;
+    touched.value = true;
+  }
 }
 
 function applyIsolationFlags(current: IsolationConfig, flags: Record<string, string | boolean>): IsolationConfig {
@@ -747,6 +835,14 @@ function applyIsolationFlags(current: IsolationConfig, flags: Record<string, str
     touched = true;
   }
   if (flags["--no-microvm"] === true) {
+    next.backend = "namespace";
+    touched = true;
+  }
+  if (flags["--wine"] === true) {
+    next.backend = "wine";
+    touched = true;
+  }
+  if (flags["--no-wine"] === true) {
     next.backend = "namespace";
     touched = true;
   }
@@ -781,6 +877,19 @@ function applyIsolationFlags(current: IsolationConfig, flags: Record<string, str
     touched = true;
   }
   return touched ? next : current;
+}
+
+function applyIsolationFlagsRepeated(
+  current: IsolationConfig,
+  flags: Record<string, string | boolean>,
+  repeated: Record<string, string[]>,
+): IsolationConfig {
+  // normalize copies: applyWineFlags may otherwise mutate `current` in place and
+  // eat the JSON diff against box.config.isolation (yielding "No changes").
+  const next = normalizeIsolationConfig(applyIsolationFlags(current, flags));
+  const touched = { value: false };
+  applyWineFlags(next, flags, repeated, touched);
+  return touched.value ? normalizeIsolationConfig(next) : next;
 }
 
 function globRegex(pattern: string): RegExp {
@@ -1097,7 +1206,12 @@ async function main() {
       console.log("NAME".padEnd(20) + "STATUS".padEnd(10) + "PID".padEnd(8) + "ISO".padEnd(10) + "NET".padEnd(9) + "FS".padEnd(10) + "DESCRIPTION");
       for (const b of boxes) {
         const netLabel = b.config.network.mode === "isolated" ? "off" : b.config.network.mode;
-        const isoLabel = b.config.isolation?.backend === "microvm" ? "microvm" : "namespace";
+        const isoLabel =
+          b.config.isolation?.backend === "microvm"
+            ? "microvm"
+            : b.config.isolation?.backend === "wine"
+              ? "wine"
+              : "namespace";
         console.log(
           b.config.name.padEnd(20) +
             b.runtime.status.padEnd(10) +
@@ -1171,7 +1285,7 @@ async function main() {
       const programs = applyProgramFlags(normalizeProgramsConfig({}), flags, repeated);
       const privileged = applyPrivilegedFlags(normalizePrivilegedConfig({}), flags);
       const user = applyUserFlags({ enabled: true, name: "sandbox" }, flags);
-      const isolation = applyIsolationFlags(normalizeIsolationConfig({}), flags);
+      const isolation = applyIsolationFlagsRepeated(normalizeIsolationConfig({}), flags, repeated);
       const limits: Record<string, unknown> = {};
       applyLimitFlags(limits, flags);
       const netModeFlag = parseNetworkMode(flags["--net-mode"]);
@@ -1310,7 +1424,7 @@ async function main() {
       if (JSON.stringify(privileged) !== JSON.stringify(box.config.privileged)) patch.privileged = privileged;
       const user = applyUserFlags(box.config.user, flags);
       if (JSON.stringify(user) !== JSON.stringify(box.config.user)) patch.user = user;
-      const isolation = applyIsolationFlags(box.config.isolation, flags);
+      const isolation = applyIsolationFlagsRepeated(box.config.isolation, flags, repeated);
       if (JSON.stringify(isolation) !== JSON.stringify(box.config.isolation)) patch.isolation = isolation;
       if (Object.keys(patch).length === 0) {
         if (presetApplied) {
@@ -1710,6 +1824,11 @@ async function main() {
     }
     case "microvm": {
       const res = await rpcCall<MicroVmStatus>("microvm.status");
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+    case "wine": {
+      const res = await rpcCall<WineStatus>("wine.status");
       console.log(JSON.stringify(res, null, 2));
       break;
     }

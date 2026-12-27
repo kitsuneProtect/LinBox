@@ -112,6 +112,7 @@ import {
   vmGuestIp,
   type VmGuestSetup,
 } from "./microvm";
+import { validateWineRuntime, wineBindDirs, wineEnv, wineWrapCommand } from "./wine";
 
 const children = new Map<string, ChildProcess>();
 const vethRelays = new Map<string, RelayHandle[]>();
@@ -731,9 +732,11 @@ function ensureLandlockConfig(name: string, config: BoxConfig): string {
     for (const port of ll.network.connectPorts) lines.push(`net_connect ${port}`);
     for (const port of ll.network.bindPorts) lines.push(`net_bind ${port}`);
   }
-  writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });
+  // Readable inside the box: sandbox-launcher opens this file after dropping to the
+  // box user (subuid mapping makes 0600 daemon-owned files unreadable there).
+  writeFileSync(file, lines.join("\n") + "\n", { mode: 0o644 });
   try {
-    chmodSync(file, 0o600);
+    chmodSync(file, 0o644);
   } catch {
     /* ignore */
   }
@@ -1073,9 +1076,12 @@ export function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), p
     const waylandName =
       desktop?.wayland?.displayName ?? (gui.wayland && config.gui.wayland && !policy.nestedWayland ? gui.wayland.name : undefined);
     if (waylandName) env.WAYLAND_DISPLAY = waylandName;
-    const x11Allowed = desktop?.x11
-      ? true /* spoofing X proxy is in front of the socket */
-      : (desktop ? desktop.effectiveX11 : policy.x11) && !spoofingSuppressesX11(config);
+    const x11Allowed =
+      config.isolation?.backend === "wine"
+        ? false /* wine uses its native wayland driver; XWayland breaks .NET init (no Xauthority) */
+        : (desktop?.x11
+          ? true /* spoofing X proxy is in front of the socket */
+          : (desktop ? desktop.effectiveX11 : policy.x11) && !spoofingSuppressesX11(config));
     if (x11Allowed && gui.x11Dir && gui.display) {
       env.DISPLAY = desktop?.x11 ? ":0" : gui.display;
       if (gui.xauthority) env.XAUTHORITY = user.enabled ? "/tmp/.sandbox-xauthority" : gui.xauthority;
@@ -1113,6 +1119,9 @@ export function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), p
     }
   }
   Object.assign(env, browserTlsEnv(config));
+  if (config.isolation?.backend === "wine") {
+    Object.assign(env, wineEnv(config));
+  }
   if (packageInstallEnabled(config)) {
     const account = resolvePackageAccount(config);
     env.SANDBOX_PKG_USER = account.name;
@@ -1725,7 +1734,10 @@ function buildBwrapArgs(
 ): string[] {
   const name = config.name;
   const rawCommand = commandOverride ?? config.command;
+  const wineBackend = config.isolation?.backend === "wine";
   const staticWrap = staticSupervisorWrap(config, rawCommand);
+  // Wine backend: prefix init + registry settings + optional `wine` wrapping.
+  const effectiveCommand = wineBackend ? wineWrapCommand(config, rawCommand) : rawCommand;
   const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   ensureDir(p.root);
   ensureDir(p.upper);
@@ -2137,6 +2149,16 @@ function buildBwrapArgs(
   for (const [key, value] of Object.entries(boxEnv(config, gui, opts?.tlsProxyUrl ?? opts?.proxyEnvUrl))) {
     args.push("--setenv", key, value);
   }
+  if (wineBackend) {
+    // Read-only binds: DOS drives and (with hideHostFs) the wine support tree
+    // (/usr/share/wine — mono/gecko, located by mscoree through the Z: drive).
+    // The prefix itself lives on the box overlay ($HOME/.wine) so it is owned by
+    // the box user (subuid mapping makes a daemon-side bind fail wine's
+    // ownership check).
+    for (const bind of wineBindDirs(config)) {
+      args.push("--ro-bind", bind.host, bind.inside);
+    }
+  }
   if (process.env.SANDBOX_SECCOMP_DEBUG) {
     args.push("--setenv", "SANDBOX_SECCOMP_DEBUG", process.env.SANDBOX_SECCOMP_DEBUG);
   }
@@ -2198,8 +2220,8 @@ function buildBwrapArgs(
     return args;
   }
   const command = tlsPlan
-    ? `if [ -x ${tlsPlan.setupInBox} ]; then ${tlsPlan.setupInBox}; fi; exec /bin/sh -c ${shellQuote(rawCommand)}`
-    : rawCommand;
+    ? `if [ -x ${tlsPlan.setupInBox} ]; then ${tlsPlan.setupInBox}; fi; exec /bin/sh -c ${shellQuote(effectiveCommand)}`
+    : effectiveCommand;
   if (supervisor && launcherUserActive(config)) {
     // The supervisor must stay at uid 0 in the outer user namespace (host daemon UID) for nsenter;
     // the child launcher drops to the sandbox user.
@@ -2958,7 +2980,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
   children.set(name, sup);
   writeRuntime(name, {
     status: "running",
-    backend: "namespace",
+    backend: config.isolation?.backend === "wine" ? "wine" : "namespace",
     pid: bwrapPid,
     netPid: sup.pid,
     netAuxPid: auxChild?.pid,
@@ -3087,6 +3109,9 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
 }
 
 async function startBoxInner(name: string, config: BoxConfig, commandOverride: string | undefined) {
+  if (config.isolation?.backend === "wine") {
+    validateWineRuntime(config);
+  }
   if (config.network.mode === "managed") {
     return startManagedBox(name, config, commandOverride);
   }
@@ -3145,7 +3170,7 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
   children.set(name, child);
   writeRuntime(name, {
     status: "running",
-    backend: "namespace",
+    backend: config.isolation?.backend === "wine" ? "wine" : "namespace",
     pid: child.pid,
     netProxyUrl: tlsProxyUrlValue,
     startedAt,

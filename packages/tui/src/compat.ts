@@ -150,6 +150,7 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
   };
 
   const microvm = s.isolationBackend === "microvm";
+  const wine = s.isolationBackend === "wine";
   const proxy = s.proxy.trim();
   const managed = s.netMode === "managed";
   const hostNet = s.netMode === "host";
@@ -159,6 +160,17 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
   const limitsMemoryMb = Number(s.limitsMemory.trim());
   const spoofField = (id: string): string | boolean => s.spoof[id] ?? false;
   const spoofGroupOn = (g: string): boolean => Boolean(spoofField(`sp_${g}_enabled`));
+
+  // Wine (WinVM): namespace stack + a per-box WINEPREFIX. Wine itself is not an
+  // isolation boundary — the boundary stays the namespace backend.
+  if (wine) {
+    if (spoofOn) {
+      warn("spoofEnabled", "Wine: LD_PRELOAD-шим не действует на Windows-приложения (спуфинг видят только unix-процессы бокса); версия Windows — через реестр");
+    }
+    if (s.packageInstall) {
+      force("privPkg", false, "Package install не нужен в Wine-боксе (префикс отдельный)");
+    }
+  }
 
   // Isolation backend / container / GUI
   if (microvm) {

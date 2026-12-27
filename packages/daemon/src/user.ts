@@ -336,4 +336,34 @@ export function repairUpperPermissions(config: BoxConfig): void {
   } catch {
     /* best effort */
   }
+  // Wine checks prefix ownership (stat uid == euid); a restore materializes the
+  // upper as the daemon uid, so re-own it for the subordinate host UID (mapped to
+  // 0 inside the user namespace). POSIX ACLs are not enough for wine.
+  if (config.isolation?.backend === "wine") {
+    try {
+      spawnSync(
+        "unshare",
+        [
+          "--user",
+          `--map-users=0:${uidRange.start}:1`,
+          `--map-users=1:${host.uid}:1`,
+          `--map-groups=0:${gidRange.start}:1`,
+          `--map-groups=1:${host.gid}:1`,
+          "--setuid",
+          "0",
+          "--setgid",
+          "0",
+          "--",
+          "chown",
+          "-R",
+          "-h",
+          "0:0",
+          dir,
+        ],
+        { stdio: "ignore", timeout: 60000 },
+      );
+    } catch {
+      /* best effort */
+    }
+  }
 }
