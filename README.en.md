@@ -4,130 +4,359 @@
 
 [![Demo](1.webp)](1.mp4)
 
-**Isolated sandboxes for Linux.** An app inside a box sees a separate "machine": spoofed hardware, a controlled network, a clean filesystem. All without root, on top of standard kernel mechanisms.
-
-## Features
-
-| | |
-|---|---|
-| 🧱 **Isolation** | namespaces + seccomp + Landlock + cgroup limits; copy-on-write: changes stay in the box and can be committed to the host |
-| 🌐 **Network** | isolated / host / managed — default-deny firewall, DNS policy, HTTP/SOCKS5 proxy, port forwarding |
-| 🖥 **Desktop** | Wayland (incl. nested), X11, audio, GPU — only selected sockets; D-Bus filtering, clipboard isolation, screenshot protection |
-| 🎭 **Spoofing** | CPU, RAM, DMI/SMBIOS, disks, GPU, monitor, OS (Ubuntu/Windows/Android/…), CPUID, RDTSC, TCP fingerprint |
-| 🌍 **Browser** | TLS/HTTP2 fingerprint (JA3/JA4), User-Agent/Client Hints, JS (navigator/WebGL) — Chrome/Edge/Firefox/Android profiles |
-| 🔐 **Data** | encrypted container (AES-256-GCM), snapshots (CoW/incremental/encrypted), `.box` images, secure erase |
-| 🚀 **MicroVM** | separate guest kernel on QEMU/KVM — a kernel-level boundary |
-| ⌨️ **Control** | TUI with a built-in terminal, CLI, JSON-RPC daemon, presets, addons, triggers |
+Linux-native manager of isolated sandboxes: **TUI**, **CLI**, a JSON-RPC daemon and two backends — **Namespace** (bubblewrap) and **MicroVM** (QEMU/KVM). One config, shared presets, audit and spoofing across both modes. Runs without root: namespaces, overlayfs, seccomp-bpf, Landlock, cgroup v2 — mainline kernel primitives, no kernel modules.
 
 ## Two backends
 
 ```
-              ┌───────────────────────────┐
- TUI / CLI ─► │  sandboxd (JSON-RPC)      │
-              └─────────────┬─────────────┘
-                    ┌───────┴────────┐
-                    ▼                ▼
-              Namespace          MicroVM
-              (bubblewrap)       (QEMU/KVM)
+                  ┌───────────────────────────────┐
+   TUI / CLI ───► │ sandboxd (JSON-RPC, Unix sock)│
+                  └───────────────┬───────────────┘
+                                  │
+               ┌──────────────────┴──────────────────┐
+               ▼                                     ▼
+   Namespace (bubblewrap)                    MicroVM (QEMU/KVM)
+   shared host kernel                        own kernel + root.img
 ```
 
 | | Namespace | MicroVM |
 |---|---|---|
-| Kernel | shared with host | separate (KVM) |
-| Boundary | syscall level | kernel level |
-| GUI | Wayland/X11/GPU/audio | headless |
-| Spoofing | fake fs + LD_PRELOAD | same + CPUID/SMBIOS/TSC via QEMU |
-| Start time | instant | seconds |
+| Kernel | shared with host | separate, KVM |
+| Filesystem | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (or layered base+session) |
+| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless |
+| Network | isolated / host / managed (`pasta`/`slirp4netns`/`veth`/`tap`) | isolated / host / managed (QEMU user-net + guest nftables/DNS) |
+| Encryption & snapshots | container, `rootProtection`, snapshots, changes/commit | layered mode: LUKS base, changes/commit/image snapshots; raw — as before |
+| Spoofing | fake fs + LD_PRELOAD shim + seccomp user-notif | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + guest network |
+| User / security / audit | yes | yes, inside the guest |
 
-Presets: `hardened`, `security-only`, `private`, `compat`, `virtual` (=MicroVM), `vault` (encryption) — `$CLI presets` prints the comparison matrix.
+Backend selection — `isolation.backend` (`namespace` by default) or the `virtual` preset.
 
 ## Quick start
 
 ```sh
 # Arch Linux (example)
-sudo pacman -S --needed bubblewrap passt nftables util-linux tar gcc dbus fuse3
-curl -fsSL https://bun.sh/install | bash     # Bun 1.3.14+
+sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard \
+  dbus wlroots0.20 wayland-protocols libxkbcommon
+curl -fsSL https://bun.sh/install | bash && export PATH="$HOME/.bun/bin:$PATH"
 
 cd Sandbox && bun install && bun run typecheck
-bun run tui                # TUI — starts the daemon automatically
-bun run cli -- list        # CLI
-./sandbox-audit            # audit your protection: 72 checks
+bun run tui                 # TUI; sandboxd starts automatically
+bun run cli -- list         # CLI
+./sandbox-audit             # standalone protection audit (72 checks)
 ```
 
-| Dependencies | |
+TUI/CLI run **as non-root**: the daemon works as the user, sandboxes use unprivileged namespaces.
+
+| Component | Purpose |
 |---|---|
-| Required | bubblewrap 0.9+, passt, nftables, util-linux, tar, gcc, libdbus, fuse3 |
-| MicroVM | QEMU/KVM, guest kernel, zstd, e2fsprogs |
-| Optional | slirp4netns, btrfs/zfs (native snapshots), wlroots 0.20 (nested Wayland), Go 1.24 (TLS helper rebuild) |
+| Linux + unprivileged userns + overlayfs in userns | namespaces and copy-on-write |
+| Bun 1.3.14+ | daemon, CLI, TUI, audit |
+| bubblewrap 0.9+ with `--overlay` | Namespace backend |
+| passt (`pasta`) | rootless managed networking, default |
+| nftables + NFQUEUE | firewall, DNS redirect, proxy |
+| util-linux (`nsenter`, `setpriv`) | commands in a running sandbox |
+| GNU tar, `7z`; gcc + libc headers | snapshots/archives; helper compilation |
+| libdbus-1; fuse3 + OpenSSL `libcrypto` | D-Bus proxy; `sandbox-fuse` (rootProtection) |
+| cgroup v2 (optional) | memory/CPU/PID/IO limits |
+| QEMU/KVM, guest kernel, `zstd`, `e2fsprogs` | MicroVM |
+| Go 1.24+ or prebuilt `sandbox-tlsproxy` | TLS/HTTP2 spoofing |
+
+Optional: `slirp4netns` (network fallback), `wlroots 0.20` (nested Wayland), `btrfs-progs`/ZFS (native snapshots), `cryptsetup` (LUKS layered microVM).
 
 ```sh
-# optional setuid helpers: veth/tap networking and ports <1024
+# setuid helpers (optional): veth/tap networking and ports <1024
 gcc -O2 -o packages/daemon/bin/sandbox-nethelper packages/daemon/native/sandbox-nethelper.c
 sudo install -o root -g root -m 4755 packages/daemon/bin/sandbox-nethelper /usr/local/libexec/sandbox-nethelper
-# same for packages/daemon/native/sandbox-privhelper.c
+# same for native/sandbox-privhelper.c (sandbox-privhelper)
 ```
 
 ## TUI
 
-```
-┌──────────────┬────────────────────────────────────────────┐
-│ Sandboxes    │ Card: Isolation · Runtime · Network        │
-│ ▸ demo       ├────────────────────────────────────────────┤
-│ ▸ win        │ Preview: [ log ] [ files ] [ net ]         │
-└──────────────┴────────────────────────────────────────────┘
-```
-
 | Key | Action |
 |---|---|
-| `↑/↓` `Enter` | select, expand setting groups |
-| `Tab` | log / files / net tabs (table ↔ graph — `g`) |
+| `↑/↓`, `Enter`/`→`/`←` | select; expand/collapse setting group |
+| `Tab` / `Shift+Tab` | `log / files / net` tabs (`g` — table ↔ graph); field navigation |
+| `n` / `e` / `d` | create / edit / delete |
 | `r` / `s` / `c` | start / stop / run command |
-| `t` | built-in PTY terminal (`F10` to detach) |
-| `S` / `e` / `n` / `d` | snapshots / edit / new / delete |
+| `t` | built-in PTY terminal (`F10`/`Ctrl+]` to detach) |
+| `S` / `l` / `Shift+C` | snapshots and container / logs / commit changes |
 | `p` / `Ctrl+F` / `?` / `q` | presets / search / help / quit |
+| `Shift+D` | daemon restart (with confirmation) |
+
+The create/edit form is a hierarchical menu with search; the **`Mode`** switch (`Namespace (seccomp)` / `MicroVM (KVM)`) changes the field set. Compatibility marks: `⚠` warning, `⊘` locked, `↳` value coerced, `✗` error — locked fields are not editable. Updates use an event stream (`events.subscribe`), no polling; preview `log`/`files`/`net` — log tail, file graph, live connections + trace.
 
 ## CLI
 
+| Category | Commands |
+|---|---|
+| Lifecycle | `list`, `create`, `info`, `update`, `start`, `stop`, `logs`, `exec`, `launch`, `rm` |
+| Observation | `network`, `connections`, `filegraph`, `trace`, `changes`, `commit` |
+| Snapshots & container | `snapshots`, `snapshot create/files/restore/delete`; `container status/init/unlock/lock/backup-key` |
+| Images | `export`, `import`, `archive export/import` |
+| Configuration | `presets`, `addons`, `addon apply`, `privileged`, `microvm`, `spoofing` |
+| Maintenance | `erase`, `tui` |
+
 ```sh
 CLI="bun run cli --"
+$CLI create demo --net --no-gui && $CLI start demo
+$CLI exec demo -- 'id; uname -a' && $CLI changes demo && $CLI commit demo
 
-$CLI create demo --net --no-gui          # box with managed networking
-$CLI start demo
-$CLI exec demo -- 'id; uname -a'
-$CLI changes demo && $CLI commit demo    # diff vs host → commit
+# managed network: rules + DNS policy + port forward
+$CLI create web --net --rules "allow 0.0.0.0/0 443 tcp" \
+  --dns-mode allow --dns-allow example.com --ports "8080:80"
 
-# profile examples
-$CLI create web --net --rules "allow 0.0.0.0/0 443 tcp" --dns-mode allow --dns-allow example.com
-$CLI create win --microvm --net --spoof --spoof-os-preset windows --spoof-browser
-$CLI create secret --preset vault --password 's3cret'
-$CLI snapshot create demo --incremental
-$CLI export demo demo.box --encrypt --password 'img-pw'
+# hardening + privacy + limits
+$CLI create strictbox --no-gui --strict --seccomp-mode deny --landlock \
+  --mask-secrets --anti-fingerprint --process-memory 256 --memory 512 --pids 128 --cpu 80
+
+# spoofing: Windows + Browser/TLS + RDTSC in microVM
+$CLI create win --microvm --net --no-gui --spoof --spoof-os-preset windows --spoof-browser --spoof-rdtsc
+
+# tap backend: attach to a host bridge (setuid nethelper required)
+$CLI create bridged --net --net-backend tap --tap-bridge br0
+
+# root package mode (pacman without host root) and presets
+$CLI create pkg --package-install --net-mode host --no-gui --command 'sleep 10000'
+$CLI start pkg && $CLI exec pkg -- 'sudo pacman -S --noconfirm tree'
+$CLI create vault --preset vault --password 's3cret'
+$CLI export demo demo.box --encrypt --password 'img-pw' --snapshots
 ```
 
-## How it works
+## Isolation
 
-**Isolation** — ro `/` + overlay (writes stay in the box), seccomp deny/allowlist, Landlock paths and ports, cgroup limits, privacy masks (`~/.ssh`, machine-id, MAC/IP), confidential mode.
+```
+namespaces (user, pid, ipc, uts, net, mount, cgroup)
+├─ filesystem: ro / + overlay / tmpfs / readonly + privacy masks
+├─ seccomp-bpf: deny-list (compat/strict) or allowlist
+├─ Landlock: paths + TCP connect/bind ports
+├─ privileges: userns, no_new_privs, cap-drop ALL, RLIMIT_AS
+├─ cgroup v2: memory / pids / cpu / io / cpuset
+├─ network: isolated / host / managed + nftables + DNS + proxy
+├─ desktop: Wayland / X11 / audio / GPU / D-Bus proxy
+└─ MicroVM (optional): own kernel, QEMU/KVM, root.img
+```
 
-**Network** — `isolated` (no network) / `host` / `managed` (nftables default-deny + rules + DNS allow/deny + proxy + ports); backends `pasta` (default), `slirp4netns`, `veth`, `tap`.
+| Layer | Behavior |
+|---|---|
+| **Seccomp** | `deny` (compat) — deny-list of dangerous syscalls; `mount`/`umount2`/`pivot_root` allowed with userns (needed by nested bwrap: GTK/glycin, Firefox/Tor Browser); `strict` — plus `ptrace`/`chroot`/`unshare` and `--disable-userns`; `allowlist` — only the allowed syscall set |
+| **Filesystem** | `overlay` — ro `/` + overlay `overlayPaths` (`$HOME` by default), `changes`/`commit`; `ephemeral` — tmpfs; `readonly` — read-only |
+| **User** | `user.enabled`: separate profile `/home/<name>`, passwd/group; in namespace — subordinate host UID from `/etc/subuid`/`/etc/subgid` + ACL, in microVM — a user inside the guest |
+| **Landlock** | allowlist/denylist paths, read/write/full, optional TCP connect/bind ports (sandbox-launcher) |
+| **Limits** | cgroup v2 (`memory`, `memoryHigh`, `swapMax`, `pids`, `cpu`, `cpuWeight`, `ioWeight`, `ioMax`, `cpuset`); `processMemoryMb` — `RLIMIT_AS` via `sandbox-launcher` |
+| **Confidential Box** | `PR_SET_DUMPABLE=0` for processes (via the shim), `sandbox-init` supervisor for `nsenter`/exec/PTY |
+| **Root protection** | `sandbox-fuse` keeps plaintext `upper/`/`work/` in a private tmpfs; host processes get EACCES |
+| **Package install** | `privileged.packageInstall`: uid 0 in userns, overlay `/usr /etc /var…`, `sudo`/`su` shims; host untouched |
 
-**Desktop** — toggles `wayland / x11 / audio / gpu / dbus`; the D-Bus proxy blocks secrets/keyring/portals, `protect` denies screenshots and input capture, clipboard `host/private/none`.
+## Network
 
-**Spoofing** — seed-based hardware model + OS/hardware presets; in the browser — TLS/HTTP2 and JS spoofing via a per-box CA and a uTLS profile; anti-VM in MicroVM.
+```
+box ──► netns (isolated / host / managed)
+          ├─ pasta / slirp4netns / veth / tap
+          ├─ nftables: default-deny, rules, MSS clamp, redirect
+          ├─ DNS relay: allow / deny → upstream (TTL cache, stats)
+          └─ proxy: env / transparent / both → HTTP / SOCKS5
+```
 
-**Data** — encrypted container with auto-lock, snapshots (incl. CoW reflink and incremental chains) with selective restore, `.box` images, secure erase.
+| Mode | Description |
+|---|---|
+| `isolated` | separate netns without external interfaces, `lo` only |
+| `host` | shared host netns, no firewall/DNS policy |
+| `managed` (`--net`) | separate netns + backend + nftables default-deny + DNS + proxy + ports |
+
+- **Backends:** `pasta` (IPv4/IPv6, rootless), `slirp4netns` (IPv4-only fallback, `10.0.2.100/24`), `veth` (setuid `sandbox-nethelper`: bridge `sandbox0`, veth `sbx<hash>`, per-box nft table), `tap` (setuid `sandbox-nethelper`, attaches to an existing host bridge — `--net-backend tap --tap-bridge <bridge>`).
+- **Rules/DNS/ports:** `--rules "allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8"`; `--dns-mode any|allow|deny` + `--dns-allow/deny`, TTL cache and stats in `dns-stats.json`; ports `8080:80,5353:53/udp` (bind `127.0.0.1` by default).
+- **Proxy:** `off|env|transparent|both`; HTTP proxy has no UDP support (fail-closed), SOCKS5 — UDP ASSOCIATE via NFQUEUE.
+- **MicroVM:** QEMU user-net `10.0.2.15/24`, gateway `10.0.2.2`; guest nftables, DNS proxy `sandbox-vm-dns`, guest relay for transparent proxy and TLS.
+
+## Desktop
+
+| Toggle | Effect |
+|---|---|
+| `gui.wayland` | Wayland socket or nested compositor (`nestedWayland`) |
+| `gui.x11` | `/tmp/.X11-unix` (unsafe: shared clipboard/screenshots) |
+| `gui.audio` | PipeWire/Pulse; `audioPolicy=pulse` — `pulse/native` only |
+| `gui.gpu` | `/dev/dri/renderD*` (unless `spoofing.gpu` is on) |
+| `gui.dbus` | session D-Bus; `dbusFilter` — filtering proxy |
+| `clipboard` | `host` / `private` / `none` |
+
+- **D-Bus proxy** (`sandbox-dbusproxy`): allow-list of bus names, always-deny secrets/keyring/portal backends; custom allow/deny — `--dbus-allow/deny`; with spoofing — fake UPower/UDisks2.
+- **Nested Wayland** (`sandbox-wayland-comp`, wlroots 0.20): only safe globals (no screencopy/data-control/virtual-keyboard); `sandbox-wlproxy` rewrites `wl_output` (make/model/serial/geometry/refresh) — monitor spoofing.
+- **Wire proxies** (`sandbox-xproxy`, `sandbox-pwproxy`): X11 RandR modes → spoofed resolution, EDID → generated 128-byte EDID, `XWAYLAND*` properties emptied; PipeWire SPA-POD dicts rewritten in place — the server never sees real client names.
+- **Protect** (`--protect`): deny ScreenCast/Screenshot/RemoteDesktop/InputCapture/GlobalShortcuts/Camera/Location; enables nested Wayland, private clipboard, pulse-only, D-Bus filter, disables X11.
+
+## Spoofing
+
+Opt-in (`spoofing.enabled=false`), presets do not enable it. Values are deterministic from `spoofing.seed`; `random` rotates the seed on every start; `hardwarePreset` (`office`, `gaming`, `workstation`, `laptop`, `ultrabook`, `minimal`) picks the hardware class; `--spoof-json` — overrides.
+
+```
+spoofing
+├─ hardware: DMI/SMBIOS · CPU · RAM · Disks · GPU/PCI/USB · Input · Audio · Sensors
+├─ OS: uname · /proc/version · os-release · package DB · swap · NTFS · locale/cursor
+├─ network: MAC/IP · iface/MTU · TCP sysctl + MSS clamp
+├─ timing: CPUID · RDTSC/RDTSCP
+├─ monitor: RandR/EDID (xproxy) · wl_output (wlproxy)
+├─ audio: client names · fake UPower/UDisks2
+├─ browser: TLS/HTTP2 · User-Agent/Client Hints · JS
+└─ antiVm: diskSerial · MAC · hideHypervisor · SMBIOS (microVM)
+```
+
+| Layer | Namespace | MicroVM |
+|---|---|---|
+| Fake fs/proc/sys | bind-mount + shim | 9p `spoofroot` + shim in the guest |
+| CPUID | Intel — faulting; AMD — int3 patch + SIGTRAP | QEMU `-cpu max` + vendor/brand |
+| Static binaries | seccomp user-notif (`sandbox-seccomp-run`): ADDFD redirects, uname/sysinfo/statfs via `process_vm_writev`, CPUID via ptrace | guest CPUID comes from QEMU |
+| RDTSC/RDTSCP | shim `PR_SET_TSC` (dynamic, vDSO-compatible) | shim + `clocksource=tsc` |
+| Anti-VM | CPUID hideHypervisor (if the CPU supports it) | `diskSerial`, MAC, `hideHypervisor` (QEMU + TSC clocksource), fake SMBIOS/DMI |
+| Browser/TLS | host helper + env/transparent proxy | host helper via `10.0.2.2` + `tlsroot` + guest relay |
+| Network/TCP | fake sysfs + managed netns + nft; relays reshape TTL/MSS/window | fake sysfs + guest nftables/DNS + TCP sysctl |
+
+OS presets (`--spoof-os-preset`): `ubuntu`, `debian`, `fedora`, `arch`, `android`, `windows`, `linuxmint`, `kali`, `opensuse`, `alpine`.
+
+### Browser/TLS/UA/JS
+
+Profiles: `chrome-131`, `edge-131`, `firefox-133`, `chrome-android-131`; `auto` picks one compatible with the OS preset.
+
+```
+browser/curl ──env proxy / redirect 443──► sandbox-tlsproxy ──uTLS ClientHello──► site
+       ▲                                          │
+       └──────── per-box CA + JS extension ◄──────┘
+```
+
+- **TLS:** per-box ECDSA CA (`ca.key` never enters the sandbox/guest), uTLS ClientHello (JA3/JA4, ALPN, ciphers, extensions, GREASE), HTTP/2 SETTINGS/WINDOW_UPDATE/PRIORITY and header order.
+- **HTTP/JS:** rewrite of `User-Agent`, `Sec-CH-UA*`, `Accept-Language`; Chromium/Helium MV3 extension, Firefox XPI/policy — patches `navigator.*`, `screen`, WebGL, `userAgentData`.
+- **Policies:** `bypass` (raw relay), `failMode fail-closed|fail-open`, `blockQuic`, `jsPatch`; real ECH/pinning/mTLS — via `bypass`/`fail-open`.
+
+## MicroVM
+
+```
+QEMU -M microvm (< 2 GB RAM; ≥ 2 GB → -M pc) + KVM
+├─ virtio-9p hostroot    / (ro)
+├─ virtio-9p spoofroot   fake /proc, /sys, /etc, DMI/SMBIOS
+├─ virtio-9p tlsroot     CA, extension, XPI, policies (no ca.key)
+├─ virtio-9p guestio     cmdline rules, logs, nft/dns/relay config
+├─ virtio-blk root.img   ext4 overlay (or tmpfs / ro)
+├─ virtio-net user-net   10.0.2.15/24, gateway 10.0.2.2
+├─ virtio-serial ctrl    sandbox-vm-init (PID 1) ─► process
+└─ vhost-vsock (opt-in)  per-VM CID ─► sandbox-vsockrelay ─► unix on host
+```
+
+- Enabled by `isolation.backend = "microvm"` or the `virtual` preset; headless.
+- **Initramfs:** kernel + host modules (`9p`, `overlay`, `virtio_*`, nftables, vsock), static `sandbox-vm-init` (PID 1, control agent), `sandbox-launcher`, `sandbox-vm-dns`, `sandbox-vm-tlsrelay`, `libsandbox-audit.so`.
+- **Applied in the guest:** `user` (passwd/group/home, UID/GID), `privacy.fingerprint`, seccomp, Landlock, dropCaps, confidential, audit, trace, cmdline rules, `processMemoryMb`.
+- **Spoofing:** CPUID via QEMU, `hideHypervisor` (`hypervisor=off,kvm=off` + `clocksource=tsc tsc_early_khz`), `smbios`, `diskSerial`, MAC, RDTSC/RDTSCP, OS/hardware/browser/TLS — inside the guest.
+- **`isolation.microvm.userns`** (opt-in): QEMU under a subordinate UID (unshare + setpriv + ACL) — without root.
+- **Layered persistence (opt-in, `--vm-image-mode layered`):** immutable `base.img` + CoW `session.img` (reflink on btrfs/xfs — instant). `changes` — file-level diff (debugfs), `commit` — session becomes the new base, snapshots — CoW image copies, encryption — LUKS (password on every start). Raw mode and old configs work as before.
+- **Limitations:** no Wayland/X11/GPU/D-Bus/audio; `rootProtection` unsupported; `staticIp` fixed `10.0.2.15`; ports `<1024` require privhelper; without layered, `changes`/`commit` do not cover `root.img`.
+
+## Encryption, snapshots, images
+
+| Feature | Behavior |
+|---|---|
+| **Encrypted container** | `encryption.enabled`; password → scrypt → AES-256-GCM key; on lock `upper/` → `container/data.enc`; `autoLock`; `backup-key` (0600). The password is never stored |
+| **Root protection** | `sandbox-fuse` (fuse3) keeps plaintext in a private tmpfs; host processes get EACCES; fixed at container creation |
+| **Confidential Box** | `PR_SET_DUMPABLE=0` via the shim; `sandbox-init` for `nsenter`/exec/PTY; in microVM — inside the guest |
+| **Snapshots** | stopped sandbox only: `full`, `incremental`, `native` (btrfs/zfs), **`reflink`** (CoW directory, instant on btrfs/xfs), `encrypted`; selective recovery `--path` |
+| **`.box`** | plain `SBXBOX0` or encrypted `SBXENC1` (AES-256-GCM, scrypt); manifest + config + upper/container + snapshots; import with `--name` |
+| **Archives** | `tar`, `tar.gz`, `tar.xz`, `7z`; encryption only for `.box` |
+| **Secure erase** | `erase --snapshots --logs --passes N`; random-byte overwrite, best effort |
+
+```sh
+$CLI create secret --encrypt --password 's3cret' --no-gui
+$CLI start secret && $CLI stop secret       # auto-lock → data.enc
+$CLI container secret backup-key --password 's3cret' --out secret-recovery.json
+$CLI snapshot create demo --incremental
+$CLI snapshot restore demo <id> --path 0/home/user/file
+$CLI import demo.box --name demo-copy --password 'img-pw'
+```
+
+## Presets
+
+| Preset | Profile | Security | Data | Compat | Virtual | Encrypted | Confidential |
+|---|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `hardened` | Security Hardened | ✅ | ✅ | — | — | — | — |
+| `security-only` | Security Only | ✅ | — | — | — | — | — |
+| `private` | Data Protection | — | ✅ | — | — | — | — |
+| `headless` | Headless | — | — | — | — | — | — |
+| `private-compat` | Data + Compatibility | — | ✅ | ✅ | — | — | — |
+| `compat` | Compatibility | — | — | ✅ | — | — | — |
+| `virtual` | Virtual | — | — | — | ✅ | — | — |
+| `vault` | Confidential Vault | — | — | ✅ | — | ✅ | ✅ |
+
+- **Security:** strict userns, seccomp allowlist, Landlock. **Data:** `maskSecrets` + `antiFingerprint`; `private`/`hardened` add nested Wayland, `protect`, private clipboard, pulse-only.
+- **Compatibility:** compat seccomp + full GUI. **Virtual:** microVM (QEMU/KVM, own kernel, `root.img`, headless). **Encrypted:** encrypted container. **Confidential:** container + autoLock + encrypted snapshots + `rootProtection` + `confidential`.
+- Aliases: `security → hardened`, `privacy → private`, `compat-chromium → compat`, `compat-headless → headless`, `privacy-compat → private-compat`.
+
+## Configuration and storage
+
+```
+~/.config/sandbox/
+├─ boxes/<name>.json            # BoxConfig
+└─ addons/<name>.json           # user addons
+
+~/.local/share/sandbox/
+├─ daemon.log
+├─ microvm/initramfs-*.cpio.gz
+└─ boxes/<name>/
+   ├─ upper/0/...  work/0/...   # overlayfs
+   ├─ overlay/                  # FUSE mount with rootProtection
+   ├─ log.txt  audit.log  trace.log  cmdline.rules
+   ├─ runtime.json  seccomp.bpf  landlock.conf
+   ├─ spoof/                    # fake sysfs/procfs/DMI
+   ├─ tls/                      # CA, extension, XPI
+   ├─ snapshots/  container/    # snapshots, data.enc
+   └─ microvm/root.img          # ext4 upper for microVM
+
+$XDG_RUNTIME_DIR/sandbox/sandboxd.sock   # JSON-RPC (0600)
+```
+
+```
+BoxConfig (abridged; full types — packages/shared/src/index.ts)
+├─ name, command, hostname, workingDir, preset
+├─ filesystem { mode: overlay|ephemeral|readonly, overlayPaths[], rwPaths[], roPaths[], tmpfs[] }
+├─ network { mode, backend, rules[], ports[], dns{...}, proxy, proxyMode, staticIp, staticMac }
+├─ gui { wayland, x11, audio, gpu, dbus, dbusFilter, audioPolicy, clipboard, nestedWayland, protect }
+├─ security { seccomp, seccompMode, disableUserns, dropCaps, confidential, landlock{...} }
+├─ privacy { maskSecrets, maskPaths[], antiFingerprint, fingerprint{...} }
+├─ spoofing { seed, random, hardwarePreset, cpu, memory, dmi, disks, gpu, network, monitors,
+│             input, audio, usb, pci, os{...}, browser{...}, sensors, tcp, antiVm }
+├─ isolation { backend: namespace|microvm, microvm { vcpus, memoryMb, diskMb, kernel? } }
+├─ encryption { enabled, autoLock, encryptSnapshots, rootProtection }
+├─ limits, privileged, user { enabled, name, home? }, triggers, programs, audit, trace, env
+└─ ramDisk, storagePath?
+```
+
+- **Portable:** `--portable <dir>` / `SANDBOX_HOME=<dir>` → `<dir>/{config,data,run}` (an isolated instance).
+- **RAM disk:** `ramDisk: true` → `/dev/shm/sandbox-<uid>/boxes/<name>/`; **data path:** `storagePath` / `--data-dir`, migration while stopped.
+
+## Audit
+
+```sh
+./sandbox-audit                     # full report (72 checks)
+./sandbox-audit --quick             # skip microVM/archives/IPv6/UDP
+./sandbox-audit --json              # JSON report
+./sandbox-audit --box mybox         # audit an existing sandbox config (read-only)
+./sandbox-audit --box mybox --menu  # interactive remediation hints
+./sandbox-audit --keep              # keep the temporary directory
+```
+
+Spins up a temporary portable instance (`SANDBOX_HOME=/tmp/…`, its own daemon and boxes) and runs real probes from inside: namespaces/seccomp (syscall matrix with a host baseline)/Landlock/cgroup, filesystem and encryption, snapshots/images, network/DNS/proxy/UDP, desktop/D-Bus/Wayland, spoofing (DMI/CPU/RAM/disks/OS/TCP/monitor), microVM, TLS/UA/JS. Report `[isolated] / [Not isolated] / [skipped]`; exit codes: `0` — clean, `1` — Not isolated found, `2` — startup failure. Real sandboxes are untouched.
 
 ## Limitations
 
-- Namespace shares the host kernel; a full (kernel-level) boundary requires MicroVM.
-- MicroVM is headless; RAM ≥ 2 GB automatically switches the QEMU machine type.
-- Static binaries: spoofing is limited (uname/sysinfo/statfs/opens via the seccomp user-notif supervisor, CPUID via ptrace) — the LD_PRELOAD shim can't see them.
-- Monitor spoofing does not change the current resolution — apps draw on the real screen.
-- Exact TCP stack (beyond relays) and native GPU/WebGL strings are not spoofed.
-- JS patch — Chromium/Firefox only; ECH/pinning/mTLS sites — via `bypass`/`fail-open`.
-- X11 is unsafe (clipboard/screenshots) — use nested Wayland + `protect`.
+- **Namespace** shares the host kernel; the kernel-level boundary is MicroVM only.
+- **MicroVM** is headless: no Wayland/X11/GPU/D-Bus/audio; `rootProtection` unsupported; `staticIp` only `10.0.2.15/24`; ports `<1024` require privhelper. RAM ≥ 2048 MB automatically switches to `-M pc` instead of `-M microvm` (a microvm-machine bug workaround). LUKS/changes/commit/image snapshots require the opt-in layered mode; file-level `changes` are unavailable for LUKS images.
+- **Spoofing:** static binaries are covered by the seccomp user-notif supervisor (uname/sysinfo/statfs/fake-file opens + CPUID via ptrace), everything else is invisible to the shim; X11 RandR: the mode list and EDID are spoofed by the wire proxy, but the current screen resolution stays real (apps draw on it); PipeWire rewrites client names in the protocol; exact TCP stack beyond the relays and native GPU/WebGL strings are not spoofed; the Windows preset is an OS-layer cosmetic, not Windows.
+- **TLS/UA/JS:** real ECH/pinning/mTLS — via `bypass`/`fail-open`; ECH GREASE is ignored by Chromium; the JS patch covers Chromium/Helium/Firefox only.
+- **slirp4netns:** IPv4-only, fixed IP `10.0.2.100/24`, no `staticIp`/IPv6. **Transparent proxy + TCP hostfwd:** host→box replies may be intercepted; use `proxyMode=env`/`off`.
+- **X11** is unsafe (screenshots/keylogging/shared clipboard); use nested Wayland + `--protect`. **Landlock denylist** enumerates siblings along the denied path; directory listing may remain visible.
+- **Confidential Box:** `PR_SET_DUMPABLE=0` applies to dynamic binaries only; a host process with the same UID sees `/proc` and can send signals; in microVM it does not protect against host processes.
+- **Encryption:** the container password is not stored; after a daemon restart the key must be re-entered. **Root protection** requires fuse3/libcrypto/gcc; on a crash, uncommitted changes are lost.
+- **User:** a separate host UID requires `/etc/subuid`/`/etc/subgid` + `newuidmap/newgidmap` + `setfacl`; otherwise falls back to the host UID.
+- **Strict seccomp / `--disable-userns`:** blocks `mount`/`pivot_root` and nested userns; apps with nested bwrap (GTK/glycin SVG, Firefox/Tor Browser) will not start in this mode — use compat (`deny`) with userns.
+- **Secure erase** is best effort (CoW/SSD); **native snapshots** require btrfs/zfs and privileges; **ports `<1024`/privileged mode** — setuid `sandbox-privhelper`, veth/tap — `sandbox-nethelper`.
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — architecture: components, network, spoofing, RPC, native helpers.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — architecture: components, RPC, network, desktop, spoofing, native helpers.
 - [`docs/PLAN.md`](docs/PLAN.md) — plan and changelog.
-- `./sandbox-audit --help`, `bun run cli -- --help` — help.
+- `./sandbox-audit --help`, `bun run cli -- --help` — audit and CLI help.
