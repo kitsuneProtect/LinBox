@@ -289,6 +289,18 @@ static void load_modules(void) {
   fclose(f);
 }
 
+/* Monotonic boot-time trace: printed only with sandbox.trace=1 on the cmdline. */
+static long boot_t0_ms = -1;
+static int trace_enabled = 0;
+static void trace_phase(const char *what) {
+  if (!trace_enabled) return;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  long ms = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+  if (boot_t0_ms < 0) boot_t0_ms = ms;
+  msg("vm-init-trace: %s at +%ldms\n", what, ms - boot_t0_ms);
+}
+
 static void cmdline_param(const char *key, char *out, size_t out_len) {
   out[0] = '\0';
   FILE *f = fopen("/proc/cmdline", "r");
@@ -464,7 +476,7 @@ static void bind_mount_file(const char *src, const char *dst) {
 static void setup_tls_mounts(void) {
   ensure_dir("/run/.sandbox-tls", 0755);
   if (mount("tlsroot", "/run/.sandbox-tls", "9p", 0,
-            "trans=virtio,version=9p2000.L,ro,msize=104857600") != 0) {
+            "trans=virtio,version=9p2000.L,ro,cache=mmap") != 0) {
     msg("vm-init: mount 9p tlsroot failed: %s\n", strerror(errno));
     return;
   }
@@ -553,7 +565,7 @@ static void run_guest_nft(const char *rules) {
 static void setup_io_mounts(void) {
   ensure_dir("/run/.sandbox-io", 0755);
   if (mount("guestio", "/run/.sandbox-io", "9p", 0,
-            "trans=virtio,version=9p2000.L,msize=104857600") != 0) {
+            "trans=virtio,version=9p2000.L,cache=mmap") != 0) {
     msg("vm-init: mount 9p guestio failed: %s\n", strerror(errno));
     return;
   }
@@ -580,6 +592,7 @@ static int mount_rootfs(void) {
   char spoof_mode[16];
   char tls_mode[16];
   char io_mode[16];
+  char trace_flag[8];
 
   ensure_dir("/proc", 0755);
   ensure_dir("/sys", 0755);
@@ -607,8 +620,11 @@ static int mount_rootfs(void) {
   if (tls_mode[0] == '\0') strcpy(tls_mode, "0");
   cmdline_param("sandbox.io", io_mode, sizeof(io_mode));
   if (io_mode[0] == '\0') strcpy(io_mode, "0");
+  cmdline_param("sandbox.trace", trace_flag, sizeof(trace_flag));
+  if (strcmp(trace_flag, "1") == 0) trace_enabled = 1;
 
   load_modules();
+  trace_phase("modules loaded");
 
   if (strcmp(net_mode, "user") == 0) configure_net();
 
@@ -617,10 +633,11 @@ static int mount_rootfs(void) {
   ensure_dir("/mnt/disk", 0755);
   ensure_dir("/newroot", 0755);
 
-  if (mount("hostroot", "/mnt/host", "9p", 0, "trans=virtio,version=9p2000.L,ro,msize=104857600") != 0) {
+  if (mount("hostroot", "/mnt/host", "9p", 0, "trans=virtio,version=9p2000.L,ro,cache=mmap") != 0) {
     msg("vm-init: mount 9p hostroot failed: %s\n", strerror(errno));
     return -1;
   }
+  trace_phase("9p hostroot mounted");
 
   if (strcmp(root_mode, "readonly") == 0) {
     if (mount("/mnt/host", "/newroot", NULL, MS_BIND | MS_REC, NULL) != 0) {
@@ -663,6 +680,7 @@ static int mount_rootfs(void) {
         return -1;
       }
     }
+    trace_phase("upper mounted");
     ensure_dir("/mnt/disk/upper", 0755);
     ensure_dir("/mnt/disk/work", 0755);
     if (mount("overlay", "/newroot", "overlay", 0,
@@ -699,13 +717,14 @@ static int mount_rootfs(void) {
     msg("vm-init: chroot failed: %s\n", strerror(errno));
     return -1;
   }
+  trace_phase("chroot done");
   if (chdir("/") != 0) {
     /* ignore */
   }
   if (strcmp(spoof_mode, "1") == 0) {
     ensure_dir("/run/.sandbox-spoof", 0755);
     if (mount("spoofroot", "/run/.sandbox-spoof", "9p", 0,
-              "trans=virtio,version=9p2000.L,ro,msize=104857600") != 0) {
+              "trans=virtio,version=9p2000.L,ro,cache=mmap") != 0) {
       msg("vm-init: mount 9p spoofroot failed: %s\n", strerror(errno));
     }
   }
@@ -1576,12 +1595,14 @@ int main(void) {
   signal(SIGPIPE, SIG_IGN);
   setvbuf(stdout, NULL, _IONBF, 0);
 
+  trace_phase("init start");
   if (mount_rootfs() != 0) {
     msg("vm-init: boot failed, powering off\n");
     sleep_ms(200);
     poweroff_now();
   }
 
+  trace_phase("rootfs ready");
   int ctrl_fd = open_control_port();
   if (ctrl_fd < 0) {
     msg("vm-init: control port sandbox.ctrl not found\n");

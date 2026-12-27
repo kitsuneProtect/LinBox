@@ -520,13 +520,24 @@ function collectVmModules(modulesDir: string | null): Array<{ name: string; file
   });
 }
 
-function ensureInitramfs(kernel: string, modulesDir: string | null): string {
+function ensureInitramfs(
+  kernel: string,
+  modulesDir: string | null,
+  features: { net: boolean; vsock: boolean; tls: boolean },
+): string {
   const agent = ensureVmAgentBin();
   const shim = ensureAuditLib();
   const launcher = ensureVmLauncherBin();
-  const vmDns = ensureStaticVmHelper(VM_DNS_SRC, VM_DNS_BIN);
-  const vmTlsRelay = ensureStaticVmHelper(VM_TLSRELAY_SRC, VM_TLSRELAY_BIN);
-  const modules = collectVmModules(modulesDir);
+  const vmDns = features.net ? ensureStaticVmHelper(VM_DNS_SRC, VM_DNS_BIN) : null;
+  const vmTlsRelay = features.tls ? ensureStaticVmHelper(VM_TLSRELAY_SRC, VM_TLSRELAY_BIN) : null;
+  const modules = collectVmModules(modulesDir).filter((m) => {
+    if (features.net) return true;
+    // Without guest networking the nft stack and virtio_net are never used.
+    return !/^(virtio_net|nf_tables|nf_conntrack|nf_nat|nft_|nft_nat)/.test(m.name);
+  }).filter((m) => {
+    if (features.vsock) return true;
+    return !/^(vsock|vmw_vsock_)/.test(m.name);
+  });
   const hash = createHash("sha256");
   hash.update("sandbox-vm-initramfs-v2\0");
   hash.update(kernel);
@@ -578,7 +589,7 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
   }
   const cacheDir = path.join(dataDir(), "microvm");
   ensureDir(cacheDir);
-  const outFile = path.join(cacheDir, `initramfs-${hash.digest("hex").slice(0, 20)}.cpio.gz`);
+  const outFile = path.join(cacheDir, `initramfs-${hash.digest("hex").slice(0, 20)}.cpio.zst`);
   if (existsSync(outFile) && statSync(outFile).size > 0) return outFile;
 
   const entries: CpioEntry[] = [
@@ -634,11 +645,35 @@ function ensureInitramfs(kernel: string, modulesDir: string | null): string {
   }
   entries.push({ name: "mods/load.list", mode: 0o100644, data: Buffer.from(loadList.join("\n") + "\n", "utf8") });
   const cpio = buildCpio(entries);
+  // zstd decompresses ~3x faster than gzip on boot; the guest kernel has
+  // CONFIG_RD_ZSTD=y. Compression runs once and is cached, so favor speed.
+  let zst: Buffer | null = null;
+  const zstTmp = `${outFile}.zsttmp-${process.pid}`;
+  try {
+    const res = spawnSync("zstd", ["-q", "-3", "-o", zstTmp, "-"], {
+      input: cpio,
+      maxBuffer: 64 * 1024 * 1024,
+      encoding: "buffer",
+    });
+    if (res.status === 0 && existsSync(zstTmp)) {
+      zst = readFileSync(zstTmp);
+      unlinkSync(zstTmp);
+    }
+  } catch {
+    /* fall back to gzip */
+  }
+  if (zst) {
+    const tmp = `${outFile}.tmp-${process.pid}`;
+    writeFileSync(tmp, zst, { mode: 0o600 });
+    renameSync(tmp, outFile);
+    return outFile;
+  }
   const gz = gzipSync(cpio, { level: 9 });
-  const tmp = `${outFile}.tmp-${process.pid}`;
+  const gzPath = `${outFile.slice(0, -4)}.gz`;
+  const tmp = `${gzPath}.tmp-${process.pid}`;
   writeFileSync(tmp, gz, { mode: 0o600 });
-  renameSync(tmp, outFile);
-  return outFile;
+  renameSync(tmp, gzPath);
+  return gzPath;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1416,7 +1451,11 @@ function buildQemuArgs(
   initrd: string,
   rootImage: string | null,
   spoofRoot: string | null,
-  opts: VmLaunchOptions & { rootLuks?: { secretFile: string } | null; mkfsPending?: boolean } = {},
+  opts: VmLaunchOptions & {
+    rootLuks?: { secretFile: string } | null;
+    mkfsPending?: boolean;
+    trace?: boolean;
+  } = {},
 ): string[] {
   const vm = config.isolation.microvm;
   const mode = config.filesystem.mode;
@@ -1453,7 +1492,7 @@ function buildQemuArgs(
     "-initrd",
     initrd,
     "-append",
-    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"} sandbox.spoof=${spoofRoot ? 1 : 0} sandbox.tls=${opts.tlsGuestDir ? 1 : 0} sandbox.io=${opts.ioDir ? 1 : 0}${opts.mkfsPending ? " sandbox.mkfs=1" : ""}${clocksource}`,
+    `console=ttyS0 rdinit=/init panic=-1 quiet loglevel=3 sandbox.root=${mode} sandbox.net=${netEnabled ? "user" : "none"} sandbox.spoof=${spoofRoot ? 1 : 0} sandbox.tls=${opts.tlsGuestDir ? 1 : 0} sandbox.io=${opts.ioDir ? 1 : 0}${opts.mkfsPending ? " sandbox.mkfs=1" : ""}${opts.trace ? " sandbox.trace=1" : ""}${clocksource}`,
     "-display",
     "none",
     "-serial",
@@ -1574,7 +1613,12 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOp
   const { kernel, modulesDir } = resolveVmKernel(config);
   const qemu = findQemu();
   if (!qemu) throw new RpcError("MICROVM_UNAVAILABLE", "QEMU not found");
-  const initrd = ensureInitramfs(kernel, modulesDir);
+  const features = {
+    net: config.network.mode !== "isolated" || Boolean(opts.ports?.length),
+    vsock: Boolean(config.isolation?.microvm?.vsock),
+    tls: Boolean(opts.tlsGuestDir),
+  };
+  const initrd = ensureInitramfs(kernel, modulesDir, features);
   const rootDisk = ensureRootDisk(config.name, config, opts.password);
   const rootImage = rootDisk?.image ?? null;
   const rootLuks = rootDisk?.luks ? { secretFile: rootDisk.secretFile as string } : null;
