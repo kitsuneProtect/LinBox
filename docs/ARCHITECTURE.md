@@ -282,6 +282,7 @@ Unix-сокет, NDJSON JSON-RPC. Сигнатуры — `packages/shared/src/in
 | `packages/cli` | все команды (`create/start/exec/snapshots/export/…`), `--portable` |
 | `packages/tui` | OpenTUI+SolidJS: сайдбар, карточки, preview (log/files/net), формы, PTY-терминал, модалка пресетов |
 | `scripts/sandbox-audit.ts` | self-audit: временный портативный инстанс, 72 реальных проверки |
+| `scripts/install.sh` / `scripts/portable.sh` | установка одной строкой (`linbox` в `~/.local/bin`) / портативная развёртка в каталог: зависимости (pacman/apt/dnf/zypper/apk) + Bun + репо + launcher |
 
 `./sandbox-audit` поднимает изолированный инстанс (`SANDBOX_HOME=/tmp/…`), прогоняет пробы изнутри и печатает `[isolated] / [Not isolated] / [skipped]`; флаги `--quick`, `--json`, `--box NAME` (read-only аудит существующего конфига + `--menu` с подсказками), `--keep`. Реальные боксы не трогаются; код выхода 1 = есть Not isolated.
 

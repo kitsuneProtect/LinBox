@@ -33,6 +33,46 @@ Linux-native менеджер изолированных песочниц: **TUI
 
 ## Быстрый старт
 
+### Установка одной строкой
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kitsuneProtect/LinBox/main/scripts/install.sh | bash
+```
+
+Скрипт определит пакетный менеджер (`pacman`/`apt`/`dnf`/`zypper`/`apk`), поставит системные зависимости и Bun, скопирует репозиторий в `~/.local/share/linbox` и создаст команду **`linbox`** (`~/.local/bin/linbox`):
+
+```sh
+linbox                     # TUI (без аргументов)
+linbox list                # CLI — любая команда CLI напрямую
+linbox --portable <dir>    # данные боксов в указанном каталоге
+LINBOX_DATA=~/linbox-data linbox start demo   # данные через переменную окружения
+```
+
+Опции: `--dir <каталог>` (куда ставить), `--bin-dir` (куда класть `linbox`), `--data <каталог>` (`SANDBOX_HOME`, прописывается в launcher), `--with-vm` (зависимости MicroVM: QEMU/KVM), `--no-deps`, `--skip-typecheck`, `--repo <url>`. Из клона: `bash scripts/install.sh --dir ~/apps/linbox --with-vm`.
+
+### Портативный режим
+
+```sh
+# скачивание в указанный каталог, зависимости построчно, настройка — всё в одной папке
+curl -fsSL https://raw.githubusercontent.com/kitsuneProtect/LinBox/main/scripts/portable.sh | bash -s -- ~/linbox-portable
+```
+
+Скрипт клонирует репозиторий в каталог, ставит зависимости **построчно** (каждый пакет — отдельная команда, сбой опционального не прерывает), выполняет `bun install` и создаёт внутри shim `linbox` с `SANDBOX_HOME=<каталог>/data` — каталог полностью самодостаточен (config/data/run внутри):
+
+```sh
+cd ~/linbox-portable
+./linbox            # TUI
+./linbox list       # CLI
+
+# или напрямую через bun из скачанного каталога
+bun run tui
+bun run packages/cli/src/index.ts list
+```
+
+Опции: `--with-vm`, `--no-deps`, `--local` (копировать из локального клона вместо git clone), `--repo <url>`. Перенос — копирование каталога целиком (bun должен быть установлен).
+
+### Ручная установка
+
 ```sh
 # Arch Linux (пример)
 sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard \

@@ -33,6 +33,46 @@ Backend selection — `isolation.backend` (`namespace` by default) or the `virtu
 
 ## Quick start
 
+### One-line install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kitsuneProtect/LinBox/main/scripts/install.sh | bash
+```
+
+The script detects the package manager (`pacman`/`apt`/`dnf`/`zypper`/`apk`), installs system dependencies and Bun, copies the repository to `~/.local/share/linbox` and creates the **`linbox`** command (`~/.local/bin/linbox`):
+
+```sh
+linbox                     # TUI (no arguments)
+linbox list                # CLI — any CLI command directly
+linbox --portable <dir>    # box data in the given directory
+LINBOX_DATA=~/linbox-data linbox start demo   # data via environment variable
+```
+
+Options: `--dir <path>` (install location), `--bin-dir` (where to put `linbox`), `--data <path>` (`SANDBOX_HOME`, written into the launcher), `--with-vm` (MicroVM dependencies: QEMU/KVM), `--no-deps`, `--skip-typecheck`, `--repo <url>`. From a clone: `bash scripts/install.sh --dir ~/apps/linbox --with-vm`.
+
+### Portable mode
+
+```sh
+# download into the given directory, line-by-line dependencies, setup — all in one folder
+curl -fsSL https://raw.githubusercontent.com/kitsuneProtect/LinBox/main/scripts/portable.sh | bash -s -- ~/linbox-portable
+```
+
+The script clones the repository into the directory, installs dependencies **line by line** (each package is a separate command, optional failures do not abort), runs `bun install` and creates a `linbox` shim inside with `SANDBOX_HOME=<dir>/data` — the directory is fully self-contained (config/data/run inside):
+
+```sh
+cd ~/linbox-portable
+./linbox            # TUI
+./linbox list       # CLI
+
+# or directly via bun from the downloaded directory
+bun run tui
+bun run packages/cli/src/index.ts list
+```
+
+Options: `--with-vm`, `--no-deps`, `--local` (copy from a local clone instead of git clone), `--repo <url>`. Moving — copy the directory as a whole (bun must be installed).
+
+### Manual install
+
 ```sh
 # Arch Linux (example)
 sudo pacman -S --needed bubblewrap passt gcc util-linux tar wl-clipboard \
