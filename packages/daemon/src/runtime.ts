@@ -104,10 +104,12 @@ import {
   activeIsMicroVm,
   execInMicroVm,
   isMicroVmConfig,
+  prepareMicroVmPorts,
   runMicroVmOneShot,
   spawnInMicroVm,
   startMicroVm,
   stopMicroVm,
+  vmGuestIp,
   type VmGuestSetup,
 } from "./microvm";
 
@@ -1131,7 +1133,7 @@ export function boxEnv(config: BoxConfig, gui: GuiHostInfo = getGuiHostInfo(), p
   return env;
 }
 
-export function microVmEnv(config: BoxConfig, tlsProxyUrlValue?: string): Record<string, string> {
+export function microVmEnv(config: BoxConfig, tlsProxyUrlValue?: string, audioPort?: number): Record<string, string> {
   const env = boxEnv(config, getGuiHostInfo(), tlsProxyUrlValue);
   // The microVM backend is headless: do not point guest apps at host sockets that are not passed through.
   for (const key of [
@@ -1144,6 +1146,11 @@ export function microVmEnv(config: BoxConfig, tlsProxyUrlValue?: string): Record
     "DBUS_SESSION_BUS_ADDRESS",
   ]) {
     delete env[key];
+  }
+  // Opt-in audio bridge (gui.audio): guest PulseAudio clients reach the per-box
+  // pipewire-pulse TCP listener through the QEMU user-net gateway.
+  if (audioPort && config.network.mode !== "isolated") {
+    env.PULSE_SERVER = `tcp:10.0.2.2:${audioPort}`;
   }
   const boxUser = resolveBoxUser(config);
   env.HOME = boxUser.enabled ? boxUser.home : homePath();
@@ -1189,6 +1196,9 @@ async function prepareMicroVmRun(name: string, config: BoxConfig): Promise<{
   proxyUrl?: string;
   tlsStarted: boolean;
   guestSetup: VmGuestSetup;
+  audioPort?: number;
+  ports: BoxConfig["network"]["ports"];
+  privilegedRelays: PrivilegedRelaySpec[];
 }> {
   const p = boxPaths(name, config.storagePath, config.ramDisk);
   ensureDir(p.root);
@@ -1252,6 +1262,12 @@ async function prepareMicroVmRun(name: string, config: BoxConfig): Promise<{
     netEnabled &&
       (config.network.mode === "managed" || config.network.rules.length > 0 || tlsActive || proxyRelayActive),
   );
+  // Opt-in microVM audio (gui.audio): allocate the host-side pipewire-pulse
+  // TCP port up front so the guest env and the guest nftables allowlist can
+  // reference it before QEMU starts.
+  const audioEnabled = Boolean(netEnabled && config.gui?.audio);
+  const audioPort = audioEnabled ? await allocateUnprivilegedPort("tcp") : undefined;
+  const vmPortPlan = await prepareMicroVmPorts(config);
   let guestResolvConf: string | undefined;
   const needIo =
     needRules ||
@@ -1356,6 +1372,7 @@ async function prepareMicroVmRun(name: string, config: BoxConfig): Promise<{
           dnsRedirect: false,
           defaultDeny: config.network.mode === "managed" || config.network.rules.length > 0,
           ipv6: false,
+          extraAllow: audioPort ? [{ proto: "tcp", host: "10.0.2.2", port: audioPort, comment: "pulseaudio bridge" }] : undefined,
         });
         writeFileSync(path.join(vmio, "nft.rules"), nft, { mode: 0o644 });
         try {
@@ -1426,9 +1443,10 @@ async function prepareMicroVmRun(name: string, config: BoxConfig): Promise<{
     dropCaps: Boolean(config.security.dropCaps),
     disableUserns: Boolean(config.security.disableUserns),
     resolvConf: guestResolvConf,
+    ip: netEnabled ? vmGuestIp(config) : undefined,
   };
-  const env = microVmEnv(config, proxyUrl);
-  return { env, tlsGuestDir, ioDir, proxyUrl, tlsStarted, guestSetup };
+  const env = microVmEnv(config, proxyUrl, audioPort);
+  return { env, tlsGuestDir, ioDir, proxyUrl, tlsStarted, guestSetup, audioPort, ports: vmPortPlan.ports, privilegedRelays: vmPortPlan.relays };
 }
 
 function safeUserInfo(): { username: string; uid: number; gid: number; homedir: string } {
@@ -3008,6 +3026,9 @@ export async function startBox(name: string, config: BoxConfig, commandOverride?
         tlsGuestDir: prep.tlsGuestDir,
         ioDir: prep.ioDir,
         guestSetup: prep.guestSetup,
+        ports: prep.ports,
+        privilegedRelays: prep.privilegedRelays,
+        audioPort: prep.audioPort,
         proxyUrl: prep.proxyUrl,
         password,
         onExit: () => stopHostTlsHelper(name, config),
@@ -3555,7 +3576,14 @@ export async function execBox(
         command,
         timeoutMs,
         { ...prep.env, ...env },
-        { tlsGuestDir: prep.tlsGuestDir, ioDir: prep.ioDir, guestSetup: prep.guestSetup },
+        {
+          tlsGuestDir: prep.tlsGuestDir,
+          ioDir: prep.ioDir,
+          guestSetup: prep.guestSetup,
+          ports: prep.ports,
+          privilegedRelays: prep.privilegedRelays,
+          audioPort: prep.audioPort,
+        },
       );
     } finally {
       if (prep.tlsStarted) stopHostTlsHelper(config.name, config);
@@ -3767,7 +3795,8 @@ export async function execInRunningBox(
   cgroupDir?: string,
 ): Promise<ExecResult> {
   if (activeIsMicroVm(config)) {
-    return execInMicroVm(config.name, config, command, timeoutMs, microVmEnv(config, readRuntime(config.name).netProxyUrl));
+    const rt = readRuntime(config.name);
+    return execInMicroVm(config.name, config, command, timeoutMs, microVmEnv(config, rt.netProxyUrl, rt.audioPort));
   }
   const target = await waitForNamespaceEntryPid(rootPid);
   if (!target) {
@@ -3816,7 +3845,7 @@ export async function spawnInBox(name: string, config: BoxConfig, command: strin
     return { mode: "started", pid: started.pid, startedAt: started.startedAt };
   }
   if (activeIsMicroVm(config)) {
-    const res = await spawnInMicroVm(name, config, command, microVmEnv(config, runtime.netProxyUrl));
+    const res = await spawnInMicroVm(name, config, command, microVmEnv(config, runtime.netProxyUrl, runtime.audioPort));
     return { mode: "spawned", pid: res.pid, startedAt: res.startedAt };
   }
   const target = await waitForNamespaceEntryPid(runtime.pid);

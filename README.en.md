@@ -23,7 +23,7 @@ Linux-native manager of isolated sandboxes: **TUI**, **CLI**, a JSON-RPC daemon 
 |---|---|---|
 | Kernel | shared with host | separate, KVM |
 | Filesystem | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (or layered base+session) |
-| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless |
+| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless; audio — PulseAudio over TCP (opt-in `gui.audio`) |
 | Network | isolated / host / managed (`pasta`/`slirp4netns`/`veth`/`tap`) | isolated / host / managed (QEMU user-net + guest nftables/DNS) |
 | Encryption & snapshots | container, `rootProtection`, snapshots, changes/commit | layered mode: LUKS base, changes/commit/image snapshots; raw — as before |
 | Spoofing | fake fs + LD_PRELOAD shim + seccomp user-notif | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + guest network |
@@ -206,7 +206,7 @@ box ──► netns (isolated / host / managed)
 - **Backends:** `pasta` (IPv4/IPv6, rootless), `slirp4netns` (IPv4-only fallback, `10.0.2.100/24`), `veth` (setuid `sandbox-nethelper`: bridge `sandbox0`, veth `sbx<hash>`, per-box nft table), `tap` (setuid `sandbox-nethelper`, attaches to an existing host bridge — `--net-backend tap --tap-bridge <bridge>`).
 - **Rules/DNS/ports:** `--rules "allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8"`; `--dns-mode any|allow|deny` + `--dns-allow/deny`, TTL cache and stats in `dns-stats.json`; ports `8080:80,5353:53/udp` (bind `127.0.0.1` by default).
 - **Proxy:** `off|env|transparent|both`; HTTP proxy has no UDP support (fail-closed), SOCKS5 — UDP ASSOCIATE via NFQUEUE.
-- **MicroVM:** QEMU user-net `10.0.2.15/24`, gateway `10.0.2.2`; guest nftables, DNS proxy `sandbox-vm-dns`, guest relay for transparent proxy and TLS.
+- **MicroVM:** QEMU user-net `10.0.2.15/24` (`staticIp` — any address within `10.0.2.0/24` except the gateway `10.0.2.2` and DNS `10.0.2.3`); ports `<1024` — setuid `sandbox-privhelper` relay; guest nftables, DNS proxy `sandbox-vm-dns`, guest relay for transparent proxy and TLS; audio — per-box `pipewire-pulse` (TCP), the guest receives `PULSE_SERVER=tcp:10.0.2.2:<port>`.
 
 ## Desktop
 
@@ -275,8 +275,9 @@ QEMU -M microvm (< 2 GB RAM; ≥ 2 GB → -M pc) + KVM
 ├─ virtio-9p tlsroot     CA, extension, XPI, policies (no ca.key)
 ├─ virtio-9p guestio     cmdline rules, logs, nft/dns/relay config
 ├─ virtio-blk root.img   ext4 overlay (or tmpfs / ro)
-├─ virtio-net user-net   10.0.2.15/24, gateway 10.0.2.2
+├─ virtio-net user-net   10.0.2.15/24 (or staticIp from 10.0.2.0/24), gw 10.0.2.2
 ├─ virtio-serial ctrl    sandbox-vm-init (PID 1) ─► process
+├─ audio (opt-in)        pipewire-pulse (host TCP) ◄─ 10.0.2.2 ◄─ guest (PULSE_SERVER)
 └─ vhost-vsock (opt-in)  per-VM CID ─► sandbox-vsockrelay ─► unix on host
 ```
 
@@ -285,8 +286,10 @@ QEMU -M microvm (< 2 GB RAM; ≥ 2 GB → -M pc) + KVM
 - **Applied in the guest:** `user` (passwd/group/home, UID/GID), `privacy.fingerprint`, seccomp, Landlock, dropCaps, confidential, audit, trace, cmdline rules, `processMemoryMb`.
 - **Spoofing:** CPUID via QEMU, `hideHypervisor` (`hypervisor=off,kvm=off` + `clocksource=tsc tsc_early_khz`), `smbios`, `diskSerial`, MAC, RDTSC/RDTSCP, OS/hardware/browser/TLS — inside the guest.
 - **`isolation.microvm.userns`** (opt-in): QEMU under a subordinate UID (unshare + setpriv + ACL) — without root.
+- **Audio (opt-in, `gui.audio`):** a per-box `pipewire-pulse` instance on the host listens on `127.0.0.1:<port>` (TCP) and forwards to the host pipewire; the guest connects through the user-net gateway (`PULSE_SERVER=tcp:10.0.2.2:<port>`), and the guest nftables get an allow rule. PulseAudio-over-TCP needs no fd passing (unlike the PipeWire native unix protocol). Requires network mode ≠ isolated.
+- **Ports and staticIp:** `staticIp` — any address within `10.0.2.0/24` (except `.2` gateway and `.3` DNS); vm-init applies it in the guest and hostfwd targets that address; ports `<1024` and privileged mode go through setuid `sandbox-privhelper` (relay on the host port → unprivileged hostfwd); relay PIDs are recorded in runtime state for cleanup.
 - **Layered persistence (opt-in, `--vm-image-mode layered`):** immutable `base.img` + CoW `session.img` (reflink on btrfs/xfs — instant). `changes` — file-level diff (debugfs), `commit` — session becomes the new base, snapshots — CoW image copies, encryption — LUKS (password on every start). Raw mode and old configs work as before.
-- **Limitations:** no Wayland/X11/GPU/D-Bus/audio; `rootProtection` unsupported; `staticIp` fixed `10.0.2.15`; ports `<1024` require privhelper; without layered, `changes`/`commit` do not cover `root.img`.
+- **Limitations:** headless (Wayland/X11/GPU/D-Bus are not passed through); encrypted container/rootProtection replaced by layered+LUKS; file-level `changes` unavailable for LUKS images; `RAM ≥ 2048 MB` — automatic `-M pc`.
 
 ## Encryption, snapshots, images
 
@@ -383,17 +386,32 @@ Spins up a temporary portable instance (`SANDBOX_HOME=/tmp/…`, its own daemon 
 
 ## Limitations
 
-- **Namespace** shares the host kernel; the kernel-level boundary is MicroVM only.
-- **MicroVM** is headless: no Wayland/X11/GPU/D-Bus/audio; `rootProtection` unsupported; `staticIp` only `10.0.2.15/24`; ports `<1024` require privhelper. RAM ≥ 2048 MB automatically switches to `-M pc` instead of `-M microvm` (a microvm-machine bug workaround). LUKS/changes/commit/image snapshots require the opt-in layered mode; file-level `changes` are unavailable for LUKS images.
-- **Spoofing:** static binaries are covered by the seccomp user-notif supervisor (uname/sysinfo/statfs/fake-file opens + CPUID via ptrace), everything else is invisible to the shim; X11 RandR: the mode list and EDID are spoofed by the wire proxy, but the current screen resolution stays real (apps draw on it); PipeWire rewrites client names in the protocol; exact TCP stack beyond the relays and native GPU/WebGL strings are not spoofed; the Windows preset is an OS-layer cosmetic, not Windows.
-- **TLS/UA/JS:** real ECH/pinning/mTLS — via `bypass`/`fail-open`; ECH GREASE is ignored by Chromium; the JS patch covers Chromium/Helium/Firefox only.
-- **slirp4netns:** IPv4-only, fixed IP `10.0.2.100/24`, no `staticIp`/IPv6. **Transparent proxy + TCP hostfwd:** host→box replies may be intercepted; use `proxyMode=env`/`off`.
-- **X11** is unsafe (screenshots/keylogging/shared clipboard); use nested Wayland + `--protect`. **Landlock denylist** enumerates siblings along the denied path; directory listing may remain visible.
-- **Confidential Box:** `PR_SET_DUMPABLE=0` applies to dynamic binaries only; a host process with the same UID sees `/proc` and can send signals; in microVM it does not protect against host processes.
-- **Encryption:** the container password is not stored; after a daemon restart the key must be re-entered. **Root protection** requires fuse3/libcrypto/gcc; on a crash, uncommitted changes are lost.
-- **User:** a separate host UID requires `/etc/subuid`/`/etc/subgid` + `newuidmap/newgidmap` + `setfacl`; otherwise falls back to the host UID.
-- **Strict seccomp / `--disable-userns`:** blocks `mount`/`pivot_root` and nested userns; apps with nested bwrap (GTK/glycin SVG, Firefox/Tor Browser) will not start in this mode — use compat (`deny`) with userns.
-- **Secure erase** is best effort (CoW/SSD); **native snapshots** require btrfs/zfs and privileges; **ports `<1024`/privileged mode** — setuid `sandbox-privhelper`, veth/tap — `sandbox-nethelper`.
+**Fundamental** — a property of the protocol/hardware/POSIX; not solvable in any backend, only a different architecture works around them:
+
+| Limitation | Why it cannot be solved | Workaround |
+|---|---|---|
+| **X11**: screenshots/keylogging/shared clipboard; RandR shows the real current resolution | X11 has no isolation between clients of one session (protocol design); apps draw on the real output | Nested Wayland + `--protect`; RandR/EDID are spoofed by `sandbox-xproxy`, but the screen stays real |
+| **TLS**: pinning/mTLS/real ECH vs a MITM proxy | Pinning exists to detect MITM; a terminating proxy breaks ECH (ECH is encrypted in the handshake to the origin) | `bypass`/`fail-open`; ECH GREASE is ignored by upstream Chromium |
+| **Secure erase** on CoW/SSD | SSD FTL/wear leveling/filesystem journals keep data beyond OS control | LUKS: destroying the key = destroying the data |
+| **Landlock denylist**: sibling names remain visible in listings | Path-based MAC: names live in the parent directory | Deny the parent (breaks the listing entirely) |
+| **Confidential**: a host process with the same UID sees `/proc` and can send signals | POSIX DAC within one UID | `user.enabled` — a separate UID via subuid |
+| **Windows preset** is OS-layer cosmetics | Userspace cannot emulate the NT kernel and kernel-mode checks | Wine / a Windows VM (out of scope) |
+| **Side channels** (cache/timing on shared hardware) | Physics of shared hardware; RDTSC is spoofable, cache is not | None (MicroVM separates the kernel, not the die) |
+
+**Fundamental for Namespace** (shared kernel; the boundary is MicroVM only): kernel-level attacks and kernel fingerprints, raw `RDTSC` outside the vDSO and unpatchable instructions, the host's native GPU/WebGL stack, the host kernel's TCP stack beyond the relays; static binaries outside the seccomp user-notif interception (uname/statfs/open + CPUID via ptrace) are invisible to the shim.
+
+**Fundamental for MicroVM** (the boundary is the QEMU code): VM detection (virtio/SMBIOS/TSC artifacts are partially spoofable; fully hiding the hypervisor is an arms race), VM escape via QEMU/virtio 0-days, `RAM ≥ 2048 MB → -M pc` (a workaround for an upstream `-M microvm` bug), virtio-sound requires QEMU built with audio backends (`qemu-base` ships only `none`/`wav` — hence audio goes over PulseAudio-over-TCP).
+
+**Implementation limits / deliberate trade-offs:**
+
+- Ports `<1024`/privileged mode — setuid `sandbox-privhelper` (namespace and microVM); non-root is loopback-only for `<1024`. veth/tap — setuid `sandbox-nethelper`.
+- File-level `changes` are unavailable for LUKS images (block encryption gives no userspace file access) — use the layered mode without LUKS for file-level changes.
+- `slirp4netns` — IPv4-only fallback (`10.0.2.100/24`, no `staticIp`/IPv6); `pasta` is the default.
+- The JS patch covers Chromium/Helium/Firefox only (extension/XPI).
+- Transparent proxy + TCP hostfwd: host→box replies may be intercepted — a property of the transparent mode; `proxyMode=env`/`off`.
+- The container password is never stored (by design): after a daemon restart the key must be re-entered. On a crash, uncommitted changes are lost (rootProtection keeps plaintext in a private tmpfs).
+- Strict seccomp / `--disable-userns` blocks `mount`/`pivot_root`/nested userns (by design); Firefox/GTK with nested bwrap — use compat (`deny`) with userns.
+- `user.enabled` requires `/etc/subuid`/`/etc/subgid` + `newuidmap/newgidmap` + `setfacl` — otherwise falls back to the host UID. Native snapshots require btrfs/zfs and privileges.
 
 ## Documentation
 

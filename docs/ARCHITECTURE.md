@@ -177,8 +177,9 @@ QEMU (-M microvm < 2 GB RAM; ≥ 2 GB автоматически -M pc) + KVM
  ├─ virtio-9p    hostroot   / (ro) → overlayfs в госте
  ├─ virtio-9p    spoofroot / tlsroot / guestio
  ├─ virtio-blk   root.img   ext4 upper (layered: base.img + CoW session.img)
- ├─ virtio-net   user-net   10.0.2.15/24 (gw 10.0.2.2) — host/managed
+ ├─ virtio-net   user-net   10.0.2.15/24 или staticIp из 10.0.2.0/24 (gw 10.0.2.2)
  ├─ virtio-serial sandbox.ctrl  контроль: RUN/INPUT/RESIZE/PROCS/POWEROFF
+ ├─ audio (opt-in) pipewire-pulse (host TCP) ◄─ 10.0.2.2 ◄─ гость (PULSE_SERVER)
  └─ vhost-vsock  (opt-in)   CID per-VM; sandbox-vsockrelay → unix на хосте
 ```
 
@@ -186,7 +187,9 @@ QEMU (-M microvm < 2 GB RAM; ≥ 2 GB автоматически -M pc) + KVM
 - **В госте работают**: user, privacy, seccomp, Landlock, confidential, спуфинг, cmdline rules, RLIMIT, triggers/programs.
 - **`isolation.microvm.userns`** (opt-in): QEMU под subordinate UID (unshare+setpriv+ACL) — без root.
 - **`imageMode=layered`** (opt-in): неизменяемый base + reflink-CoW сессия; `changes` через debugfs, `commit`, LUKS-шифрование, CoW-снапшоты образов.
-- **Ограничения**: headless (GUI/audio/D-Bus не пробрасываются), контейнерное шифрование недоступно, `staticIp` = `10.0.2.15`, порты <1024 — через privhelper; без layered `changes`/`commit` не покрывают `root.img`.
+- **Сеть**: `staticIp` — любой адрес `10.0.2.0/24` (кроме `.2`/`.3`), vm-init применяет его в госте, hostfwd таргетится туда; порты `<1024`/privileged — setuid `sandbox-privhelper` relay (PID'ы в runtime-состоянии для зачистки).
+- **Аудио (opt-in, `gui.audio`)**: per-box `pipewire-pulse` на хосте (TCP `127.0.0.1:<port>`); гость получает `PULSE_SERVER=tcp:10.0.2.2:<port>`, гостевой nftables — allow-правило; порт в `runtime.audioPort`, env — `microVmEnv`.
+- **Ограничения**: headless (Wayland/X11/GPU/D-Bus не пробрасываются; аудио — PulseAudio-over-TCP), контейнерное шифрование недоступно (эквивалент — layered+LUKS), file-level `changes` не работают на LUKS-образах; без layered `changes`/`commit` не покрывают `root.img`.
 
 ---
 

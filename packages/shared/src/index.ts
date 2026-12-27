@@ -1730,6 +1730,12 @@ export interface BoxRuntime {
   netBackend?: string;
   /** Proxy URL rewritten for the managed netns (gateway/resolved proxy IP) */
   netProxyUrl?: string;
+  /** Host TCP port of the per-box pipewire-pulse audio bridge (microVM, gui.audio) */
+  audioPort?: number;
+  /** PID of the pipewire-pulse audio bridge process */
+  audioPid?: number;
+  /** PIDs of sandbox-privhelper port relay processes */
+  relayPids?: number[];
   startedAt?: string;
   exitedAt?: string;
   exitCode?: number | null;

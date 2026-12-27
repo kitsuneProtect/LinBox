@@ -174,17 +174,19 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
     force("rootProtection", false, "microVM не поддерживает контейнер/rootProtection");
     lock("autoLock", "требуется Encrypt (недоступно в microVM)");
     lock("encryptSnapshots", "требуется Encrypt (недоступно в microVM)");
-    for (const id of ["wayland", "x11", "audio", "gpu", "dbus", "nestedWayland"]) {
+    for (const id of ["wayland", "x11", "gpu", "dbus", "nestedWayland"]) {
       force(id, false, "microVM headless: GUI недоступен");
     }
-    for (const id of ["protect", "clipboard", "pulseOnly", "dbusFilter", "dbusAllow", "dbusDeny"]) {
+    for (const id of ["protect", "clipboard", "dbusFilter", "dbusAllow", "dbusDeny"]) {
       lock(id, "microVM headless: GUI недоступен");
     }
+    lock("pulseOnly", "microVM: только PulseAudio-over-TCP (audioPolicy не применяется)");
     restrict("netMode", ["isolated", "host", "managed"], "microVM: QEMU user-net + гостевой nftables/DNS");
     lock("netBackend", "microVM: QEMU user-net (backend не используется)");
     force("netBackend", "auto", "microVM: backend не используется");
-    force("staticIp", "", "microVM: static IP недоступен (QEMU user-net использует 10.0.2.15/24)");
-    lock("staticIp", "microVM: static IP недоступен (QEMU user-net использует 10.0.2.15/24)");
+    if (s.audio) {
+      warn("audio", "audio в microVM — PulseAudio-over-TCP через 10.0.2.2 (нужен pipewire-pulse на хосте)");
+    }
     if (isolatedNet) {
       lock("proxy", "сеть isolated: proxy не используется");
       force("proxyMode", "off", "сеть isolated: proxy не используется");
@@ -199,6 +201,7 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
       lock("dnsServers", "сеть isolated: DNS не используется");
       lock("incoming", "сеть isolated: входящие соединения недоступны");
       force("incoming", "deny", "сеть isolated: входящие соединения недоступны");
+      lock("audio", "isolated: без NIC нет доступа к аудио-мосту 10.0.2.2");
       if (spoofOn) warn("sp_network_enabled", "в isolated показывается только lo");
     } else {
       if (!proxy) {
@@ -208,9 +211,18 @@ export function computeCompat(s: CompatSnapshot): Map<string, CompatInfo> {
         restrict("proxyMode", ["off", "env", "transparent", "both"], "microVM: env/transparent/both через гостевой relay");
         warn("proxy", "прокси: URL должен быть доступен из гостя (хост — 10.0.2.2; localhost переписывается на 10.0.2.2)");
       }
+      const rawStaticIp = s.staticIp.trim();
+      if (rawStaticIp && !/^10\.0\.2\.(\d{1,3})(\/24)?$/.test(rawStaticIp)) {
+        err("staticIp", "microVM: staticIp — адрес из 10.0.2.0/24 (не 10.0.2.2/10.0.2.3), опционально с /24");
+      } else if (rawStaticIp) {
+        const last = Number(rawStaticIp.split("/")[0].split(".")[3]);
+        if (!Number.isInteger(last) || last < 1 || last > 254 || last === 2 || last === 3) {
+          err("staticIp", "microVM: 10.0.2.2 (шлюз) и 10.0.2.3 (DNS) зарезервированы — выберите другой адрес из 10.0.2.0/24");
+        }
+      }
       const badPort = firstPortBelow1024(s.ports);
       if (badPort !== undefined) {
-        err("ports", `microVM: host-порт ${badPort} < 1024 не поддерживается (выберите >= 1024)`);
+        warn("ports", `microVM: host-порт ${badPort} < 1024 идёт через relay sandbox-privhelper (setuid root; loopback-only для non-root)`);
       }
       if (s.staticMac.trim() && !MAC_RE.test(s.staticMac.trim())) {
         err("staticMac", "Static MAC: формат xx:xx:xx:xx:xx:xx");

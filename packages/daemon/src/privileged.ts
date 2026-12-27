@@ -9,6 +9,8 @@ import { RpcError } from "./store";
 
 export interface RelayHandle {
   close(): void;
+  /** Child process PID (best-effort cleanup after daemon restarts). */
+  pid?: number;
 }
 
 export interface PrivilegedRelaySpec {
@@ -181,6 +183,7 @@ export function startPrivilegedRelay(helper: string, spec: PrivilegedRelaySpec):
         settled = true;
         if (timer) clearTimeout(timer);
         const handle: RelayHandle = {
+          pid: child.pid,
           close() {
             try {
               child.kill("SIGTERM");

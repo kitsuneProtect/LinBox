@@ -62,7 +62,7 @@ export async function createPtySession(
       }
     };
     const env: Record<string, string> = {
-      ...microVmEnv(config),
+      ...microVmEnv(config, undefined, readRuntime(name).audioPort),
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
       SANDBOX_PTY: "1",

@@ -23,7 +23,7 @@ Linux-native менеджер изолированных песочниц: **TUI
 |---|---|---|
 | Ядро | общее с хостом | отдельное, KVM |
 | Файловая система | ro `/` + overlay / tmpfs / readonly | host `/` ro + ext4 overlay `root.img` (или layered base+session) |
-| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless |
+| Desktop / GUI | Wayland, X11, audio, GPU, D-Bus | headless; audio — PulseAudio over TCP (opt-in `gui.audio`) |
 | Сеть | isolated / host / managed (`pasta`/`slirp4netns`/`veth`/`tap`) | isolated / host / managed (QEMU user-net + гостевые nftables/DNS) |
 | Шифрование и снапшоты | контейнер, `rootProtection`, snapshots, changes/commit | layered-режим: LUKS base, changes/commit/снапшоты образа; raw — как раньше |
 | Спуфинг | fake fs + LD_PRELOAD shim + seccomp user-notif | fake fs + QEMU CPUID/hypervisor/TSC/SMBIOS + TLS/UA/JS + гостевая сеть |
@@ -209,7 +209,7 @@ box ──► netns (isolated / host / managed)
 - **Backend'ы:** `pasta` (IPv4/IPv6, rootless), `slirp4netns` (IPv4-only fallback, `10.0.2.100/24`), `veth` (setuid `sandbox-nethelper`: мост `sandbox0`, veth `sbx<hash>`, per-box nft-таблица), `tap` (setuid `sandbox-nethelper`, подключение к существующему мосту хоста — `--net-backend tap --tap-bridge <мост>`).
 - **Правила/DNS/порты:** `--rules "allow 0.0.0.0/0 443 tcp; deny 10.0.0.0/8"`; `--dns-mode any|allow|deny` + `--dns-allow/deny`, TTL-кэш и статистика в `dns-stats.json`; порты `8080:80,5353:53/udp` (bind `127.0.0.1` по умолчанию).
 - **Proxy:** `off|env|transparent|both`; HTTP-прокси не поддерживает UDP (fail-closed), SOCKS5 — UDP ASSOCIATE через NFQUEUE.
-- **MicroVM:** QEMU user-net `10.0.2.15/24`, gateway `10.0.2.2`; гостевые nftables, DNS-прокси `sandbox-vm-dns`, guest relay для transparent proxy и TLS.
+- **MicroVM:** QEMU user-net `10.0.2.15/24` (`staticIp` — любой адрес из `10.0.2.0/24`, кроме шлюза `10.0.2.2` и DNS `10.0.2.3`); порты `<1024` — relay setuid `sandbox-privhelper`; гостевые nftables, DNS-прокси `sandbox-vm-dns`, guest relay для transparent proxy и TLS; аудио — per-box `pipewire-pulse` (TCP), гость получает `PULSE_SERVER=tcp:10.0.2.2:<port>`.
 
 ## Desktop
 
@@ -279,8 +279,9 @@ QEMU -M microvm (< 2 GB RAM; ≥ 2 GB → -M pc) + KVM
 ├─ virtio-9p tlsroot     CA, extension, XPI, policies (без ca.key)
 ├─ virtio-9p guestio     cmdline rules, logs, nft/dns/relay config
 ├─ virtio-blk root.img   ext4 overlay (или tmpfs / ro)
-├─ virtio-net user-net   10.0.2.15/24, gateway 10.0.2.2
+├─ virtio-net user-net   10.0.2.15/24 (или staticIp из 10.0.2.0/24), gw 10.0.2.2
 ├─ virtio-serial ctrl    sandbox-vm-init (PID 1) ─► процесс
+├─ audio (opt-in)        pipewire-pulse (host TCP) ◄─ 10.0.2.2 ◄─ гость (PULSE_SERVER)
 └─ vhost-vsock (opt-in)  CID per-VM ─► sandbox-vsockrelay ─► unix на хосте
 ```
 
@@ -289,8 +290,10 @@ QEMU -M microvm (< 2 GB RAM; ≥ 2 GB → -M pc) + KVM
 - **В гостя применяются:** `user` (passwd/group/home, UID/GID), `privacy.fingerprint`, seccomp, Landlock, dropCaps, confidential, audit, trace, cmdline rules, `processMemoryMb`.
 - **Спуфинг:** CPUID через QEMU, `hideHypervisor` (`hypervisor=off,kvm=off` + `clocksource=tsc tsc_early_khz`), `smbios`, `diskSerial`, MAC, RDTSC/RDTSCP, OS/hardware/browser/TLS — в госте.
 - **`isolation.microvm.userns`** (opt-in): QEMU под subordinate UID (unshare + setpriv + ACL) — без root.
+- **Аудио (opt-in, `gui.audio`):** per-box `pipewire-pulse` на хосте слушает `127.0.0.1:<port>` (TCP) и ведёт на host pipewire; гость подключается через user-net gateway (`PULSE_SERVER=tcp:10.0.2.2:<port>`), гостевой nftables получает allow-правило. PulseAudio-over-TCP не требует fd-passing (в отличие от PipeWire native unix-протокола). Требуется сеть ≠ isolated.
+- **Порты и staticIp:** `staticIp` — любой адрес `10.0.2.0/24` (кроме `.2` шлюза и `.3` DNS), vm-init применяет его в госте, hostfwd таргетится в этот адрес; порты `<1024` и privileged-режим — setuid `sandbox-privhelper` (relay на хост-порт → unprivileged hostfwd), PID'ы релеев пишутся в runtime для зачистки.
 - **Layered persistence (opt-in, `--vm-image-mode layered`):** неизменяемый `base.img` + CoW-сессия `session.img` (reflink на btrfs/xfs — мгновенно). `changes` — file-level diff (debugfs), `commit` — сессия становится новым base, снапшоты — CoW-копии образа, шифрование — LUKS (пароль на каждом старте). raw-режим и старые конфиги работают как раньше.
-- **Ограничения:** нет Wayland/X11/GPU/D-Bus/audio; `rootProtection` не поддерживается; `staticIp` фиксирован `10.0.2.15`; порты `<1024` требуют privhelper; без layered `changes`/`commit` не покрывают `root.img`.
+- **Ограничения:** headless (Wayland/X11/GPU/D-Bus не пробрасываются); шифрованный контейнер/rootProtection заменяются layered+LUKS; file-level `changes` недоступны для LUKS-образов; `RAM ≥ 2048 MB` — автоматом `-M pc`.
 
 ## Шифрование, снапшоты, образы
 
@@ -387,17 +390,32 @@ BoxConfig (кратко; полные типы — packages/shared/src/index.ts)
 
 ## Ограничения
 
-- **Namespace** использует общее ядро хоста; kernel-level граница — только MicroVM.
-- **MicroVM** headless: нет Wayland/X11/GPU/D-Bus/audio; `rootProtection` не поддерживается; `staticIp` только `10.0.2.15/24`; порты `<1024` требуют privhelper. RAM ≥ 2048 MB — автоматом `-M pc` вместо `-M microvm` (обход бага microvm-машины). LUKS/changes/commit/снапшоты образа требуют opt-in layered-режима; file-level `changes` недоступны для LUKS-образов.
-- **Спуфинг:** статические бинарники покрыты seccomp user-notif супервизором (uname/sysinfo/statfs/открытия fake-файлов + CPUID через ptrace), остальное шим не видит; X11 RandR: список режимов и EDID спуфятся wire-прокси, но текущее разрешение экрана остаётся реальным (приложения рисуют на нём); PipeWire переписывает имена клиентов в протоколе; точный TCP-стек за пределами релеев и нативные GPU/WebGL-строки не подменяются; Windows-пресет — косметика OS-слоя, не Windows.
-- **TLS/UA/JS:** реальный ECH/pinning/mTLS — через `bypass`/`fail-open`; ECH GREASE Chromium игнорируется; JS-патч только для Chromium/Helium/Firefox.
-- **slirp4netns:** IPv4-only, фиксированный IP `10.0.2.100/24`, без `staticIp`/IPv6. **Transparent proxy + TCP hostfwd:** ответы host→box могут перехватываться; используйте `proxyMode=env`/`off`.
-- **X11** небезопасен (скриншоты/кейлоггинг/общий clipboard); используйте nested Wayland + `--protect`. **Landlock denylist** перечисляет соседей вдоль deny-пути; listing каталога может оставаться видимым.
-- **Confidential Box:** `PR_SET_DUMPABLE=0` только для динамических бинарников; host-процесс того же UID видит `/proc` и может слать сигналы; в microVM не защищает от host-процессов.
-- **Шифрование:** пароль контейнера не хранится; после рестарта демона ключ нужно ввести снова. **Root protection** требует fuse3/libcrypto/gcc; при аварийном завершении незафиксированные изменения теряются.
-- **Пользователь:** отдельный host UID требует `/etc/subuid`/`/etc/subgid` + `newuidmap/newgidmap` + `setfacl`; иначе fallback на host UID.
-- **Strict seccomp / `--disable-userns`:** блокирует `mount`/`pivot_root` и вложенные userns; приложения с вложенным bwrap (GTK/glycin SVG, Firefox/Tor Browser) в этом режиме не запустятся — используйте compat (`deny`) с userns.
-- **Secure erase** — best effort (CoW/SSD); **native snapshots** требуют btrfs/zfs и прав; **порты `<1024`/privileged mode** — setuid `sandbox-privhelper`, veth/tap — `sandbox-nethelper`.
+**Фундаментальные** — свойство протокола/железа/POSIX; не устраняются ни в одном бэкенде, работает только обходная архитектура:
+
+| Ограничение | Почему не решается | Обход |
+|---|---|---|
+| **X11**: скриншоты/кейлоггинг/общий clipboard; RandR показывает реальное текущее разрешение | В X11 нет изоляции между клиентами одной сессии (дизайн протокола); приложение рисует на настоящий output | Nested Wayland + `--protect`; RandR/EDID спуфятся `sandbox-xproxy`, но экран остаётся реальным |
+| **TLS**: pinning/mTLS/настоящий ECH против MITM-прокси | Pinning создан для детекта MITM; terminating-прокси разрывает ECH (ECH шифруется в handshake к оригиналу) | `bypass`/`fail-open`; ECH GREASE игнорируется upstream Chromium |
+| **Secure erase** на CoW/SSD | FTL/wear leveling/журналы ФС сохраняют данные вне контроля ОС | LUKS: уничтожение ключа = уничтожение данных |
+| **Landlock denylist**: имена соседей видны в listing | Path-based MAC: имена лежат в родительском каталоге | Deny на родителе (ломает listing целиком) |
+| **Confidential**: host-процесс того же UID видит `/proc` и шлёт сигналы | POSIX DAC внутри одного UID | `user.enabled` — отдельный UID через subuid |
+| **Windows-пресет** — косметика OS-слоя | Userspace не эмулирует NT-ядро и kernel-mode проверки | Wine / Windows-VM (вне скоупа) |
+| **Side channels** (кэш/тайминги на общем железе) | Физика shared hardware; RDTSC спуфится, кэш — нет | Нет (MicroVM отделяет ядро, но не кристалл) |
+
+**Фундаментально для Namespace** (общее ядро; граница — только MicroVM): kernel-уровень и kernel-фингерпринты, сырой `RDTSC` вне vDSO и непатчируемые инструкции, нативный GPU/WebGL-стек хоста, TCP-стек ядра хоста за пределами релеев; статические бинарники вне перехвата seccomp user-notif (uname/statfs/open + CPUID через ptrace) шим не видит.
+
+**Фундаментально для MicroVM** (граница — код QEMU): VM-детект (virtio/SMBIOS/TSC-артефакты спуфятся частично; полное сокрытие гипервизора — гонка вооружений), VM escape через 0-day QEMU/virtio, `RAM ≥ 2048 MB → -M pc` (обход upstream-бага `-M microvm`), virtio-sound требует QEMU с аудио-бэкендами (`qemu-base` несёт только `none`/`wav` — поэтому аудио сделано через PulseAudio-over-TCP).
+
+**Ограничения реализации / осознанные trade-offs:**
+
+- Порты `<1024`/privileged mode — setuid `sandbox-privhelper` (namespace и microVM); non-root — loopback-only для `<1024`. veth/tap — setuid `sandbox-nethelper`.
+- File-level `changes` недоступны для LUKS-образов (блочное шифрование не даёт userspace доступа к файлам) — для file-level используйте layered-режим без LUKS.
+- `slirp4netns` — IPv4-only fallback (`10.0.2.100/24`, без `staticIp`/IPv6); `pasta` — по умолчанию.
+- JS-патч — только Chromium/Helium/Firefox (extension/XPI).
+- Transparent proxy + TCP hostfwd: ответы host→box могут перехватываться — свойство transparent-режима; `proxyMode=env`/`off`.
+- Пароль контейнера не хранится (by design): после рестарта демона ключ вводится снова. При аварийном завершении незафиксированные изменения теряются (rootProtection держит plaintext в private tmpfs).
+- Strict seccomp / `--disable-userns` блокирует `mount`/`pivot_root`/вложенные userns (by design); Firefox/GTK с вложенным bwrap — используйте compat (`deny`) с userns.
+- `user.enabled` требует `/etc/subuid`/`/etc/subgid` + `newuidmap/newgidmap` + `setfacl` — иначе fallback на host UID. Native snapshots требуют btrfs/zfs и прав.
 
 ## Документация
 

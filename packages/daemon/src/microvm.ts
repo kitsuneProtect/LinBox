@@ -47,6 +47,15 @@ import { buildSpoofModel, ensureSpoofingTree, spoofTcpSysctls, spoofingMaskPaths
 import { browserTlsEnabled } from "./tls";
 import { resolveBoxUser } from "./user";
 import { deriveNetworkIdentity } from "./netns";
+import {
+  allocateUnprivilegedPort,
+  findPrivHelper,
+  isLoopbackHost,
+  needsPrivilegedRelay,
+  startPrivilegedRelays,
+  type PrivilegedRelaySpec,
+  type RelayHandle,
+} from "./privileged";
 
 const VM_AGENT_SRC = fileURLToPath(new URL("../native/sandbox-vm-init.c", import.meta.url));
 const VM_AGENT_BIN = fileURLToPath(new URL("../bin/sandbox-vm-init", import.meta.url));
@@ -1227,21 +1236,97 @@ export function validateMicroVmConfig(config: BoxConfig): void {
     if (net.staticMac && !/^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(net.staticMac.trim())) {
       throw new RpcError("MICROVM_UNSUPPORTED", `Invalid static MAC address: ${net.staticMac} (expected xx:xx:xx:xx:xx:xx)`);
     }
-    if (net.staticIp && net.staticIp.trim() !== "10.0.2.15/24" && net.staticIp.trim() !== "10.0.2.15") {
+    const rawIp = net.staticIp?.trim();
+    if (rawIp && !vmGuestIpValid(rawIp)) {
       throw new RpcError(
         "MICROVM_UNSUPPORTED",
-        "Static IP is not supported inside the microVM backend (QEMU user-mode networking uses 10.0.2.15/24)",
+        `Static IP ${rawIp} is not supported by QEMU user-mode networking: use an address in 10.0.2.0/24 (10.0.2.2 gateway and 10.0.2.3 DNS are reserved), optionally with a /24 suffix`,
+      );
+    }
+    if (config.privileged?.enabled && net.ports.length > 0 && !findPrivHelper()) {
+      throw new RpcError(
+        "PRIVHELPER_REQUIRED",
+        "privileged mode with port forwarding requires sandbox-privhelper (install setuid root helper or set SANDBOX_PRIVHELPER)",
       );
     }
     for (const port of net.ports) {
-      if (port.host < 1024) {
+      if (port.host < 1024 && !findPrivHelper()) {
         throw new RpcError(
-          "MICROVM_UNSUPPORTED",
-          `Host port ${port.host} < 1024 requires the privileged relay helper, which is not wired into the microVM backend yet; choose a port >= 1024`,
+          "PRIVHELPER_REQUIRED",
+          `host port ${port.host} (<1024) requires sandbox-privhelper (install the setuid root helper or use a port >=1024)`,
         );
       }
     }
   }
+}
+
+/** Guest-facing address inside the QEMU user-net (10.0.2.15 unless a valid staticIp is set). */
+export function vmGuestIp(config: BoxConfig): string {
+  const raw = config.network.staticIp?.trim() ?? "";
+  if (!vmGuestIpValid(raw)) return "10.0.2.15";
+  return raw.split("/")[0];
+}
+
+function vmGuestIpValid(raw: string): boolean {
+  if (!raw) return false;
+  const m = /^10\.0\.2\.(\d{1,3})(\/24)?$/.exec(raw);
+  if (!m) return false;
+  const last = Number(m[1]);
+  return Number.isInteger(last) && last >= 1 && last <= 254 && last !== 2 && last !== 3;
+}
+
+/**
+ * Split box port forwards into QEMU user-net hostfwd entries and privileged
+ * relay specs: ports <1024 (or all ports when privileged.enabled) cannot be
+ * bound by the unprivileged daemon/QEMU, so the setuid sandbox-privhelper
+ * listens on the requested host port and relays to an unprivileged loopback
+ * port that QEMU hostfwd binds instead.
+ */
+export async function prepareMicroVmPorts(
+  config: BoxConfig,
+): Promise<{ ports: BoxConfig["network"]["ports"]; relays: PrivilegedRelaySpec[] }> {
+  const net = config.network;
+  if (net.mode === "isolated" || net.ports.length === 0) return { ports: [...net.ports], relays: [] };
+  const privHelper = findPrivHelper();
+  if (config.privileged?.enabled && !privHelper) {
+    throw new RpcError(
+      "PRIVHELPER_REQUIRED",
+      "privileged mode with port forwarding requires sandbox-privhelper (install setuid root helper or set SANDBOX_PRIVHELPER)",
+    );
+  }
+  const ports: BoxConfig["network"]["ports"] = [];
+  const relays: PrivilegedRelaySpec[] = [];
+  const usedLocalPorts = new Set<string>();
+  for (const port of net.ports) {
+    if (!needsPrivilegedRelay(config, port, privHelper)) {
+      ports.push({ ...port });
+      continue;
+    }
+    const listenHost = port.hostAddress?.trim() || "127.0.0.1";
+    if (port.host < 1024 && !isLoopbackHost(listenHost) && process.getuid?.() !== 0) {
+      throw new RpcError(
+        "PRIVHELPER_FAILED",
+        `privileged host port ${port.host} (<1024) is only allowed on loopback addresses for non-root callers`,
+      );
+    }
+    const proto = port.protocol === "udp" ? "udp" : "tcp";
+    let localPort = 0;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      localPort = await allocateUnprivilegedPort(proto);
+      if (localPort > 0 && !usedLocalPorts.has(`${proto}:${localPort}`)) break;
+    }
+    if (!localPort) throw new RpcError("NETWORK_START_FAILED", "failed to allocate unprivileged relay port");
+    usedLocalPorts.add(`${proto}:${localPort}`);
+    relays.push({
+      proto,
+      listenHost,
+      listenPort: port.host,
+      targetHost: "127.0.0.1",
+      targetPort: localPort,
+    });
+    ports.push({ ...port, hostAddress: "127.0.0.1", host: localPort });
+  }
+  return { ports, relays };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1281,6 +1366,12 @@ export interface VmLaunchOptions {
   tlsGuestDir?: string | null;
   ioDir?: string | null;
   guestSetup?: VmGuestSetup;
+  /** Port forwards after privileged-relay substitution (QEMU hostfwd list). */
+  ports?: BoxConfig["network"]["ports"];
+  /** Privileged relay specs to start alongside QEMU (sandbox-privhelper). */
+  privilegedRelays?: PrivilegedRelaySpec[];
+  /** Host TCP port of the per-box pipewire-pulse audio bridge (gui.audio). */
+  audioPort?: number;
   /** Container password forwarded to layered-mode LUKS image setup/unlock. */
   password?: string;
 }
@@ -1425,11 +1516,12 @@ function buildQemuArgs(
   }
   if (netEnabled) {
     const netdevParts = ["user", "id=net0"];
-    for (const port of config.network.ports) {
+    const guestIp = vmGuestIp(config);
+    for (const port of opts.ports ?? config.network.ports) {
       const proto = port.protocol === "udp" ? "udp" : "tcp";
       const rawHostAddr = port.hostAddress?.trim() || "127.0.0.1";
       const hostAddr = rawHostAddr.includes(":") && !rawHostAddr.startsWith("[") ? `[${rawHostAddr}]` : rawHostAddr;
-      netdevParts.push(`hostfwd=${proto}:${hostAddr}:${port.host}-10.0.2.15:${port.guest}`);
+      netdevParts.push(`hostfwd=${proto}:${hostAddr}:${port.host}-${guestIp}:${port.guest}`);
     }
     args.push("-netdev", netdevParts.join(","));
     let fpMac: string | undefined;
@@ -1503,6 +1595,7 @@ function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOp
     ioDir,
     rootLuks,
     mkfsPending,
+    ports: opts.ports,
   });
   if (process.env.SANDBOX_VM_ARGS_DEBUG) {
     console.error(`[vm-args] ${qemu} ${args.map((a) => (a.includes(" ") ? `'${a}'` : a)).join(" ")}`);
@@ -1602,6 +1695,151 @@ function prepareVmUserns(config: BoxConfig, qemuBin: string, rootImage: string |
     'umask 000; exec "$@"',
     "sh",
   ];
+}
+
+/* ------------------------------------------------------------------ */
+/* auxiliary host-side processes (privileged port relays, audio bridge) */
+/* ------------------------------------------------------------------ */
+
+const vmRelays = new Map<string, RelayHandle[]>();
+const vmAudioProcs = new Map<string, ChildProcess>();
+
+/** Start the privileged port relays and the PulseAudio TCP bridge for a VM. */
+async function startVmAux(
+  name: string,
+  config: BoxConfig,
+  opts: VmLaunchOptions,
+  logFile: string,
+): Promise<{ audioPid?: number; relayPids: number[] }> {
+  const relayPids: number[] = [];
+  if (opts.privilegedRelays?.length) {
+    const helper = findPrivHelper();
+    if (!helper) {
+      throw new RpcError("PRIVHELPER_REQUIRED", "sandbox-privhelper disappeared before the relays could start");
+    }
+    const handles = await startPrivilegedRelays(helper, opts.privilegedRelays);
+    vmRelays.set(name, handles);
+    for (const h of handles) {
+      if (h.pid) relayPids.push(h.pid);
+    }
+  }
+  let audioPid: number | undefined;
+  if (opts.audioPort) {
+    try {
+      audioPid = spawnAudioBridge(name, config, opts.audioPort, logFile) ?? undefined;
+    } catch (error) {
+      appendFileSync(
+        logFile,
+        `[microVM audio bridge failed to start: ${error instanceof Error ? error.message : String(error)}]\n`,
+      );
+    }
+  }
+  return { audioPid, relayPids };
+}
+
+/** Best-effort kill of an aux process recorded in runtime state (survives daemon restarts). */
+function killPidBestEffort(pid?: number): void {
+  if (!pid || pid === process.pid) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    /* already gone */
+  }
+}
+
+/** Stop aux processes started for a VM (idempotent). */
+function closeVmAux(name: string): void {
+  const handles = vmRelays.get(name);
+  if (handles) {
+    vmRelays.delete(name);
+    for (const h of handles) {
+      try {
+        h.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  const audio = vmAudioProcs.get(name);
+  if (audio) {
+    vmAudioProcs.delete(name);
+    try {
+      audio.kill("SIGTERM");
+    } catch {
+      /* ignore */
+    }
+    const k = setTimeout(() => {
+      try {
+        audio.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }, 300);
+    try {
+      (k as unknown as { unref?: () => void }).unref?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Audio for the headless microVM: a per-box `pipewire-pulse` instance listens
+ * on 127.0.0.1:<audioPort> (TCP) and forwards PulseAudio clients to the host
+ * pipewire daemon. Guests reach it through the QEMU user-net gateway
+ * (PULSE_SERVER=tcp:10.0.2.2:<audioPort>); PulseAudio-over-TCP does not need
+ * fd passing, unlike the PipeWire native unix protocol.
+ */
+function spawnAudioBridge(name: string, config: BoxConfig, port: number, logFile: string): number | null {
+  const probe = spawnSync("sh", ["-c", "command -v pipewire-pulse"], { encoding: "utf8" });
+  const bin = probe.status === 0 ? probe.stdout?.trim() : null;
+  if (!bin) {
+    appendFileSync(logFile, "[microVM audio: pipewire-pulse not found on the host, audio disabled]\n");
+    return null;
+  }
+  const dir = path.join(vmBaseDir(name, config), "audio");
+  ensureDir(dir);
+  const conf = path.join(dir, "pipewire-pulse.conf");
+  const tcpListen = `"tcp:127.0.0.1:${port}"`;
+  let content: string | null = null;
+  try {
+    const stock = readFileSync("/usr/share/pipewire/pipewire-pulse.conf", "utf8");
+    if (stock.includes('"unix:native"')) {
+      content = stock.replace('"unix:native"', tcpListen);
+    }
+  } catch {
+    content = null;
+  }
+  if (!content || !content.includes(`tcp:127.0.0.1:${port}`)) {
+    content = [
+      "context.properties = { }",
+      "context.modules = [",
+      "  { name = libpipewire-module-protocol-pulse,",
+      "    args = {",
+      `      server.address = [ ${tcpListen} ]`,
+      "      pulse.default = { frag = 960, rate = 48000 }",
+      "    } }",
+      "]",
+      "",
+    ].join("\n");
+  }
+  writeFileSync(conf, content, { mode: 0o644 });
+  const logFd = openSync(logFile, "a");
+  let child: ChildProcess;
+  try {
+    child = spawn(bin, [], {
+      stdio: ["ignore", logFd, logFd],
+      env: {
+        ...process.env,
+        PIPEWIRE_CONFIG_NAME: "pipewire-pulse.conf",
+        PIPEWIRE_CONFIG_DIR: dir,
+      },
+    });
+  } finally {
+    closeSync(logFd);
+  }
+  vmAudioProcs.set(name, child);
+  return child.pid ?? null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2262,6 +2500,7 @@ export async function startMicroVm(
     /* ignore */
   }
   const plan = prepareVmLaunch(config, socketPath, opts);
+  const aux = await startVmAux(name, config, opts, p.log);
   rotateBoxLogs(name, config);
   const startedAt = new Date().toISOString();
   appendFileSync(p.log, `\n=== ${startedAt} microVM start: ${opts.command} ===\n`);
@@ -2299,6 +2538,7 @@ export async function startMicroVm(
   const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
     if (finalized) return;
     finalized = true;
+    closeVmAux(name);
     vmChildren.delete(name);
     try {
       unlinkSync(vmLuksSecretPath(name, config));
@@ -2313,6 +2553,8 @@ export async function startMicroVm(
     cleanupSocket();
     const prev = readRuntime(name);
     if (prev.pid === pid || (prev.backend === "microvm" && prev.vmSocket === socketPath)) {
+      killPidBestEffort(prev.audioPid);
+      for (const rpid of prev.relayPids ?? []) killPidBestEffort(rpid);
       killCgroup(prev.cgroup);
       if (prev.cgroup) {
         const cg = prev.cgroup;
@@ -2361,6 +2603,9 @@ export async function startMicroVm(
     backend: "microvm",
     vmSocket: socketPath,
     netProxyUrl: opts.proxyUrl,
+    audioPort: opts.audioPort,
+    audioPid: aux.audioPid,
+    relayPids: aux.relayPids.length > 0 ? aux.relayPids : undefined,
     startedAt,
     command: opts.command,
     cgroup,
@@ -2432,6 +2677,7 @@ export async function startMicroVm(
     // Startup failed before the box became ready: kill QEMU and remove runtime state.
     ready = false;
     finalized = true;
+    closeVmAux(name);
     if (conn) {
       vmConnections.delete(name);
       conn.close();
@@ -2522,12 +2768,15 @@ export async function stopMicroVm(name: string, config: BoxConfig | undefined, t
     }
   }
   killCgroup(runtime.cgroup);
+  killPidBestEffort(runtime.audioPid);
+  for (const rpid of runtime.relayPids ?? []) killPidBestEffort(rpid);
   const c = vmConnections.get(name);
   if (c) {
     vmConnections.delete(name);
     c.close();
   }
   vmChildren.delete(name);
+  closeVmAux(name);
   try {
     unlinkSync(socketPath);
   } catch {
@@ -2589,10 +2838,13 @@ export async function runMicroVmOneShot(
   } catch {
     /* ignore */
   }
+  const logFile = path.join(vmBaseDir(name, config), `oneshot-${randomBytes(4).toString("hex")}.log`);
   let plan: VmLaunchPlan;
   try {
     plan = prepareVmLaunch(config, socketPath, opts);
+    await startVmAux(name, config, opts, logFile);
   } catch (error) {
+    closeVmAux(name);
     return {
       exitCode: null,
       stdout: "",
@@ -2600,7 +2852,6 @@ export async function runMicroVmOneShot(
       timedOut: false,
     };
   }
-  const logFile = path.join(vmBaseDir(name, config), `oneshot-${randomBytes(4).toString("hex")}.log`);
   ensureDir(path.dirname(logFile));
   writeFileSync(logFile, "", { mode: 0o600 });
   const logFd = openSync(logFile, "a");
@@ -2630,6 +2881,7 @@ export async function runMicroVmOneShot(
   });
   let conn: VmConnection | undefined;
   const cleanup = () => {
+    closeVmAux(name);
     if (conn) conn.close();
     try {
       unlinkSync(socketPath);
@@ -2779,6 +3031,14 @@ export function cleanupMicroVmRuntime(name: string): void {
   if (conn) {
     vmConnections.delete(name);
     conn.close();
+  }
+  closeVmAux(name);
+  try {
+    const rt = readRuntime(name);
+    killPidBestEffort(rt.audioPid);
+    for (const rpid of rt.relayPids ?? []) killPidBestEffort(rpid);
+  } catch {
+    /* ignore */
   }
   const child = vmChildren.get(name);
   if (child?.pid) {

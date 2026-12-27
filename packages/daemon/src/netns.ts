@@ -399,6 +399,8 @@ export interface NftBuildOptions {
   tlsPorts?: string;
   /** Default-deny egress/ingress policy (default true; false keeps accept + only marks/blockQuic) */
   defaultDeny?: boolean;
+  /** Extra output-chain accept rules (e.g. the per-box PulseAudio TCP bridge at 10.0.2.2) */
+  extraAllow?: Array<{ proto: "tcp" | "udp"; host: string; port: number; comment?: string }>;
 }
 
 function buildNatTable(
@@ -512,6 +514,12 @@ export function buildNftRuleset(
   lines.push(`    meta mark 0x3 counter accept${nftComment("proxy helper upstream")}`);
   if (opts.blockQuic) {
     lines.push(`    meta l4proto udp th dport 443 counter drop${nftComment("block QUIC for TLS interception")}`);
+  }
+  for (const allow of opts.extraAllow ?? []) {
+    const family = isIP(allow.host) === 6 ? "ip6" : "ip";
+    lines.push(
+      `    ${family} daddr ${allow.host} ${allow.proto} dport ${allow.port} counter accept${nftComment(allow.comment ?? "extra allow")}`,
+    );
   }
   if (defaultDeny) {
     for (const rule of network.rules) {
