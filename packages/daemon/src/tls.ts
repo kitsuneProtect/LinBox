@@ -531,13 +531,13 @@ CA="${CA_CERT_IN_BOX}"
 if [ -r "$CA" ] && command -v certutil >/dev/null 2>&1; then
   mkdir -p "$HOME/.pki/nssdb" 2>/dev/null || true
   if [ ! -f "$HOME/.pki/nssdb/cert9.db" ]; then
-    certutil -N --empty-password -d sql:"$HOME/.pki/nssdb" >/dev/null 2>&1 || true
+    (certutil -N --empty-password -d sql:"$HOME/.pki/nssdb" >/dev/null 2>&1 || true) 2>/dev/null
   fi
-  certutil -A -d sql:"$HOME/.pki/nssdb" -n "Sandbox Box CA" -t "C,," -i "$CA" >/dev/null 2>&1 || true
+  (certutil -A -d sql:"$HOME/.pki/nssdb" -n "Sandbox Box CA" -t "C,," -i "$CA" >/dev/null 2>&1 || true) 2>/dev/null
   for prof in "$HOME"/.mozilla/firefox/* "$HOME"/snap/firefox/common/.mozilla/firefox/* "$HOME"/.var/app/org.mozilla.firefox/.mozilla/firefox/*; do
     [ -d "$prof" ] || continue
     if [ -f "$prof/cert9.db" ] || [ -f "$prof/prefs.js" ]; then
-      certutil -A -d sql:"$prof" -n "Sandbox Box CA" -t "C,," -i "$CA" >/dev/null 2>&1 || true
+      (certutil -A -d sql:"$prof" -n "Sandbox Box CA" -t "C,," -i "$CA" >/dev/null 2>&1 || true) 2>/dev/null
     fi
   done
 fi

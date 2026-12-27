@@ -1425,19 +1425,43 @@ function qemuCpuSpec(config: BoxConfig, spoofModel: ReturnType<typeof buildSpoof
   const sp = config.spoofing;
   const cpuSpoof = Boolean(spoofModel && sp?.enabled && sp.cpu.enabled);
   const hideHypervisor = Boolean(spoofModel && sp?.enabled && sp.antiVm.enabled && sp.antiVm.hideHypervisor);
-  const parts = [cpuSpoof || hideHypervisor ? "max" : "host"];
+  const parts = [cpuSpoof || hideHypervisor ? "max,pmu=off" : "host"];
   if (cpuSpoof && spoofModel) {
     const c = spoofModel.cpu;
     // QEMU's -cpu parser treats commas as separators; keep the brand free of them.
     const brand = c.brand.replace(/,/g, " ").trim();
+    // Do NOT override the CPU vendor: with KVM the guest sees a synthesized
+    // Intel CPU on AMD hosts (and vice versa) while the rest of the CPU state
+    // stays host, and user-space then takes vendor-specific code paths that
+    // crash (NSS certutil segfaults on every run). The brand string is still
+    // spoofed, which is what tools actually display.
     parts.push(
-      `vendor=${c.vendor}`,
       `model-id=${brand}`,
       `family=${c.family}`,
       `model=${c.model}`,
       `stepping=${c.stepping}`,
     );
   }
+  // QEMU omits several user-space CPU features the real host exposes (rdseed,
+  // sha_ni, bmi/adx, ...) both for -cpu host and -cpu max. Their absence
+  // narrows guest applications' code paths (NSS libfreeblpriv3 segfaults
+  // without rdseed) and makes the VM detectable by /proc/cpuinfo. Re-enable
+  // them; the spoofed models advertise them too, and QEMU ignores options the
+  // host CPU lacks.
+  parts.push(
+    "rdseed=on",
+    "rdpid=on",
+    "sha-ni=on",
+    "bmi1=on",
+    "bmi2=on",
+    "adx=on",
+    "fsgsbase=on",
+    "clflushopt=on",
+    "clwb=on",
+    "sse4a=on",
+    "umip=on",
+    "xsavec=on",
+  );
   if (hideHypervisor) {
     parts.push("hypervisor=off", "kvm=off");
   }
@@ -1910,6 +1934,8 @@ class VmConnection {
   private socket: net.Socket;
   private buffer = "";
   private pending = new Map<string, PendingRequest>();
+  /* Live background jobs: still receive OUT/EXIT after the STARTED reply. */
+  private bgJobs = new Map<string, PendingRequest>();
   private closed = false;
   private seq = 0;
   kernel = "";
@@ -1970,6 +1996,7 @@ class VmConnection {
       if (req) {
         if (req.kind === "bg") {
           this.pending.delete(id);
+          this.bgJobs.set(id, req);
           req.resolve({ pid });
         } else if (req.kind === "pty") {
           req.resolve({ pid });
@@ -1980,7 +2007,7 @@ class VmConnection {
       return;
     }
     if (type === "OUT") {
-      const req = this.pending.get(id);
+      const req = this.pending.get(id) ?? this.bgJobs.get(id);
       if (!req) return;
       const stream = tokens[2] as "o" | "e" | "p";
       const data = tokens[3] ? Buffer.from(tokens[3], "base64").toString("utf8") : "";
@@ -1994,10 +2021,11 @@ class VmConnection {
       return;
     }
     if (type === "EXIT") {
-      const req = this.pending.get(id);
+      const req = this.pending.get(id) ?? this.bgJobs.get(id);
       if (!req) return;
       const code = Number(tokens[2]);
       const signal = Number(tokens[3]) || 0;
+      this.bgJobs.delete(id);
       if (req.kind === "pty") {
         this.pending.delete(id);
         req.resolve({ exitCode: code, signal });
@@ -2013,6 +2041,7 @@ class VmConnection {
         });
       } else if (req.kind === "bg") {
         this.pending.delete(id);
+        this.bgJobs.delete(id);
       }
       return;
     }
@@ -2056,6 +2085,7 @@ class VmConnection {
         req.reject(err);
       }
     }
+    this.bgJobs.clear();
     this.onClose?.();
   }
 
@@ -2235,6 +2265,7 @@ class VmConnection {
     env: Record<string, string>,
     uid: number,
     gid: number,
+    onOutput?: (stream: "o" | "e", data: string) => void,
   ): Promise<{ pid: number }> {
     const id = this.nextId("bg");
     const line = [
@@ -2247,7 +2278,7 @@ class VmConnection {
       String(gid),
       "bg",
     ].join("\t");
-    const pending: PendingRequest = { kind: "bg", resolve: () => {}, reject: () => {} };
+    const pending: PendingRequest = { kind: "bg", resolve: () => {}, reject: () => {}, onOutput };
     const promise = this.waitFor(pending, id, 10000);
     this.sendLine(line);
     return (await promise) as { pid: number };
@@ -2860,7 +2891,13 @@ export async function spawnInMicroVm(
   appendFileSync(p.log, `\n=== ${startedAt} microVM exec: ${command} ===\n`);
   const conn = await getVmConnection(name, config);
   const uidgid = vmUidGid(config);
-  const res = await conn.runBackground(guestCommand(config, command), vmCwd(config), env, uidgid.uid, uidgid.gid);
+  const res = await conn.runBackground(guestCommand(config, command), vmCwd(config), env, uidgid.uid, uidgid.gid, (stream, data) => {
+    try {
+      appendFileSync(p.log, data);
+    } catch {
+      /* ignore */
+    }
+  });
   return { pid: res.pid, startedAt };
 }
 

@@ -1155,16 +1155,14 @@ static void exec_child(const char *command, const char *cwd, const char *env_b64
     dup2(slave_fd, 2);
     if (slave_fd > 2) close(slave_fd);
   } else if (bg) {
-    int cfd = open("/dev/console", O_RDWR | O_CLOEXEC);
+    /* Background job: keep stdout/stderr on the pipes from handle_run so the
+     * host receives the output as OUT events over the control channel.
+     * Writing to /dev/console would mix the output into the QEMU serial log
+     * together with kernel messages. */
     int nfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (nfd >= 0) {
       dup2(nfd, 0);
       if (nfd > 2) close(nfd);
-    }
-    if (cfd >= 0) {
-      dup2(cfd, 1);
-      dup2(cfd, 2);
-      if (cfd > 2) close(cfd);
     }
   } else {
     int nfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -1345,8 +1343,18 @@ static void handle_run(int ctrl_fd, const char *id, const char *cmd_b64, const c
   close(out_pipe[1]);
   close(err_pipe[1]);
   if (bg) {
-    close(out_pipe[0]);
-    close(err_pipe[0]);
+    /* Register the job so the main loop streams stdout/stderr as OUT events
+     * over the control channel instead of the serial console. */
+    set_nonblock(out_pipe[0]);
+    set_nonblock(err_pipe[0]);
+    struct Job *job = &g_jobs[g_job_count++];
+    memset(job, 0, sizeof(*job));
+    snprintf(job->id, sizeof(job->id), "%s", id);
+    job->pid = pid;
+    job->fd_out = out_pipe[0];
+    job->fd_err = err_pipe[0];
+    job->is_pty = 0;
+    job->main_job = 0;
     send_line(ctrl_fd, "STARTED\t%s\t%d\n", id, (int)pid);
     free(command);
     free(cwd);
