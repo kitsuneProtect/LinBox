@@ -1822,7 +1822,14 @@ function buildBwrapArgs(
     }
     if (config.gui.audio) {
       if (audioPolicy === "full") {
-        if (gui.pipewire) args.push("--bind", gui.pipewire, gui.pipewire);
+        if (gui.pipewire) {
+          if (desktop?.pipewire) {
+            /* Property-spoofing MITM replaces the host PipeWire socket */
+            args.push("--bind", desktop.pipewire.socketPath, desktop.pipewire.insidePath);
+          } else {
+            args.push("--bind", gui.pipewire, gui.pipewire);
+          }
+        }
         if (gui.pipewireLock) args.push("--bind", gui.pipewireLock, gui.pipewireLock);
       }
       if (gui.pulseNative) {

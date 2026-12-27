@@ -465,6 +465,10 @@ function collectVmModules(modulesDir: string | null): Array<{ name: string; file
     { base: "overlay.ko", required: true },
     { base: "virtio_mmio.ko", required: false },
     { base: "virtio_net.ko", required: false },
+    // virtio-vsock transport (GUI/audio tunnels over vsock)
+    { base: "vsock.ko", required: false },
+    { base: "vmw_vsock_virtio_transport_common.ko", required: false },
+    { base: "vmw_vsock_virtio_transport.ko", required: false },
     // Guest nftables (network rules/DNS/transparent TLS relay)
     { base: "nf_tables.ko", required: false },
     { base: "nf_conntrack.ko", required: false },
@@ -1443,7 +1447,34 @@ function buildQemuArgs(
     const macOk = mac && /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(mac);
     args.push("-device", `${vn},netdev=net0${macOk ? `,mac=${mac.toLowerCase()}` : ""}`);
   }
+  if (vm.vsock) {
+    // virtio-vsock device: the guest gets CID <cid> (per-VM, stable per name),
+    // host services reach the guest and vice versa through sandbox-vsockrelay
+    const cid = vsockCidFor(config.name);
+    const vd = machine === "pc" ? "vhost-vsock-pci" : "vhost-vsock-device";
+    args.push("-device", `${vd},guest-cid=${cid}`);
+  }
   return args;
+}
+
+/* Per-VM vsock CID allocation: stable per box name within a daemon run,
+ * checked against the CIDs of other running microVMs to avoid collisions. */
+const vsockCids = new Map<string, number>();
+
+function vsockCidFor(name: string): number {
+  const existing = vsockCids.get(name);
+  if (existing) return existing;
+  let h = 2166136261;
+  for (const ch of name) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const used = new Set(vsockCids.values());
+  // CID 0 = host, 1 = loopback, 2 = reserved; keep a sane guest range
+  let cid = 3 + (h % 60000);
+  while (used.has(cid)) cid = cid === 60002 ? 3 : cid + 1;
+  vsockCids.set(name, cid);
+  return cid;
 }
 
 function prepareVmLaunch(config: BoxConfig, socketPath: string, opts: VmLaunchOptions = {}): VmLaunchPlan {

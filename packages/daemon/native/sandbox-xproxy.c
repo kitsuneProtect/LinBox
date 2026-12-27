@@ -72,6 +72,7 @@ static char g_conn[32] = "DP-1";
 static int g_width = 1920, g_height = 1080;
 static int g_width_mm = 520, g_height_mm = 290;
 static int g_refresh_mhz = 60000;
+static uint32_t g_mode_id = 0;
 static int g_debug = 0;
 
 static void dbg(const char *fmt, ...) {
@@ -266,7 +267,8 @@ static void req_record(Client *c, uint16_t major, uint16_t minor, uint32_t arg8,
 
 static ReqRec *req_lookup(Client *c, uint16_t seq) {
   for (size_t i = 0; i < c->req_count; i++) {
-    uint16_t s = (uint16_t)(c->seq - (uint16_t)(c->req_count - i));
+    /* k-th stored request (i from oldest) has seq = c->seq - (count-1-i) */
+    uint16_t s = (uint16_t)(c->seq - (uint16_t)(c->req_count - 1 - i));
     if (s == seq) return &c->reqs[(c->req_head + i) % MAX_REQS];
   }
   return NULL;
@@ -298,7 +300,8 @@ static const char *atom_name(Client *c, uint16_t id) {
 /* ------------------------------------------------------------------ */
 
 static void set_reply_len(uint8_t *r, size_t total) {
-  uint32_t rl = (uint32_t)((total - 8) / 4);
+  /* X reply length counts 4-byte units after the fixed 32-byte part */
+  uint32_t rl = (uint32_t)((total - 32) / 4);
   r[4] = (uint8_t)(rl & 0xff);
   r[5] = (uint8_t)((rl >> 8) & 0xff);
   r[6] = (uint8_t)((rl >> 16) & 0xff);
@@ -307,83 +310,92 @@ static void set_reply_len(uint8_t *r, size_t total) {
 
 static int rewrite_screen_resources(Client *c, uint8_t *body, size_t *len) {
   (void)c;
-  if (*len < 32) return -1;
+  /* Verified XWayland layout: timestamp@8, config@12, ncrtcs@16, noutputs@18,
+   * nmodes@20, nbytesNames@22, pad@24-31, crtcs[4]@32, outputs[4], modes[32],
+   * names blob @32+4nc+4no+32nm (concatenated mode names; client splits them
+   * via each ModeInfo.nameLength at +26). Rewritten fully IN PLACE: every
+   * mode becomes the spoofed 1920x1080 (width/height/dotclock patched, name
+   * overwritten in its original slot), so no size or count changes happen
+   * and Xlib's read accounting can never desync. */
+  if (*len < 40) return -1;
   uint16_t num_crtcs = (uint16_t)(body[16] | (body[17] << 8));
   uint16_t num_outputs = (uint16_t)(body[18] | (body[19] << 8));
   uint16_t num_modes = (uint16_t)(body[20] | (body[21] << 8));
-  size_t fixed = 32;
-  size_t arrays = (size_t)num_crtcs * 4 + (size_t)num_outputs * 4 + (size_t)num_modes * 32;
-  if (num_outputs == 0 || *len < fixed + arrays + 4) return -1;
-  uint32_t names_len = (uint32_t)body[fixed + arrays] | ((uint32_t)body[fixed + arrays + 1] << 8) |
-                       ((uint32_t)body[fixed + arrays + 2] << 16) | ((uint32_t)body[fixed + arrays + 3] << 24);
-  size_t blob_off = fixed + arrays + 4;
-  if (*len < blob_off + names_len) return -1;
-  const uint8_t *blob = body + blob_off;
-  size_t off = 0;
-  for (size_t i = 0; i < num_outputs; i++) {
-    if (off + 1 > names_len) return -1;
-    size_t n = blob[off];
-    size_t padded = (1 + n + 3) & ~(size_t)3;
-    if (off + padded > names_len) return -1;
-    off += padded;
-  }
-  size_t out_names_end = off;
-  Buf nb = {0};
-  char name[32];
-  for (size_t i = 0; i < num_outputs; i++) {
-    if (i == 0) snprintf(name, sizeof(name), "%s", g_conn);
-    else snprintf(name, sizeof(name), "%s-%zu", g_conn, i + 1);
-    size_t n = strlen(name);
-    buf_append(&nb, name, n);
-    size_t padded = (1 + n + 3) & ~(size_t)3;
-    for (size_t k = n; k < padded; k++) {
-      uint8_t z = 0;
-      buf_append(&nb, &z, 1);
+  if (num_modes == 0) return -1;
+  size_t modes_off = 32 + (size_t)num_crtcs * 4 + (size_t)num_outputs * 4;
+  size_t names_off = modes_off + (size_t)num_modes * 32;
+  if (*len < names_off) return -1;
+  char mname[24];
+  int mlen = snprintf(mname, sizeof(mname), "%dx%d", g_width, g_height);
+  int hblank = 160, vblank = 45;
+  int htotal = g_width + hblank;
+  int vtotal = g_height + vblank;
+  uint32_t dot = (uint32_t)((uint64_t)htotal * (uint64_t)vtotal * (uint64_t)(g_refresh_mhz / 1000u));
+  size_t noff = names_off;
+  for (uint16_t i = 0; i < num_modes; i++) {
+    uint8_t *m = body + modes_off + (size_t)i * 32;
+    uint16_t nlen = (uint16_t)(m[26] | (m[27] << 8));
+    m[4] = (uint8_t)(g_width & 0xff);
+    m[5] = (uint8_t)((g_width >> 8) & 0xff);
+    m[6] = (uint8_t)(g_height & 0xff);
+    m[7] = (uint8_t)((g_height >> 8) & 0xff);
+    m[8] = (uint8_t)(dot & 0xff);
+    m[9] = (uint8_t)((dot >> 8) & 0xff);
+    m[10] = (uint8_t)((dot >> 16) & 0xff);
+    m[11] = (uint8_t)((dot >> 24) & 0xff);
+    m[12] = 88;
+    m[13] = 0;
+    m[14] = 44;
+    m[15] = 0;
+    m[16] = (uint8_t)(htotal & 0xff);
+    m[17] = (uint8_t)((htotal >> 8) & 0xff);
+    m[20] = 4;
+    m[21] = 0;
+    m[24] = (uint8_t)(vtotal & 0xff);
+    m[25] = (uint8_t)((vtotal >> 8) & 0xff);
+    /* overwrite the mode name in its original slot (same length) */
+    if (noff + nlen <= *len) {
+      for (uint16_t k = 0; k < nlen; k++) {
+        m[26] = m[26]; /* keep nameLength */
+        body[noff + k] = (k < (size_t)mlen) ? (uint8_t)mname[k] : (uint8_t)mname[mlen - 1];
+      }
+      noff += nlen;
     }
   }
-  buf_append(&nb, blob + out_names_end, names_len - out_names_end);
-  Buf out = {0};
-  buf_append(&out, body, fixed + arrays);
-  uint32_t new_names_len = (uint32_t)nb.len;
-  uint8_t nl[4] = {(uint8_t)(new_names_len & 0xff), (uint8_t)((new_names_len >> 8) & 0xff),
-                   (uint8_t)((new_names_len >> 16) & 0xff), (uint8_t)((new_names_len >> 24) & 0xff)};
-  buf_append(&out, nl, 4);
-  buf_append(&out, nb.data, nb.len);
-  set_reply_len(out.data, out.len);
-  memcpy(body, out.data, out.len);
-  *len = out.len;
-  free(nb.data);
-  free(out.data);
-  dbg("screen resources: %u outputs -> %s*", num_outputs, g_conn);
+  dbg("screen resources: %u modes -> %dx%d, outputs %u", num_modes, g_width, g_height, num_outputs);
   return 0;
 }
 
-static int rewrite_output_info(Client *c, uint8_t *body, size_t *len) {
+/* RRGetOutputInfo (minor 9): patch only mm_width@16 / mm_height@20 (verified
+ * from a live capture: 750→0x2ee, 430→0x1ae). The mode/clone/name arrays are
+ * left untouched — no size changes, no structural risk. */
+static int rewrite_output_info_mm(Client *c, uint8_t *body, size_t *len) {
   (void)c;
-  if (*len < 40) return -1;
-  uint16_t name_len = (uint16_t)(body[38] | (body[39] << 8));
-  size_t name_off = 40;
-  size_t padded = (name_len + 3) & ~(size_t)3;
-  if (*len < name_off + padded) return -1;
-  char name[32];
-  snprintf(name, sizeof(name), "%s", g_conn);
-  size_t n = strlen(name);
-  size_t new_padded = (n + 3) & ~(size_t)3;
-  Buf out = {0};
-  buf_append(&out, body, name_off);
-  out.data[38] = (uint8_t)(n & 0xff);
-  out.data[39] = (uint8_t)(n >> 8);
-  buf_append(&out, name, n);
-  for (size_t k = n; k < new_padded; k++) {
-    uint8_t z = 0;
-    buf_append(&out, &z, 1);
-  }
-  buf_append(&out, body + name_off + padded, *len - name_off - padded);
-  set_reply_len(out.data, out.len);
-  memcpy(body, out.data, out.len);
-  *len = out.len;
-  free(out.data);
-  dbg("output info name -> %s", g_conn);
+  if (*len < 24) return -1;
+  body[16] = (uint8_t)(g_width_mm & 0xff);
+  body[17] = (uint8_t)((g_width_mm >> 8) & 0xff);
+  body[18] = 0;
+  body[19] = 0;
+  body[20] = (uint8_t)(g_height_mm & 0xff);
+  body[21] = (uint8_t)((g_height_mm >> 8) & 0xff);
+  body[22] = 0;
+  body[23] = 0;
+  dbg("output info mm -> %dx%d", g_width_mm, g_height_mm);
+  return 0;
+}
+
+static int rewrite_crtc_info(Client *c, uint8_t *body, size_t *len) {
+  (void)c;
+  if (*len < 32) return -1;
+  body[12] = 0;
+  body[13] = 0;
+  body[14] = 0;
+  body[15] = 0;
+  body[16] = (uint8_t)(g_width & 0xff);
+  body[17] = (uint8_t)((g_width >> 8) & 0xff);
+  body[18] = (uint8_t)(g_height & 0xff);
+  body[19] = (uint8_t)((g_height >> 8) & 0xff);
+  dbg("crtc info -> %dx%d", g_width, g_height);
   return 0;
 }
 
@@ -413,8 +425,8 @@ static int rewrite_output_property(Client *c, uint8_t *body, size_t *len, uint32
     } else {
       buf_append(&out, edid, 128);
     }
-    out.data[24] = 0x00;
-    out.data[25] = 0x01;
+    out.data[24] = 0x80;
+    out.data[25] = 0x00;
     dbg("EDID replaced (%s %s)", g_make, g_model);
   } else if (strncmp(name, "XWAYLAND", 8) == 0 || strncmp(name, "WAYLAND", 7) == 0) {
     buf_append(&out, body, 32);
@@ -467,11 +479,13 @@ static size_t client_track(Client *c) {
     uint32_t arg8 = rlen >= 12 ? (uint32_t)c->c2s.data[off + 8] | ((uint32_t)c->c2s.data[off + 9] << 8) | ((uint32_t)c->c2s.data[off + 10] << 16) | ((uint32_t)c->c2s.data[off + 11] << 24) : 0;
     const char *name = NULL;
     char iname[40];
-    if (opcode == 18 && rlen >= 8) {
+    /* InternAtom (18) and QueryExtension (98): <len(2)> [pad(2)] <name@8> */
+    if ((opcode == 18 || opcode == 98) && rlen >= 8) {
       uint16_t nlen = (uint16_t)(c->c2s.data[off + 4] | (c->c2s.data[off + 5] << 8));
       if (nlen < sizeof(iname) - 1 && 8 + (size_t)nlen <= rlen) {
         memcpy(iname, c->c2s.data + off + 8, nlen);
         iname[nlen] = 0;
+        for (int k = (int)nlen - 1; k >= 0 && iname[k] == 0; k--) iname[k] = 0;
         name = iname;
       }
     }
@@ -559,15 +573,12 @@ static size_t server_track(Client *c) {
       size_t len = total;
       int rc = -1;
       if (req->major == 98) {
-        /* rlen==0 reply: data lives at bytes 8..31 */
-        if (body[8] == 1) {
-          uint8_t op = body[9];
-          uint16_t nlen = (uint16_t)(body[16] | (body[17] << 8));
-          if (nlen == 5 && 20 + 5 <= total && memcmp(body + 20, "RANDR", 5) == 0) {
-            c->rr_major = op;
-            c->rr_ok = 1;
-            dbg("RANDR opcode %u", op);
-          }
+        /* rlen==0 reply: present@8, major-opcode@9. XWayland does not echo
+         * the name (namelen=0) — match against the requested name instead. */
+        if (body[8] == 1 && req->name[0] && strcmp(req->name, "RANDR") == 0) {
+          c->rr_major = body[9];
+          c->rr_ok = 1;
+          dbg("RANDR opcode %u", body[9]);
         }
       } else if (req->major == 18) {
         /* rlen==0 reply: atom id at bytes 8..11 */
@@ -577,8 +588,11 @@ static size_t server_track(Client *c) {
           dbg("atom %u = %s", atom, req->name);
         }
       } else if (c->rr_ok && req->major == c->rr_major) {
+        dbg("randr reply minor=%u len=%zu", req->minor, total);
+        body = c->s2c.data + off;   /* reply lives at the current offset */
         if (req->minor == 8 || req->minor == 25) rc = rewrite_screen_resources(c, body, &len);
-        else if (req->minor == 9) rc = rewrite_output_info(c, body, &len);
+        else if (req->minor == 9) rc = rewrite_output_info_mm(c, body, &len);
+        else if (req->minor == 20) rc = rewrite_crtc_info(c, body, &len);
         else if (req->minor == 15) rc = rewrite_output_property(c, body, &len, req->arg8);
         if (rc == 0 && len != total) {
           /* shift the tail of the stream to fit the rewritten reply */
@@ -654,8 +668,16 @@ static void handle_client(int cfd, int sfd) {
       ssize_t n = xrecv(c->server, &c->s2c);
       if (n <= 0) break;
       size_t fwd = server_track(c);
+      fprintf(stderr, "TRACE: server_track returned %zu (s2c.len=%zu)\n", fwd, c->s2c.len);
       if (fwd > 0) {
-        dbg("s->c fwd %zu", fwd);
+        if (g_debug && fwd <= 64) {
+          char hex[160];
+          for (size_t i = 0; i < fwd && (i * 2 + 2) < (long)sizeof(hex); i++) {
+            snprintf(hex + i * 2, 3, "%02x", c->s2c.data[i]);
+          }
+          hex[fwd * 2] = 0;
+          dbg("s->c %zu: %s", fwd, hex);
+        }
         if (send_all(c->client, c->s2c.data, fwd) != 0) goto out;
         memmove(c->s2c.data, c->s2c.data + fwd, c->s2c.len - fwd);
         c->s2c.len -= fwd;

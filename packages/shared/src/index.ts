@@ -1608,6 +1608,12 @@ export interface MicroVmConfig {
    * Requires the subuid/ACL infrastructure (SANDBOX_USER with setfacl).
    */
   userns?: boolean;
+  /**
+   * Attach a virtio-vsock device (CID allocated per VM) so guest services can
+   * reach host sockets through a vsock relay (GUI/audio tunnels). Opt-in;
+   * requires /dev/vhost-vsock on the host.
+   */
+  vsock?: boolean;
 }
 
 export interface IsolationConfig {
@@ -2232,6 +2238,7 @@ export function normalizeIsolationConfig(input?: IsolationInput | null): Isolati
       imageMode: vm.imageMode === "layered" ? "layered" : "raw",
       kernel: typeof vm.kernel === "string" && vm.kernel.trim() ? vm.kernel.trim() : undefined,
       userns: vm.userns === true,
+      vsock: vm.vsock === true,
     },
   };
 }

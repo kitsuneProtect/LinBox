@@ -27,6 +27,11 @@ export interface DesktopHost {
     insidePath: string;
     pid?: number;
   };
+  pipewire?: {
+    socketPath: string;
+    insidePath: string;
+    pid?: number;
+  };
   wayland?: {
     nested: boolean;
     displayName: string;
@@ -170,6 +175,10 @@ export function ensureDbusProxyBin(): string | null {
 
 export function ensureXProxyBin(): string | null {
   return ensureNativeBin("sandbox-xproxy.c", "sandbox-xproxy", ["-O2"]);
+}
+
+export function ensurePwProxyBin(): string | null {
+  return ensureNativeBin("sandbox-pwproxy.c", "sandbox-pwproxy", ["-O2"]);
 }
 
 async function waitForSocket(file: string, timeoutMs: number, child?: ChildProcess): Promise<boolean> {
@@ -609,6 +618,58 @@ export async function prepareDesktopHost(name: string, config: BoxConfig): Promi
                 pid: child.pid,
               };
             }
+          }
+        }
+      }
+    }
+    if (gui.enabled && gui.audio && host.pipewire && config.spoofing?.enabled && config.spoofing.audio?.enabled) {
+      const bin = ensurePwProxyBin();
+      if (bin) {
+        const sourcePath = path.join(dir, "pipewire.sock");
+        try {
+          unlinkSync(sourcePath);
+        } catch {
+          /* ignore */
+        }
+        const user = resolveBoxUser(config);
+        const args = [
+          "--listen",
+          sourcePath,
+          "--upstream",
+          host.pipewire,
+          "--set",
+          `application.process.host=${config.hostname || name}`,
+          "--set",
+          `application.process.user=${user.enabled ? user.name : "user"}`,
+          "--set",
+          "application.name=audio-client",
+          "--set",
+          "application.process.binary=/usr/bin/audio-client",
+          "--set",
+          "node.name=audio-client",
+        ];
+        const logPath = path.join(dir, "pwproxy.log");
+        const logFd = openSync(logPath, "a");
+        let child: ChildProcess;
+        try {
+          child = spawn(bin, args, { stdio: ["ignore", logFd, logFd] });
+        } finally {
+          closeSync(logFd);
+        }
+        if (child.pid) {
+          pids.push(child.pid);
+          const ok = await waitForSocket(sourcePath, 3000, child);
+          if (ok) {
+            try {
+              chmodSync(sourcePath, 0o666);
+            } catch {
+              /* ignore */
+            }
+            desktop.pipewire = {
+              socketPath: sourcePath,
+              insidePath: host.pipewire,
+              pid: child.pid,
+            };
           }
         }
       }
