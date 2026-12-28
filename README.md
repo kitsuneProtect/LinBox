@@ -418,6 +418,22 @@ BoxConfig (кратко; полные типы — packages/shared/src/index.ts)
 
 Поднимает временный портативный инстанс (`SANDBOX_HOME=/tmp/…`, свой демон и боксы), прогоняет реальные пробы изнутри: namespaces/seccomp (матрица syscall с host-baseline)/Landlock/cgroup, ФС и шифрование, снапшоты/образы, сеть/DNS/proxy/UDP, desktop/D-Bus/Wayland, спуфинг (DMI/CPU/RAM/диски/ОС/TCP/монитор), microVM, TLS/UA/JS. Отчёт `[isolated] / [Not isolated] / [skipped]`; код выхода: `0` — чисто, `1` — есть Not isolated, `2` — ошибка запуска. Реальные песочницы не затрагиваются.
 
+## E2E-тестирование
+
+```sh
+./sandbox-e2e                       # полный сквозной прогон (~5-7 мин)
+./sandbox-e2e --quick               # без тяжёлых загрузок (firefox, dvach/bun, microVM, wine)
+./sandbox-e2e --heavy               # + Helium AppImage, Tor Browser (через прокси песочницы), Metasploit (sparse)
+./sandbox-e2e --section spoofing    # одна или несколько секций (preflight, lifecycle, isolation,
+                                    # network, spoofing, software, daemons, storage, tui, microvm,
+                                    # wine, host-integrity)
+./sandbox-e2e --json                # JSON-результат
+./sandbox-e2e --report out.md       # отчёт в markdown (или .json)
+./sandbox-e2e --keep                # оставить временный SANDBOX_HOME
+```
+
+Поднимает временный портативный инстанс (свой демон/сокет/каталоги; реальные песочницы и `$HOME` не затрагиваются), прогоняет: жизненный цикл бокса, попытки побега/эскалации (`sudo`/`su`/`pkexec`/setuid/вложенный userns/mount/запись вне/симлинки/canary), сеть и блокировки (isolated/managed/DNS/правила/порты/static IP/proxy), спуфинг (CPUID, замеры RDTSC/RDTSCP, GLib/vDSO, TLS per-box CA + JA4 selftest), реальный софт ВНУТРИ песочницы (fastfetch, hashcat, wireshark/tshark, tor-демон, Firefox headless, наш `dvach-downloader` с установкой bun и `bun install`; в `--heavy` — Helium, Tor Browser через прокси песочницы `http://127.0.0.1:2080` с proxy-only сетью и контролем DNS/nft-утечек, Metasploit), фоновые демоны, снапшоты/контейнер/export-import/erase, TUI через tmux (редактирование + Ctrl+F + переключение Trace + эффект после рестарта), microVM/Wine и целостность хоста (canary, пакетная БД, `$HOME`, `/opt`, `/usr/bin`, `/etc`, `/tmp`, проект `dvach-downloader`, отсутствие оставшихся процессов). Всё скачанное/установленное ПО и его данные остаются только в overlay/каталогах бокса. Код выхода: `0` — нет fail, `1` — есть fail.
+
 ## Ограничения
 
 **Фундаментальные** — свойство протокола/железа/POSIX; не устраняются ни в одном бэкенде, работает только обходная архитектура:

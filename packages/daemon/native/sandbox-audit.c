@@ -1214,6 +1214,41 @@ sighandler_t_alias signal(int signum, sighandler_t_alias handler) {
     return real_signal ? real_signal(signum, handler) : SIG_ERR;
 }
 
+/* RDTSC (PR_SET_TSC) and CPUID-int3 emulation rely on synchronous SIGSEGV /
+ * SIGTRAP delivery. Linux forces SIG_DFL for a synchronous fault whose signal
+ * is blocked, so an application/library that blocks all signals (e.g. GLib/GIO
+ * around thread creation) would crash the process on the next emulated fault.
+ * Keep the emulated signals unblocked while emulation is active. */
+static int spoof_emulation_active(void) {
+    return cpuid_active || tsc_active || cpuid_trap_active;
+}
+static void spoof_strip_emulated_signals(sigset_t *set) {
+    sigdelset(set, SIGSEGV);
+    if (cpuid_trap_active) sigdelset(set, SIGTRAP);
+}
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
+    static int (*real_fn)(int, const sigset_t *, sigset_t *) = NULL;
+    if (!real_fn) real_fn = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "pthread_sigmask");
+    if (!real_fn) { errno = ENOSYS; return ENOSYS; }
+    if (spoof_emulation_active() && set && (how == SIG_BLOCK || how == SIG_SETMASK)) {
+        sigset_t mod = *set;
+        spoof_strip_emulated_signals(&mod);
+        return real_fn(how, &mod, oldset);
+    }
+    return real_fn(how, set, oldset);
+}
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
+    static int (*real_fn)(int, const sigset_t *, sigset_t *) = NULL;
+    if (!real_fn) real_fn = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "sigprocmask");
+    if (!real_fn) { errno = ENOSYS; return ENOSYS; }
+    if (spoof_emulation_active() && set && (how == SIG_BLOCK || how == SIG_SETMASK)) {
+        sigset_t mod = *set;
+        spoof_strip_emulated_signals(&mod);
+        return real_fn(how, &mod, oldset);
+    }
+    return real_fn(how, set, oldset);
+}
+
 /* Libraries loaded after startup (dlopen) contain CPUID instructions that the
  * initial scan could not see; re-patch on every successful dlopen. */
 void *dlopen(const char *file, int flags) {
@@ -1298,6 +1333,14 @@ static void spoof_cpuid_init(void) {
 static void tsc_apply_thread(void) {
     if (tsc_active) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
 }
+static void spoof_unblock_signals(void) {
+    if (!spoof_emulation_active()) return;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGSEGV);
+    if (cpuid_trap_active) sigaddset(&set, SIGTRAP);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+}
 
 static void tsc_atfork_child(void) {
     tsc_apply_thread();
@@ -1315,6 +1358,7 @@ static void *tsc_thread_trampoline(void *p) {
     void *arg = st->arg;
     free(st);
     tsc_apply_thread();
+    spoof_unblock_signals();
     return fn(arg);
 }
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
@@ -1369,6 +1413,7 @@ static void spoof_tsc_init(void) {
 #else
 static void spoof_cpuid_init(void) {}
 static void spoof_tsc_init(void) {}
+static void spoof_unblock_signals(void) {}
 #endif
 
 __attribute__((constructor)) static void audit_init(void) {
@@ -1377,6 +1422,7 @@ __attribute__((constructor)) static void audit_init(void) {
     if (getenv("SANDBOX_CMDLINE_RULES")) load_cmdline_rules();
     spoof_cpuid_init();
     spoof_tsc_init();
+    spoof_unblock_signals();
     audit_log("proc", NULL, NULL, 0);
     if (trace_enabled()) trace_log("proc", NULL, NULL, 0, NULL);
 }

@@ -1782,7 +1782,10 @@ function buildBwrapArgs(
   if (config.security.dropCaps && !outerUserns) {
     args.push("--cap-drop", "ALL");
   }
-  if (config.security.disableUserns) {
+  if (config.security.disableUserns && !outerUserns) {
+    // In the pre-mapped outer user namespace (user-mode with subuid) bwrap is
+    // not allowed to pass --disable-userns (it requires --unshare-user); the
+    // outer wrapper disables nested user namespaces via the per-userns sysctl.
     args.push("--disable-userns");
   }
 
@@ -1802,6 +1805,10 @@ function buildBwrapArgs(
     args.push("--ro-bind", resolv, "/etc/resolv.conf");
     // Prevent glibc's systemd-resolved NSS module from bypassing the box DNS policy.
     if (existsSync("/run/systemd/resolve")) args.push("--tmpfs", "/run/systemd/resolve");
+  } else if (netMode === "isolated" && existsSync("/run/systemd/resolve")) {
+    // Isolated netns has no upstream resolver: hide the host systemd-resolved
+    // varlink socket so glibc nss-resolve cannot leak DNS queries to the host.
+    args.push("--tmpfs", "/run/systemd/resolve");
   }
 
   // Never expose the host runtime directory wholesale; bind only explicitly allowed sockets below.
@@ -2289,14 +2296,23 @@ function pidIsBoxSupervisor(pid: number): boolean {
   }
 }
 
+const DISABLE_USERNS_SH =
+  'if ! echo 0 > /proc/sys/user/max_user_namespaces 2>/dev/null; then echo "sandbox: failed to disable user namespaces" >&2; exit 1; fi; exec "$@"';
+
 function bwrapCommand(config: BoxConfig, bwrapArgs: string[]): { bin: string; args: string[] } {
   const user = resolveBoxUser(config);
   if (!user.subuid || !user.subuidStart || !user.subgidStart || user.insideUid <= 0) {
     return { bin: "bwrap", args: bwrapArgs };
   }
+  // In the pre-mapped outer userns, disable nested user namespaces by zeroing
+  // the per-userns sysctl before exec'ing bwrap (bwrap's --disable-userns is
+  // only accepted together with --unshare-user, which the outer path skips).
+  const inner = config.security.disableUserns
+    ? ["/bin/sh", "-c", DISABLE_USERNS_SH, "sh", "bwrap", ...bwrapArgs]
+    : ["bwrap", ...bwrapArgs];
   return {
     bin: findUnshare(),
-    args: [...userMapUnshareArgs(user), "--", "bwrap", ...bwrapArgs],
+    args: [...userMapUnshareArgs(user), "--", ...inner],
   };
 }
 
@@ -2507,7 +2523,11 @@ async function prepareManagedNetwork(
   const agentCommand = [process.execPath, "run", agentScript, "--config", paths.netnsJson];
   const managedUser = resolveBoxUser(config);
   const managedOuter = Boolean(managedUser.subuid && (managedUser.enabled || packageInstallEnabled(config)));
-  const bwrapSpec = managedOuter ? { bin: "bwrap", args: bwrapArgs } : bwrapCommand(config, bwrapArgs);
+  const bwrapSpec = managedOuter
+    ? config.security.disableUserns
+      ? { bin: "/bin/sh", args: ["-c", DISABLE_USERNS_SH, "sh", "bwrap", ...bwrapArgs] }
+      : { bin: "bwrap", args: bwrapArgs }
+    : bwrapCommand(config, bwrapArgs);
   const agentConfig = {
     bwrapBin: bwrapSpec.bin,
     bwrapArgs: bwrapSpec.args,
