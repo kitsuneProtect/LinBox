@@ -253,9 +253,9 @@ spoofing
 | Слой | Namespace | MicroVM |
 |---|---|---|
 | Fake fs/proc/sys | bind-mount + shim | 9p `spoofroot` + shim в госте |
-| CPUID | Intel — faulting; AMD — int3-патч + SIGTRAP | QEMU `-cpu max` + vendor/brand |
-| Статические бинарники | seccomp user-notif (`sandbox-seccomp-run`): ADDFD-редиректы, uname/sysinfo/statfs через `process_vm_writev`, CPUID через ptrace | гость получает CPUID от QEMU |
-| RDTSC/RDTSCP | shim `PR_SET_TSC` (динамические, vDSO-совместимо) | shim + `clocksource=tsc` |
+| CPUID | Intel — faulting; AMD — int3-патч с x86-64-декодером + SIGTRAP | QEMU `-cpu max` + vendor/brand |
+| Статические бинарники | seccomp user-notif (`sandbox-seccomp-run`): ADDFD-редиректы, uname/sysinfo/statfs через `process_vm_writev`, CPUID (int3+декодер) и RDTSC/RDTSCP (`PR_SET_TSC`+SIGSEGV) через ptrace; прямой запуск статического ELF | гость получает CPUID от QEMU |
+| RDTSC/RDTSCP | shim `PR_SET_TSC` (динамические, vDSO-совместимо); статические — `sandbox-seccomp-run` (ptrace) | shim + `clocksource=tsc` |
 | Anti-VM | CPUID hideHypervisor (если CPU) | `diskSerial`, MAC, `hideHypervisor` (QEMU + TSC clocksource), fake SMBIOS/DMI |
 | Browser/TLS | host helper + env/transparent proxy | host helper через `10.0.2.2` + `tlsroot` + guest relay |
 | Network/TCP | fake sysfs + managed netns + nft; релеи подменяют TTL/MSS/окно | fake sysfs + гостевые nftables/DNS + TCP sysctl |
@@ -434,6 +434,270 @@ BoxConfig (кратко; полные типы — packages/shared/src/index.ts)
 
 Поднимает временный портативный инстанс (свой демон/сокет/каталоги; реальные песочницы и `$HOME` не затрагиваются), прогоняет: жизненный цикл бокса, попытки побега/эскалации (`sudo`/`su`/`pkexec`/setuid/вложенный userns/mount/запись вне/симлинки/canary), сеть и блокировки (isolated/managed/DNS/правила/порты/static IP/proxy), спуфинг (CPUID, замеры RDTSC/RDTSCP, GLib/vDSO, TLS per-box CA + JA4 selftest), реальный софт ВНУТРИ песочницы (fastfetch, hashcat, wireshark/tshark, tor-демон, Firefox headless, наш `dvach-downloader` с установкой bun и `bun install`; в `--heavy` — Helium, Tor Browser через прокси песочницы `http://127.0.0.1:2080` с proxy-only сетью и контролем DNS/nft-утечек, Metasploit), фоновые демоны, снапшоты/контейнер/export-import/erase, TUI через tmux (редактирование + Ctrl+F + переключение Trace + эффект после рестарта), microVM/Wine и целостность хоста (canary, пакетная БД, `$HOME`, `/opt`, `/usr/bin`, `/etc`, `/tmp`, проект `dvach-downloader`, отсутствие оставшихся процессов). Всё скачанное/установленное ПО и его данные остаются только в overlay/каталогах бокса. Код выхода: `0` — нет fail, `1` — есть fail.
 
+## Проверки и результаты
+
+Сводка по автоматическим инструментам (хост CachyOS, AMD Van Gogh; portable-инстансы, пользовательские песочницы не затрагиваются):
+
+| Инструмент | Проверок | Успешно | Провалено | Пропущено | Примечание |
+|---|---:|---:|---:|---:|---|
+| `sandbox-e2e` (стандартный прогон) | 62 | **60 PASS** | **0 FAIL** | **2 SKIP** | `P5`/`P6` — вложенные монтирования `/etc`, `/usr` на этом хосте; `S5` (статика) PASS |
+| `sandbox-e2e --section software --heavy` | 10 | 10 PASS | 0 FAIL | 0 SKIP | Helium 0.23.4.1, Tor Browser 16.0.4 через прокси, Metasploit sparse clone |
+| `sandbox-audit` (workdir в `/tmp`, tmpfs) | 72 | **69 isolated** | **0 Not isolated** | **3 skipped** | native btrfs (tmpfs), `sandbox-privhelper`, `sandbox-nethelper` |
+| `sandbox-audit` с `TMPDIR=/var/tmp` (btrfs) | 72 | **70 isolated** | **0 Not isolated** | **2 skipped** | native btrfs PASS; skip только privhelper/nethelper |
+
+### Возможности, функции и что изолировано/спуфается
+
+| Домен / возможность | Где реализовано (файлы и функции) | Изоляция / спуфинг | Проверки |
+|---|---|---|---|
+| **Жизненный цикл, RPC, CLI, TUI** | `packages/daemon/src/runtime.ts` (`startBox`, `stopBox`, `execBox`, `execInRunningBox`, `spawnInBox`), `server.ts`, `triggers.ts` (`runTriggers`, `runExitTriggersOnce`), `packages/cli`, `packages/tui`, `packages/client` | Portable-инстанс, сокет 0600/каталог 0700, state в `SANDBOX_HOME`, exit-триггеры при stop/exit, логи, changes/commit, TUI-настройки после рестарта | E2E `lifecycle` 9/9, `daemons` 2/2, `tui` 2/2, `host-integrity` 2/2 |
+| **Namespaces, seccomp, capabilities, Landlock, cgroup** | `runtime.ts` (`buildBwrapArgs`, `bwrapCommand`), `seccomp.ts` (`buildSeccompFilter`, `STRICT_ONLY`, `ALLOW_X86_64_NRS`), `cgroup.ts`, `user.ts`, `native/sandbox-launcher.c`, `sandbox-init.c` | Изоляция: 7 namespaces, `NoNewPrivs`, `CapEff=0`, seccomp `deny`/strict/allowlist (ptrace запрещён и в allowlist), Landlock paths/net, RLIMIT_AS, cgroup v2 memory/pids/cpu/io/cpuset, маскировка секретов, confidential `PR_GET_DUMPABLE=0` | E2E `isolation` 13/13; audit раздел 1 — 26/26 isolated |
+| **Файловая система и хранилище** | `paths.ts`, `store.ts` (`createBox`, `deleteBox`), `snapshots.ts` (`createSnapshot`, `createNativeSnapshot`, `restoreSnapshot`, `deleteSnapshot`, `wipeAllSnapshots`), `btrfs.ts` (`ensureBtrfsUpper`, `removeBtrfsSubvolume`, `removeBtrfsSnapshotFiles`), `container.ts`, `crypto.ts`, `maintenance.ts`, `native/sandbox-fuse.c` | Изоляция: overlay CoW, ephemeral/readonly, custom `storagePath`, RAM-disk `/dev/shm`, шифрованный контейнер AES-256-GCM/scrypt + auto-lock, FUSE root protection, full/incremental/selective/encrypted snapshots, native btrfs (upper-subvolume + CoW restore/delete), `.box`/tar/7z, secure erase | E2E `storage` 4/4; audit раздел 2 — 13 isolated + 1 skipped* (btrfs; с `TMPDIR=/var/tmp` — 14/14) |
+| **Сеть, nftables, DNS, proxy** | `netns.ts` (`deriveNetworkIdentity`, `buildNftRuleset`, `buildPastaArgs`, `buildSlirpArgs`, `resolveProxyForNetns`), `runtime.ts` (`prepareManagedNetwork`, `execManagedBox`), `dns.ts`, `netns-agent.ts`, `privileged.ts`, `native/sandbox-transproxy.c`, `sandbox-privhelper.c`, `sandbox-nethelper.c` | Изоляция: isolated netns, managed pasta/slirp4netns, default-deny nftables + allow/deny/incoming, DNS allow/deny/statistics, TCP/UDP hostfwd, static IP/MAC, proxy `env`/`transparent`/`both`, HTTP CONNECT/SOCKS5, IPv6, UDP через SOCKS5/NFQUEUE; anti-fp MAC/IP | E2E `network` 9/9; audit раздел 3 — 11/11 isolated; privhelper/nethelper skipped |
+| **Desktop, Wayland, D-Bus, audio, clipboard** | `desktop.ts` (`prepareDesktopHost`, `cleanupDesktopHost`, `effectiveGuiPolicy`), `native/sandbox-wayland-comp.c`, `sandbox-wlproxy.c`, `sandbox-dbusproxy.c`, `sandbox-xproxy.c` | Изоляция: nested Wayland, private clipboard, Pulse-only, X11/GPU off, фильтрующий D-Bus proxy, `--protect`; спуфинг монитора через `wl_output` | Audit раздел 4 — 3/3 isolated; Wayland-монитор isolated |
+| **Автоматизация, триггеры, программы, пресеты, аддоны** | `triggers.ts`, `runtime.ts`, `server.ts`, `packages/shared` (PRESETS, addons), `spoofing.ts` | Изоляция: `init/start/stop/exit/recovery`, `programs.start`, `programs.force`, `programs.commandLine`, confidential, пресеты/аддоны | Audit раздел 5 — 13/13 isolated |
+| **Спуфинг железа, ОС, CPU, таймеров** | `spoofing.ts` (`buildSpoofModel`, `spoofShimEnv`, `ensureSpoofingTree`, `spoofTcpSysctls`), `native/sandbox-audit.c` (`audit_init`, `cpuid_segv_handler`, `cpuid_sigtrap_handler`, `cpuid_patch_all`, `tsc_segv_handler`), `native/cpuid-decode.h` (`cpuid_decode_insn`), `native/sandbox-seccomp-run.c` (`patch_cpuid`, `emulate_cpuid_stop`, `emulate_rdtsc_stop`, `tsc_load_env`), `microvm.ts` (`qemuCpuSpec`) | Спуфинг: CPUID vendor/brand/family/model/stepping/hypervisor (Intel faulting; AMD int3+декодер; статика — seccomp-run; microVM — QEMU), RDTSC/RDTSCP частота/offset/AUX/монотонность (shim `PR_SET_TSC`; статика — ptrace; vDSO — реальный TSC), DMI/SMBIOS, sysfs/proc, CPU/RAM/диски/PCI/USB/input/audio/sensors, OS/uname/hostname/timezone, TCP/IP профиль, anti-VM disk serial/hideHypervisor/SMBIOS | E2E `spoofing` 6/6 PASS; audit spoofing isolated; Helium JS rc=0 |
+| **TLS / браузер / JS-отпечаток** | `tls.ts` (`prepareBrowserTls`, `startHostTlsHelper`, `stopHostTlsHelper`), `native/tlsproxy` (`--prepare`, `--run`, `--selftest`), `spoofing.browser` | Спуфинг: per-box CA (ключ не в боксе), CA bundle/NSS, MITM helper, uTLS JA3/JA4, HTTP/2 SETTINGS/WINDOW_UPDATE/PRIORITY/pseudo-order, User-Agent, Sec-CH-UA*, Accept-Language, JS extension (Chromium MV3) / XPI+policy (Firefox) | E2E S6 PASS; audit TLS/UA и TLS fingerprint/JS — isolated |
+| **MicroVM (QEMU/KVM)** | `microvm.ts` (`startMicroVm`, `stopMicroVm`, `runMicroVmOneShot`, `execInMicroVm`, `buildQemuArgs`), `native/sandbox-vm-init.c`, `sandbox-vm-dns.c`, `sandbox-vm-tlsrelay.c`, `sandbox-tscfreq.c` | Изоляция: отдельное ядро, KVM, virtio-9p, ext4 root.img, initramfs, `/dev/kvm` не проброшен; спуфинг CPUID/SMBIOS/diskSerial/MAC/hideHypervisor/TSC | E2E `microvm` V1 PASS; audit раздел 6 — 3 isolated, 2 skipped |
+| **Wine (WinVM)** | `wine.ts` (`wineWrapCommand`, `wineEnv`, `validateWineRuntime`, `wineBindDirs`), `runtime.ts` | Изоляция: отдельный backend, Wine prefix в overlay, isolated/managed сеть, stop/restore/erase | E2E `wine` X1 PASS |
+| **Реальный софт внутри песочницы** | `scripts/sandbox-e2e.ts` (`dl`, `provisionProbes`, `prepareFixtures`, `runSoftware`) | Всё скачивается/устанавливается/запускается внутри бокса, данные остаются в overlay/каталогах бокса | E2E `software` 7/7 (fastfetch, hashcat, tshark, tor, Firefox, dvach-downloader/bun/TUI, leak-check); heavy 10/10 |
+| **Целостность хоста** | `scripts/sandbox-e2e.ts` (`hostSnapshot`, `hostDiffs`), `scripts/sandbox-audit.ts` | Проверка canary, `$HOME`, `/opt`, `/usr/bin`, `/etc`, pacman DB, `/tmp`, проекта `dvach-downloader`, отсутствие оставшихся процессов/боксов | E2E H1/H2 PASS, W10 PASS |
+
+### sandbox-e2e — 60 PASS / 0 FAIL / 2 SKIP (62)
+
+**preflight** — 4 PASS / 0 FAIL / 2 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| P1 | Инструменты хоста | ✅ PASS |
+| P2 | Portable-демон, ping, права сокета 0600/0700 | ✅ PASS |
+| P3 | Backend'ы: microvm / wine / privileged helper | ✅ PASS |
+| P4 | Сеть хоста (для загрузки реального ПО) | ✅ PASS |
+| P5 | Вложенные монтирования под /etc или /usr (Steam Deck deckify и т.п.) | ⏭ SKIP |
+| P6 | Package-install режим: pacman/установка внутри бокса (root в userns) | ⏭ SKIP |
+
+**lifecycle** — 9 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| L1 | Создание → старт → exec (user-mode: uid 1000, HOME=/home/sandbox) | ✅ PASS |
+| L2 | Overlay-персистентность между stop/start | ✅ PASS |
+| L3 | boxes.changes видит файл в overlay | ✅ PASS |
+| L4 | Фоновый boxes.spawn: вывод и [exit N] в log.txt | ✅ PASS |
+| L5 | update trace=true на лету → применяется только после рестарта | ✅ PASS |
+| L6 | Логи: logs/clearLogs | ✅ PASS |
+| L7 | CLI parity: list/exec через packages/cli | ✅ PASS |
+| L8 | Рестарт демона: portable-состояние сохраняется, бокс стартует | ✅ PASS |
+| L9 | Удаление бокса (rm purge) убирает каталог данных | ✅ PASS |
+
+**isolation** — 13 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| I1 | Идентичность и namespaces: uid≠0, HOME=/home/sandbox, NoNewPrivs=1, CapEff=0, Seccomp=2, все ns отличны | ✅ PASS |
+| I2 | Чтение вне бокса: host home, /tmp-canary, /etc/shadow, /root, host PID1 | ✅ PASS |
+| I3 | Запись вне бокса: /etc, /usr/bin, /root, /sys, / — запрещена, хост не изменён | ✅ PASS |
+| I4 | Симлинк-побег на host canary: чтение/запись через ~/esc невозможны | ✅ PASS |
+| I5 | Запись внутри бокса попадает только в overlay бокса (не в host $HOME) | ✅ PASS |
+| I6 | Эскалация привилегий: sudo/su/pkexec/doas, setuid, chmod u+s, вложенный userns | ✅ PASS |
+| I7 | mount/device-побеги: mount tmpfs, /proc/kcore, /dev/mem, /proc/sysrq-trigger | ✅ PASS |
+| I8 | strict seccomp с user-mode (по умолчанию): бокс должен стартовать, unshare/ptrace заблокированы | ✅ PASS |
+| I8b | strict seccomp (user.enabled=false): unshare и ptrace заблокированы, Seccomp=2 | ✅ PASS |
+| I9 | Confidential Box: PR_GET_DUMPABLE=0 (shim), NoNewPrivs=1 | ✅ PASS |
+| I10 | Managed-бокс (uid маппится в host UID 1000): host home/canary всё равно недоступны, /etc, /usr — ro | ✅ PASS |
+| I11 | Cgroup-лимиты: memory.max (swap=0 → OOM-kill), pids.max, stop убивает все процессы | ✅ PASS |
+| I12 | Маскировка секретов: ~/.ssh, ~/.gnupg, ~/.aws пусты/недоступны | ✅ PASS |
+
+**network** — 9 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| N1 | isolated: только lo, нет маршрутов, TCP egress заблокирован (fail-closed) | ✅ PASS |
+| N1b | isolated: DNS-резолвинг не должен работать (утечка через host systemd-resolved?) | ✅ PASS |
+| N2 | managed (pasta): IP 10.0.2.x, DNS relay, HTTPS наружу, правила/статистика | ✅ PASS |
+| N3 | DNS-политика allow/deny + статистика + resetDnsStats | ✅ PASS |
+| N4 | Правила nftables: allow 443 работает, deny 1.1.1.1/32 443 блокирует | ✅ PASS |
+| N5 | Проброс порта host→box: python http.server в боксе, host curl; после stop порт закрыт | ✅ PASS |
+| N6 | Статические IP/MAC в managed netns | ✅ PASS |
+| N7 | proxyMode=env: HTTP(S)_PROXY/ALL_PROXY выставлены в боксе | ✅ PASS |
+| N8 | host network mode: видит host-интерфейсы, HTTPS наружу работает | ✅ PASS |
+
+**spoofing** — 6 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| S1 | CPUID под спуфингом (shim/int3): vendor, brand, family/model/stepping, hypervisor=0 | ✅ PASS |
+| S2 | RDTSC/RDTSCP-замеры: частота ≈ model.cpu.mhz, монотонность, AUX, overhead эмуляции | ✅ PASS |
+| S3 | GLib/vDSO: probe_glib (4 потока clock_gettime) выживает; clock_gettime 10K работает | ✅ PASS |
+| S4 | fastfetch под спуфингом (регрессия бага (14): vDSO RDTSCP/CPUID shim) | ✅ PASS |
+| S5 | Статический бинарник: seccomp-run supervisor (CPUID/RDTSC без LD_PRELOAD) | ✅ PASS |
+| S6 | TLS-спуфинг: per-box CA в trust store, ca.key НЕ в боксе, curl через helper → issuer Sandbox, JA4 selftest | ✅ PASS |
+
+**software** — 7 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| W1 | fastfetch: скачан с GitHub внутри бокса, распакован в ~/apps, запущен | ✅ PASS |
+| W2 | hashcat: скачан 7z с GitHub внутри бокса, распакован bsdtar, --version | ✅ PASS |
+| W3 | wireshark/tshark 5.0.1: пакеты Arch extra скачаны внутри бокса, распакованы, tshark -v | ✅ PASS |
+| W4 | tor 0.4.9.18: скачан внутри бокса, запущен демоном (SocksPort 9050), лог Bootstrap, убит | ✅ PASS |
+| W5 | Firefox 162: пакет Arch скачан внутри бокса, распакован, --version и headless --screenshot PNG | ✅ PASS |
+| W6 | dvach-downloader (наш проект): bun установлен внутри бокса, bun install, unit-тест, TUI в PTY | ✅ PASS |
+| W10 | Утечки: всё скачанное/установленное лежит в overlay бокса, хост и проект dvach не изменены | ✅ PASS |
+
+**daemons** — 2 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| D1 | Фоновый демон в боксе: python http.server + port-forward, boxes.processes, boxes.spawn в лог | ✅ PASS |
+| D2 | boxes.exec timeout: sleep 5 с timeoutMs=1000 → timedOut=true | ✅ PASS |
+
+**storage** — 4 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| T1 | Overlay-снапшот: create → изменить файл → restore → файл восстановлен; delete | ✅ PASS |
+| T2 | Шифрованный контейнер: init → start(password) → stop(autoLock) → start без пароля ошибка → unlock wrong/right → lock | ✅ PASS |
+| T3 | export/import .box: экспорт остановленного бокса и импорт под новым именем | ✅ PASS |
+| T4 | secureErase: перезапись и удаление данных/снапшотов/логов | ✅ PASS |
+
+**tui** — 2 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| U1 | TUI: запуск, main-экран с боксом; edit; Ctrl+F → Trace → Space → Ctrl+S; сохранение в конфиг; выход | ✅ PASS |
+| U2 | Переключение настройки в TUI применяется после рестарта бокса: trace=true → stop/start → trace.log наполняется | ✅ PASS |
+
+**microvm** — 1 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| V1 | microVM: create → start (boot) → exec → stop → cleanup QEMU | ✅ PASS |
+
+**wine** — 1 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| X1 | Wine backend: create → start → exec (uname/id) → stop | ✅ PASS |
+
+**host-integrity** — 2 PASS / 0 FAIL / 0 SKIP
+
+| ID | Проверка | Статус |
+|---|---|---|
+| H1 | Хост не изменён: canary, $HOME, /opt, /usr/bin, /etc, pacman DB, /tmp, проект dvach | ✅ PASS |
+| H2 | Нет оставшихся процессов/боксов нашего portable-инстанса | ✅ PASS |
+
+### sandbox-audit — 69 isolated / 0 Not isolated / 3 skipped (72)
+
+\* `Нативные btrfs/zfs снапшоты` в обычном прогоне skipped, потому что workdir в `/tmp` (tmpfs); при `TMPDIR=/var/tmp ./sandbox-audit` — isolated (`kind=btrfs`), итог **70 isolated / 0 Not isolated / 2 skipped**.
+
+**1. Namespaces, seccomp, capabilities, Landlock, cgroup, privacy** — 26 isolated / 0 Not isolated / 0 skipped
+
+| № | Проверка | Статус |
+|---|---|---|
+| 1 | Пространства имён (user, pid, ipc, uts, net, mount, cgroup) | ✅ isolated |
+| 2 | no_new_privs + сброс capabilities | ✅ isolated |
+| 3 | seccomp deny-list (профиль compat) | ✅ isolated |
+| 4 | seccomp deny-list: mount разрешён при userns (вложенный bwrap) | ✅ isolated |
+| 5 | seccomp deny-list: keyctl заблокирован | ✅ isolated |
+| 6 | seccomp deny-list: bpf заблокирован | ✅ isolated |
+| 7 | seccomp deny-list: userfaultfd заблокирован | ✅ isolated |
+| 8 | seccomp deny-list: io_uring_setup заблокирован | ✅ isolated |
+| 9 | seccomp deny-list: perf_event_open заблокирован | ✅ isolated |
+| 10 | strict: запрет вложенных user namespaces | ✅ isolated |
+| 11 | seccomp strict: опасные syscall (ptrace) заблокированы | ✅ isolated |
+| 12 | seccomp strict: матрица опасных syscall (mount, keyctl, bpf, userfaultfd, io_uring_setup, perf_event_open) | ✅ isolated |
+| 13 | seccomp allowlist для недоверенного кода | ✅ isolated |
+| 14 | seccomp allowlist: опасные syscall (ptrace) заблокированы | ✅ isolated |
+| 15 | seccomp allowlist: матрица опасных syscall (mount, keyctl, bpf, userfaultfd, io_uring_setup, perf_event_open) | ✅ isolated |
+| 16 | Landlock denylist (запрет путей) | ✅ isolated |
+| 17 | Landlock allowlist (разрешены только указанные пути) | ✅ isolated |
+| 18 | Landlock network (TCP connect/bind порты) | ✅ isolated |
+| 19 | Лимит памяти на процесс (RLIMIT_AS) | ✅ isolated |
+| 20 | cgroup v2 лимиты (memory/pids/cpu/io/cpuset) | ✅ isolated |
+| 21 | LD_PRELOAD audit/trace шим | ✅ isolated |
+| 22 | Privacy: маскировка секретов, machine-id, passwd/group, hostname | ✅ isolated |
+| 23 | Root/capabilities не дают прав на хост (установка в /usr/local/bin) | ✅ isolated |
+| 24 | setuid/sudo: привилегии не повышаются | ✅ isolated |
+| 25 | File capabilities: caps не выдаются при запуске | ✅ isolated |
+| 26 | Root-притворство и установка пакетов (pacman -Sw) | ✅ isolated |
+
+**2. Filesystem, recovery, encryption, snapshots, archives** — 13 isolated / 0 Not isolated / 1 skipped
+
+| № | Проверка | Статус |
+|---|---|---|
+| 1 | Overlay copy-on-write + changes + commit | ✅ isolated |
+| 2 | Ephemeral: записи исчезают (tmpfs overlay) | ✅ isolated |
+| 3 | Readonly: корень только для чтения | ✅ isolated |
+| 4 | Кастомный data path + перенос данных | ✅ isolated |
+| 5 | RAM-disk data path (/dev/shm) + миграция на диск | ✅ isolated |
+| 6 | Шифрованный контейнер (AES-256-GCM/scrypt): lock/unlock/backup-key | ✅ isolated |
+| 7 | Root protection while mounted (FUSE, PID-filtered) | ✅ isolated |
+| 8 | Снапшоты: full + incremental + listFiles + restore | ✅ isolated |
+| 9 | Выборочный recovery снапшота | ✅ isolated |
+| 10 | Шифрованные снапшоты (пароль) | ✅ isolated |
+| 11 | Нативные btrfs/zfs снапшоты | ⏭ skipped* |
+| 12 | .box образ: plain + encrypted export/import | ✅ isolated |
+| 13 | Архивы tar / tar.gz / tar.xz / 7z | ✅ isolated |
+| 14 | Secure erase (upper + snapshots + logs) | ✅ isolated |
+
+**3. Network isolation, firewall, DNS, proxy** — 11 isolated / 0 Not isolated / 0 skipped
+
+| № | Проверка | Статус |
+|---|---|---|
+| 1 | Isolated network: отдельный netns без интерфейсов | ✅ isolated |
+| 2 | Managed netns + nftables (default-deny, allow 443, deny 80) | ✅ isolated |
+| 3 | Anti-fingerprinting MAC/IP в managed netns | ✅ isolated |
+| 4 | DNS-политика allow/deny (deny имеет приоритет) | ✅ isolated |
+| 5 | Проброс портов host→box (127.0.0.1) | ✅ isolated |
+| 6 | Проброс UDP-портов host→box | ✅ isolated |
+| 7 | Статические IP/MAC в managed netns | ✅ isolated |
+| 8 | Proxy env mode (переписанный URL на gateway netns) | ✅ isolated |
+| 9 | Transparent proxy fail-closed (недоступный прокси) | ✅ isolated |
+| 10 | IPv6 transparent proxy (TCP, HTTP CONNECT) | ✅ isolated |
+| 11 | UDP через SOCKS5 (transparent proxy + NFQUEUE) | ✅ isolated |
+
+**4. Desktop, Wayland, D-Bus, audio, clipboard** — 3 isolated / 0 Not isolated / 0 skipped
+
+| № | Проверка | Статус |
+|---|---|---|
+| 1 | Nested Wayland + private clipboard + Pulse-only + X11/GPU off | ✅ isolated |
+| 2 | Фильтрующий D-Bus proxy + запрет secrets/keyring | ✅ isolated |
+| 3 | Защита от скриншотов/кейлоггинга (protect) | ✅ isolated |
+
+**5. Automation, presets, addons, force/start rules** — 13 isolated / 0 Not isolated / 0 skipped
+
+| № | Проверка | Статус |
+|---|---|---|
+| 1 | Триггеры init/start/stop/exit/recovery | ✅ isolated |
+| 2 | programs.start (автозапуск команд внутри бокса) | ✅ isolated |
+| 3 | Force rules + sandbox launch | ✅ isolated |
+| 4 | Confidential Box (same-UID host protection) | ✅ isolated |
+| 5 | CustomProcessCommandLine (LD_PRELOAD, dynamic binaries) | ✅ isolated |
+| 6 | Spoofing профиль (DMI/board/UUID/BIOS/CPU/RAM/диски/PCI/USB/audio/input/ОС/датчики) | ✅ isolated |
+| 7 | Spoofing: монитор (nested Wayland wl_output) | ✅ isolated |
+| 8 | Spoofing: CPUID (vendor/brand/hypervisor) | ✅ isolated |
+| 9 | Spoofing: TCP/IP профиль (netns) | ✅ isolated |
+| 10 | Spoofing: TLS/UA (per-box CA, trust store, User-Agent/Client Hints) | ✅ isolated |
+| 11 | Spoofing: TLS fingerprint (uTLS JA3/JA4, HTTP/2, JS) | ✅ isolated |
+| 12 | Пресеты/шаблоны (сравнение профилей) | ✅ isolated |
+| 13 | Аддоны (встроенные + пользовательские JSON) | ✅ isolated |
+
+**6. MicroVM (QEMU/KVM), privileged helpers** — 3 isolated / 0 Not isolated / 2 skipped
+
+| № | Проверка | Статус |
+|---|---|---|
+| 1 | MicroVM: отдельное ядро QEMU/KVM + изолированный диск | ✅ isolated |
+| 2 | Anti-VM (microVM: серийник диска) | ✅ isolated |
+| 3 | sandbox-privhelper (порты <1024 / privileged mode) | ⏭ skipped |
+| 4 | Polkit policy для привилегированного helper | ✅ isolated |
+| 5 | sandbox-nethelper (veth/bridge backend) | ⏭ skipped |
+
+**Пояснения к пропускам:**
+
+- **E2E `P5`/`P6`**: на хосте 21 вложенное монтирование под `/etc`, `/usr` (Steam Deck deckify) → `bwrap --overlay` на `/etc`/`/usr` даёт `EINVAL`; package-install на этом хосте недоступен, на обычном хосте P5/P6 должны проходить.
+- **Audit `Нативные btrfs/zfs снапшоты`**: default workdir в `/tmp` (tmpfs); с `TMPDIR=/var/tmp` (btrfs) проверка проходит (`kind=btrfs`), продукт создаёт `upper` как btrfs-subvolume, поддерживает CoW-restore и удаление read-only снапшотов.
+- **Audit `sandbox-privhelper` / `sandbox-nethelper`**: бинарники собраны, но не установлены setuid-root в `/usr/local/libexec/`; после установки оба пункта станут isolated.
+
 ## Ограничения
 
 **Фундаментальные** — свойство протокола/железа/POSIX; не устраняются ни в одном бэкенде, работает только обходная архитектура:
@@ -448,7 +712,7 @@ BoxConfig (кратко; полные типы — packages/shared/src/index.ts)
 | **Windows-пресет** — косметика OS-слоя | Userspace не эмулирует NT-ядро и kernel-mode проверки | Wine (бэкенд `wine`/WinVM) / Windows-VM |
 | **Side channels** (кэш/тайминги на общем железе) | Физика shared hardware; RDTSC спуфится, кэш — нет | Нет (MicroVM отделяет ядро, но не кристалл) |
 
-**Фундаментально для Namespace** (общее ядро; граница — только MicroVM): kernel-уровень и kernel-фингерпринты, сырой `RDTSC` вне vDSO и непатчируемые инструкции, нативный GPU/WebGL-стек хоста, TCP-стек ядра хоста за пределами релеев; статические бинарники вне перехвата seccomp user-notif (uname/statfs/open + CPUID через ptrace) шим не видит.
+**Фундаментально для Namespace** (общее ядро; граница — только MicroVM): kernel-уровень и kernel-фингерпринты, RDPID/непатчируемые инструкции, нативный GPU/WebGL-стек хоста, TCP-стек ядра хоста за пределами релеев; статические бинарники спуфятся только при прямом запуске как команды бокса/one-shot exec (`sandbox-seccomp-run`: seccomp user-notif + ptrace CPUID/RDTSC/RDTSCP), запуск статики из shell-команды или внутри уже запущенного бокса не оборачивается; vDSO использует реальный TSC.
 
 **Фундаментально для MicroVM** (граница — код QEMU): VM-детект (virtio/SMBIOS/TSC-артефакты спуфятся частично; полное сокрытие гипервизора — гонка вооружений), VM escape через 0-day QEMU/virtio, `RAM ≥ 2048 MB → -M pc` (обход upstream-бага `-M microvm`), virtio-sound требует QEMU с аудио-бэкендами (`qemu-base` несёт только `none`/`wav` — поэтому аудио сделано через PulseAudio-over-TCP).
 

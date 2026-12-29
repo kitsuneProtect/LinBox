@@ -68,6 +68,30 @@ function runOne(
   });
 }
 
+const exitTriggerRuns = new Map<string, Promise<TriggerRunResult[]>>();
+
+/**
+ * Fire the `exit` trigger at most once per box run. Natural exit handlers and
+ * stopBox() can race; both call this helper and await the same promise so the
+ * trigger runs exactly once and `stop` always sees it completed first.
+ */
+export function runExitTriggersOnce(
+  name: string,
+  config?: BoxConfig,
+  runId?: number | string,
+): Promise<TriggerRunResult[]> {
+  const key = `${name}:${runId ?? "current"}`;
+  const existing = exitTriggerRuns.get(key);
+  if (existing) return existing;
+  const run = runTriggers(name, "exit", config).catch(() => [] as TriggerRunResult[]);
+  exitTriggerRuns.set(key, run);
+  if (exitTriggerRuns.size > 512) {
+    const oldest = exitTriggerRuns.keys().next().value;
+    if (oldest !== undefined) exitTriggerRuns.delete(oldest);
+  }
+  return run;
+}
+
 /**
  * Run configured host-side trigger commands for a box event.
  * Errors/timeouts are logged into the box log and never fail the caller.

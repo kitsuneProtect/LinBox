@@ -803,7 +803,7 @@ function evaluateSpoofFs(model: any, out: string, networkMode = "isolated", host
     contains("sensors.battery", batt, "BAT0");
     expect("sensors.battery_model", spoofMarker(out, "SP_BATT_MODEL"), s.batteryModel);
     expect("sensors.battery_serial", spoofMarker(out, "SP_BATT_SERIAL"), s.batterySerial);
-    expect("sensors.battery_capacity", spoofMarker(out, "SP_BATT_CAP"), "78");
+    expect("sensors.battery_capacity", spoofMarker(out, "SP_BATT_CAP"), String(s.batteryPercent));
     expect("sensors.battery_status", spoofMarker(out, "SP_BATT_STATUS"), s.batteryStatus);
   } else if (batt.includes("BAT0")) {
     failures.push(`sensors.battery should be absent: ${batt}`);
@@ -846,9 +846,9 @@ function spoofCpuidProbeCommand(): string {
 #include <stdio.h>
 #include <string.h>
 static void cp(unsigned l,unsigned *a,unsigned *b,unsigned *c,unsigned *d){__asm__ __volatile__("cpuid":"=a"(*a),"=b"(*b),"=c"(*c),"=d"(*d):"a"(l),"c"(0));}
-int main(){unsigned a,b,c,d;cp(0,&a,&b,&c,&d);char v[13]={0};memcpy(v,&b,4);memcpy(v+4,&d,4);memcpy(v+8,&c,4);printf("VENDOR=%s\n",v);cp(1,&a,&b,&c,&d);printf("HV=%d\n",(c>>31)&1);char br[49]={0};for(unsigned l=0x80000002;l<=0x80000004;l++){cp(l,&a,&b,&c,&d);memcpy(br+(l-0x80000002)*16,&a,4);memcpy(br+(l-0x80000002)*16+4,&b,4);memcpy(br+(l-0x80000002)*16+8,&c,4);memcpy(br+(l-0x80000002)*16+12,&d,4);}printf("BRAND=%s\n",br);return 0;}
+int main(){unsigned a,b,c,d;cp(0,&a,&b,&c,&d);char v[13]={0};memcpy(v,&b,4);memcpy(v+4,&d,4);memcpy(v+8,&c,4);printf("VENDOR=%s\\n",v);cp(1,&a,&b,&c,&d);printf("HV=%d\\n",(c>>31)&1);char br[49]={0};for(unsigned l=0x80000002;l<=0x80000004;l++){cp(l,&a,&b,&c,&d);memcpy(br+(l-0x80000002)*16,&a,4);memcpy(br+(l-0x80000002)*16+4,&b,4);memcpy(br+(l-0x80000002)*16+8,&c,4);memcpy(br+(l-0x80000002)*16+12,&d,4);}printf("BRAND=%s\\n",br);return 0;}
 EOF
-if command -v gcc >/dev/null 2>&1; then gcc -O0 /tmp/.sp_cpuid.c -o /tmp/.sp_cpuid 2>/dev/null && /tmp/.sp_cpuid; else echo NO_GCC; fi`;
+if command -v gcc >/dev/null 2>&1; then gcc -O0 /tmp/.sp_cpuid.c -o /tmp/.sp_cpuid 2>&1 && /tmp/.sp_cpuid; else echo NO_GCC; fi`;
 }
 
 function hostCpuIsIntel(): boolean {
@@ -898,6 +898,28 @@ if command -v gcc >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && pk
 else
   echo NO_WAYLAND_CLIENT
 fi`;
+}
+
+async function execWaylandSpoofProbe(
+  name: string,
+  timeoutMs = 30000,
+): Promise<{ r: any; out: string; code: number | null }> {
+  let last: { r: any; out: string; code: number | null } = { r: null, out: "", code: null };
+  for (let attempt = 0; attempt < 12; attempt++) {
+    last = await execBox(name, spoofWaylandProbeCommand(), timeoutMs);
+    const out = last.out;
+    if (
+      !out.includes("NODISPLAY") &&
+      /^GEOM=.+/m.test(out) &&
+      /^MODE=\d+\|\d+\|\d+/m.test(out) &&
+      /^SCALE=\d+/m.test(out) &&
+      /^DESC=.+/m.test(out)
+    ) {
+      break;
+    }
+    await sleep(250);
+  }
+  return last;
 }
 
 function evaluateWaylandSpoof(model: any, out: string): { ok: boolean; failures: string[]; summary: string } {
@@ -1837,7 +1859,7 @@ echo AUDIT_OK`,
           skip("Spoofing: монитор (nested Wayland wl_output)", "wayland-client", "нет gcc/pkg-config/wayland-client для пробы wl_output");
         } else {
           const sp = await rpc<any>("boxes.spoofing", { name: cloneName });
-          const wl = await tExec(spoofWaylandProbeCommand(), 30000);
+          const wl = await execWaylandSpoofProbe(cloneName, 30000);
           const evWl = evaluateWaylandSpoof(sp.model, wl.out);
           check(
             "Spoofing: монитор (nested Wayland wl_output)",
@@ -4242,7 +4264,7 @@ PY`;
         }
       } else {
         const sp = await rpc<any>("boxes.spoofing", { name: "audit_spoof_wl" });
-        const wl = await execBox("audit_spoof_wl", spoofWaylandProbeCommand(), 30000);
+        const wl = await execWaylandSpoofProbe("audit_spoof_wl", 30000);
         await stopBox("audit_spoof_wl");
         const evWl = evaluateWaylandSpoof(sp.model, wl.out);
         check(
@@ -4258,10 +4280,8 @@ PY`;
     }
   }
 
-  // --- Spoofing: CPUID (shim CPUID faulting; Intel only) ---
-  if (!hostCpuIsIntel()) {
-    skip("Spoofing: CPUID (vendor/brand/hypervisor)", "ARCH_SET_CPUID", "CPUID faulting недоступен на CPU хоста (AMD); подмена CPUID в namespace отложена в PLAN (только microVM/эмуляция)");
-  } else if (!Bun.which("gcc")) {
+  // --- Spoofing: CPUID (shim CPUID faulting on Intel / int3 fallback on AMD) ---
+  if (!Bun.which("gcc")) {
     skip("Spoofing: CPUID (vendor/brand/hypervisor)", "gcc", "gcc не найден для сборки CPUID-пробы");
   } else {
     try {
@@ -4273,9 +4293,9 @@ PY`;
       check(
         "Spoofing: CPUID (vendor/brand/hypervisor)",
         vendor === sp.model.cpu.vendor && brand.trim() === sp.model.cpu.brand.trim() && hv === "0",
-        "LD_PRELOAD shim: ARCH_SET_CPUID=0 + SIGSEGV-эмуляция cpuid (динамические бинарники)",
-        `CPUID: vendor=${vendor}, brand=${brand.trim()}, hypervisor=${hv}`,
-        `CPUID не подменён: vendor=${vendor} brand=${brand} hv=${hv}`,
+        "LD_PRELOAD shim: ARCH_SET_CPUID=0 + SIGSEGV (Intel) или int3-fallback + SIGTRAP (AMD), динамические бинарники",
+        `CPUID: vendor=${vendor}, brand=${brand.trim()}, hypervisor=${hv} (${hostCpuIsIntel() ? "faulting" : "int3-fallback"})`,
+        `CPUID не подменён: vendor=${vendor} brand=${brand} hv=${hv} rc=${r.code} out=${clean(r.out).slice(0, 160)}`,
       );
     } catch (e) {
       bad("Spoofing: CPUID (vendor/brand/hypervisor)", "box audit_spoof", `ошибка: ${clean(e)}`);

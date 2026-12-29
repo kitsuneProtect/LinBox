@@ -11,8 +11,10 @@
  *     target's buffer with process_vm_writev, syscall never executed there);
  *   - CPUID instructions are int3-patched in the target's executable mappings
  *     and emulated via ptrace with the same spoof table as the shim
- *     (SANDBOX_SPOOF_CPUID_* env). Tracees are followed across fork/vfork/
- *     clone/exec so descendants keep working (and are killed if we die).
+ *     (SANDBOX_SPOOF_CPUID_* env); RDTSC/RDTSCP are trapped with
+ *     PR_SET_TSC=PR_TSC_SIGSEGV and emulated on SIGSEGV (SANDBOX_SPOOF_TSC_*).
+ *     Tracees are followed across fork/vfork/clone/exec so descendants keep
+ *     working (and are killed if we die).
  * The seccomp filter's default verdict is ALLOW — everything else runs
  * unmodified. SANDBOX_SECCOMP_NOTIF=0 disables the whole wrapper.
  */
@@ -45,10 +47,18 @@
 #include <sys/user.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#include "cpuid-decode.h"
 
 #ifndef SECCOMP_USER_NOTIF_FLAG_CONTINUE
 #define SECCOMP_USER_NOTIF_FLAG_CONTINUE (1UL << 0)
+#endif
+#ifndef PR_SET_TSC
+#define PR_SET_TSC 26
+#endif
+#ifndef PR_TSC_SIGSEGV
+#define PR_TSC_SIGSEGV 2
 #endif
 #ifndef SECCOMP_IOCTL_NOTIF_ADDFD
 #define SECCOMP_IOCTL_NOTIF_ADDFD _IOW('!', 3, struct seccomp_notif_addfd)
@@ -235,7 +245,122 @@ static int cpuid_emulate_regs(unsigned leaf, unsigned sub, unsigned *a, unsigned
 /* Patch every "0F A2" (CPUID) in the tracee's private file-backed executable
  * mappings with "CC 90" (int3 + nop). Writes go through /proc/pid/mem and are
  * COW copies — files on disk are untouched. */
+/* ------------------------------------------------------------------ */
+/* RDTSC/RDTSCP emulation (PR_SET_TSC + SIGSEGV via ptrace)            */
+/* ------------------------------------------------------------------ */
+
+static int g_tsc_active = 0;
+static unsigned long long g_tsc_freq_mhz = 0, g_tsc_offset = 0, g_tsc_aux = 0;
+static unsigned long long g_tsc_start_ns = 0, g_tsc_fake_base = 0;
+
+static unsigned long long tsc_raw(void) {
+  unsigned lo = 0, hi = 0;
+  __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+  return ((unsigned long long)hi << 32) | lo;
+}
+
+static unsigned long long tsc_now_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
+}
+
+static void tsc_load_env(void) {
+  if (!env_on("SANDBOX_SPOOF_TSC")) return;
+  const char *mhz = env_val("SANDBOX_SPOOF_TSC_MHZ");
+  const char *off = env_val("SANDBOX_SPOOF_TSC_OFFSET");
+  const char *aux = env_val("SANDBOX_SPOOF_TSC_AUX");
+  if (mhz) g_tsc_freq_mhz = strtoull(mhz, NULL, 10);
+  if (off) g_tsc_offset = strtoull(off, NULL, 0);
+  if (aux) g_tsc_aux = strtoull(aux, NULL, 10);
+  g_tsc_start_ns = tsc_now_ns();
+  g_tsc_fake_base = tsc_raw() + g_tsc_offset;
+  g_tsc_active = 1;
+}
+
+static unsigned long long tsc_fake_value(void) {
+  if (g_tsc_freq_mhz > 0 && g_tsc_start_ns > 0) {
+    unsigned long long now = tsc_now_ns();
+    if (now >= g_tsc_start_ns) {
+      unsigned long long elapsed = now - g_tsc_start_ns;
+      return g_tsc_fake_base + (unsigned long long)(((__uint128_t)elapsed * g_tsc_freq_mhz) / 1000ULL);
+    }
+  }
+  return tsc_raw() + g_tsc_offset;
+}
+
+static struct { pid_t pid; unsigned long s, e; } g_vdso_cache[16];
+static int g_vdso_ncache = 0;
+
+static void invalidate_vdso_cache(pid_t pid) {
+  for (int i = 0; i < g_vdso_ncache; i++) {
+    if (g_vdso_cache[i].pid == pid) {
+      g_vdso_cache[i].s = g_vdso_cache[i].e = 0;
+      break;
+    }
+  }
+}
+
+static int is_vdso_rip(pid_t pid, unsigned long rip) {
+  int slot = -1;
+  for (int i = 0; i < g_vdso_ncache; i++) {
+    if (g_vdso_cache[i].pid == pid) { slot = i; break; }
+  }
+  if (slot < 0 || g_vdso_cache[slot].s == 0) {
+    unsigned long s = 0, e = 0;
+    char path[64], line[512];
+    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    FILE *f = fopen(path, "r");
+    if (f) {
+      while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "[vdso]") && sscanf(line, "%lx-%lx", &s, &e) == 2) break;
+      }
+      fclose(f);
+    }
+    if (slot < 0) {
+      if (g_vdso_ncache < 16) slot = g_vdso_ncache++;
+      else {
+        slot = 0;
+        for (int i = 1; i < g_vdso_ncache; i++) if (g_vdso_cache[i].pid < g_vdso_cache[slot].pid) slot = i;
+      }
+      g_vdso_cache[slot].pid = pid;
+    }
+    g_vdso_cache[slot].s = s;
+    g_vdso_cache[slot].e = e;
+  }
+  return g_vdso_cache[slot].s && rip >= g_vdso_cache[slot].s && rip < g_vdso_cache[slot].e;
+}
+
+static void emulate_rdtsc_stop(pid_t pid) {
+  struct user_regs_struct regs;
+  unsigned char bytes[3] = {0, 0, 0};
+  if (ptrace(PTRACE_GETREGS, pid, 0, &regs) != 0) return;
+  struct iovec local = { .iov_base = bytes, .iov_len = sizeof(bytes) };
+  struct iovec remote = { .iov_base = (void *)regs.rip, .iov_len = sizeof(bytes) };
+  ssize_t got = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+  int len = 0, is_rdtscp = 0;
+  if (got >= 2 && bytes[0] == 0x0f && bytes[1] == 0x31) {
+    len = 2;
+  } else if (got >= 3 && bytes[0] == 0x0f && bytes[1] == 0x01 && bytes[2] == 0xf9) {
+    len = 3;
+    is_rdtscp = 1;
+  }
+  if (len == 0) {
+    ptrace(PTRACE_CONT, pid, 0, (void *)(long)SIGSEGV);
+    return;
+  }
+  int in_vdso = is_vdso_rip(pid, (unsigned long)regs.rip);
+  unsigned long long v = in_vdso ? tsc_raw() : tsc_fake_value();
+  regs.rax = (unsigned)v;
+  regs.rdx = (unsigned)(v >> 32);
+  if (is_rdtscp) regs.rcx = in_vdso ? 0u : (unsigned)g_tsc_aux;
+  regs.rip += (unsigned long long)len;
+  ptrace(PTRACE_SETREGS, pid, 0, &regs);
+  ptrace(PTRACE_CONT, pid, 0, 0);
+}
+
 static void patch_cpuid(pid_t pid) {
+  invalidate_vdso_cache(pid);
   if (!g_cpuid_active) return;
   if (env_val("SANDBOX_SPOOF_CPUID_PATCH") && strcmp(env_val("SANDBOX_SPOOF_CPUID_PATCH"), "0") == 0) return;
   char path[128];
@@ -268,12 +393,17 @@ static void patch_cpuid(pid_t pid) {
     if (got <= 0) { free(buf); continue; }
     remote.iov_len = (size_t)got; /* iov arrays must match in length */
     size_t patched = 0;
-    for (ssize_t i = 0; i + 1 < got; i++) {
-      if (buf[i] == 0x0f && buf[i + 1] == 0xa2) {
-        buf[i] = 0xcc;
-        buf[i + 1] = 0x90;
+    cpuid_init_tables();
+    for (ssize_t pos = 0; pos < got; ) {
+      int is_cpuid = 0;
+      int ilen = cpuid_decode_insn(buf + pos, (int)(got - pos), &is_cpuid);
+      if (ilen <= 0) break;
+      if (is_cpuid) {
+        buf[pos] = 0xcc;
+        buf[pos + 1] = 0x90;
         patched++;
       }
+      pos += ilen;
     }
     if (patched > 0) {
       /* Write back word-by-word via ptrace (POKE works on r-x COW mappings). */
@@ -777,6 +907,7 @@ int main(int argc, char **argv) {
   g_debug = env_val("SANDBOX_SECCOMP_DEBUG") != NULL;
   fill_redirects_from_env();
   cpuid_load_env();
+  tsc_load_env();
 
   int sock[2];
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sock) != 0) die("socketpair");
@@ -807,6 +938,9 @@ int main(int argc, char **argv) {
     /* The LD_PRELOAD shim is pointless for the static target and harmful
      * under ptrace (double CPUID patching + SIGTRAP interposition). */
     unsetenv("LD_PRELOAD");
+    if (g_tsc_active && prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0) != 0) {
+      dbg("PR_SET_TSC failed: %s", strerror(errno));
+    }
     if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(126);
     /* The supervisor writes into our memory (uname/statfs results, CPUID
      * patches) — keep the process inspectable after the credential drop. */
@@ -925,6 +1059,8 @@ int main(int argc, char **argv) {
         if (npid > 0) ptrace(PTRACE_CONT, npid, 0, 0);
       } else if (WSTOPSIG(st) == SIGTRAP) {
         emulate_cpuid_stop(t);
+      } else if (WSTOPSIG(st) == SIGSEGV) {
+        emulate_rdtsc_stop(t);
       } else {
         ptrace(PTRACE_CONT, t, 0, (void *)(long)WSTOPSIG(st));
       }
@@ -934,7 +1070,9 @@ int main(int argc, char **argv) {
 
     /* Serve seccomp notifications while the target runs. */
     struct pollfd pfd = { .fd = g_listener, .events = POLLIN };
-    int pr = poll(&pfd, 1, 15);
+    /* Do not sleep between ptrace stops: vDSO clock_gettime retries its
+     * rdtscp/seq loop if the vvar sequence changes while we are stopped. */
+    int pr = poll(&pfd, 1, 0);
     if (pr > 0 && (pfd.revents & POLLIN)) {
       struct seccomp_notif req;
       memset(&req, 0, sizeof(req));

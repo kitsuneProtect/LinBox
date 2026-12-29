@@ -1,6 +1,6 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
   applyPreset,
   createDefaultBoxConfig,
@@ -27,6 +27,7 @@ import {
 } from "@sandbox/shared";
 import { boxConfigPath, boxPaths, boxesConfigDir, boxesDataDir, resolveStoragePath } from "./paths";
 import { isProtectedMountActive } from "./protected-mount";
+import { removeBtrfsSnapshotFiles } from "./btrfs";
 import { killCgroup } from "./cgroup";
 import { repairUpperPermissions } from "./user";
 import { validateNetworkConfig } from "./netns";
@@ -428,7 +429,9 @@ export function deleteBox(name: string, purge = true): void {
   if (purge) {
     // Remove data first: if deletion fails, the config stays so the user can retry.
     repairUpperPermissions(config);
-    forceRemoveTree(boxPaths(name, config.storagePath, config.ramDisk).root);
+    const root = boxPaths(name, config.storagePath, config.ramDisk).root;
+    removeBtrfsSnapshotFiles(join(root, "snapshots"));
+    forceRemoveTree(root);
     rmSync(boxConfigPath(name), { force: true });
   } else {
     rmSync(boxConfigPath(name), { force: true });

@@ -19,6 +19,7 @@ import {
 import path from "node:path";
 import type { BoxConfig, SnapshotFileEntry, SnapshotInfo, SnapshotKind } from "@sandbox/shared";
 import { boxPaths } from "./paths";
+import { ensureBtrfsUpper, isBtrfsSubvolume, removeBtrfsSubvolume, statFsType } from "./btrfs";
 import { usesProtectedContainer } from "@sandbox/shared";
 import { readConfig, readRuntime, RpcError } from "./store";
 import { repairUpperPermissions } from "./user";
@@ -405,11 +406,6 @@ export function listSnapshots(name: string): SnapshotInfo[] {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
 }
 
-function statFsType(root: string): string {
-  const res = spawnSync("stat", ["-f", "-c", "%T", root], { encoding: "utf8" });
-  return (res.stdout || "").trim();
-}
-
 function findZfsDataset(root: string): { dataset: string; mountPoint: string } | null {
   let best: { dataset: string; mountPoint: string } | null = null;
   try {
@@ -440,8 +436,9 @@ function createNativeSnapshot(
   id: string,
 ): SnapshotMeta {
   const fsType = statFsType(p.root);
-  ensureDir(p.upper);
+  if (fsType !== "btrfs") ensureDir(p.upper);
   if (fsType === "btrfs") {
+    ensureBtrfsUpper(p.upper);
     const dest = path.join(dir, `${id}.btrfs`);
     const res = spawnSync("btrfs", ["subvolume", "snapshot", "-r", p.upper, dest], { encoding: "utf8" });
     if (res.status !== 0) {
@@ -849,20 +846,33 @@ export function restoreSnapshot(
   const mat = materializeSnapshot(name, id, opts.password);
   try {
     if (!relPaths) {
-      forceRemoveTree(p.upper);
+      const nativeBtrfs =
+        mat.meta.kind === "btrfs" &&
+        statFsType(p.root) === "btrfs" &&
+        isBtrfsSubvolume(mat.root);
+      if (isBtrfsSubvolume(p.upper)) removeBtrfsSubvolume(p.upper);
+      else forceRemoveTree(p.upper);
       forceRemoveTree(p.work);
-      ensureDir(p.upper);
       ensureDir(p.work);
-      if (mat.meta.kind === "reflink") {
-        // Reflink restore: the upper was just wiped; CoW-copy the snapshot
-        // contents back. Whiteout paths recorded in the meta are absent from
-        // the snapshot, so deletions are restored automatically.
-        reflinkCopyContents(mat.root, p.upper);
+      if (nativeBtrfs) {
+        // CoW restore: make a writable snapshot of the read-only native snapshot.
+        const res = spawnSync("btrfs", ["subvolume", "snapshot", mat.root, p.upper], { encoding: "utf8" });
+        if (res.status !== 0) {
+          throw new RpcError("RESTORE_FAILED", (res.stderr || res.stdout || "btrfs subvolume snapshot failed").trim());
+        }
       } else {
-        copyTree(mat.root, p.upper);
+        ensureDir(p.upper);
+        if (mat.meta.kind === "reflink") {
+          // Reflink restore: the upper was just wiped; CoW-copy the snapshot
+          // contents back. Whiteout paths recorded in the meta are absent from
+          // the snapshot, so deletions are restored automatically.
+          reflinkCopyContents(mat.root, p.upper);
+        } else {
+          copyTree(mat.root, p.upper);
+        }
       }
     } else {
-      ensureDir(p.upper);
+      ensureBtrfsUpper(p.upper);
       for (const rel of relPaths) {
         const src = path.join(mat.root, rel);
         const dst = path.join(p.upper, rel);
@@ -969,13 +979,10 @@ export function deleteSnapshot(name: string, id: string): { deleted: true } {
       }
     } else if (meta.kind === "btrfs") {
       const nativePath = snapshotPath(dir, meta);
-      const res = spawnSync("btrfs", ["subvolume", "delete", nativePath], { encoding: "utf8" });
-      if (res.status !== 0) {
-        try {
-          forceRemoveTree(nativePath);
-        } catch (error) {
-          throw new RpcError("DELETE_FAILED", error instanceof Error ? error.message : String(error));
-        }
+      try {
+        removeBtrfsSubvolume(nativePath);
+      } catch (error) {
+        throw new RpcError("DELETE_FAILED", error instanceof Error ? error.message : String(error));
       }
     }
   } else if (meta.kind === "reflink") {
@@ -1016,8 +1023,11 @@ export function wipeAllSnapshots(name: string, cfg: BoxConfig): number {
         if (meta.kind === "zfs" && meta.nativeDataset && meta.nativeSnapshot) {
           spawnSync("zfs", ["destroy", `${meta.nativeDataset}@${meta.nativeSnapshot}`], { encoding: "utf8" });
         } else {
-          const res = spawnSync("btrfs", ["subvolume", "delete", nativePath], { encoding: "utf8" });
-          if (res.status !== 0) forceRemoveTree(nativePath);
+          try {
+            removeBtrfsSubvolume(nativePath);
+          } catch {
+            /* ignore */
+          }
         }
       } else if (meta.kind === "reflink") {
         forceRemoveTree(snapshotPath(dir, meta));

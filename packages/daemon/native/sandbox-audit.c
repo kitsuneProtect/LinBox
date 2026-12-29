@@ -1118,29 +1118,47 @@ static void cpuid_detect_own(void) {
     }
 }
 
-/* Patch every CPUID instruction (0F A2) in this process's private executable
- * mappings with CC 90 via /proc/self/mem. Writes to private mappings trigger
- * COW: files on disk are never touched. Our own text (which contains the real
- * CPUID read used for emulation) and kernel-provided pages are skipped. */
+#include "cpuid-decode.h"
+
+/* Patch every decoded CPUID instruction (0F A2) in this process's private
+ * executable mappings with CC 90 via /proc/self/mem. Writes to private
+ * mappings trigger COW: files on disk are never touched. Our own text (which
+ * contains the real CPUID read used for emulation) and kernel-provided pages
+ * are skipped. */
 static void cpuid_patch_region(int fd, unsigned long start, unsigned long end) {
-    unsigned char buf[8192];
-    unsigned long a = start;
-    while (a + 2 <= end) {
-        size_t want = end - a;
-        if (want > sizeof(buf)) want = sizeof(buf);
-        ssize_t r = pread(fd, buf, want, (off_t)a);
-        if (r < 2) break;
-        size_t n = (size_t)r;
-        for (size_t i = 0; i + 1 < n; i++) {
-            if (buf[i] == 0x0f && buf[i + 1] == 0xa2) {
-                unsigned char nb[2] = { 0xcc, 0x90 };
-                pwrite(fd, nb, 2, (off_t)(a + i));
-                i++;
+    unsigned char buf[65536];
+    unsigned long base = start;
+    size_t have = 0, idx = 0;
+    cpuid_init_tables();
+    while (base + idx < end) {
+        if (have - idx < 16 && base + have < end) {
+            size_t want;
+            ssize_t r;
+            if (idx > 0) {
+                memmove(buf, buf + idx, have - idx);
+                base += idx;
+                have -= idx;
+                idx = 0;
             }
+            want = sizeof(buf) - have;
+            if (want > end - (base + have)) want = (size_t)(end - (base + have));
+            if (want == 0) break;
+            r = pread(fd, buf + have, want, (off_t)(base + have));
+            if (r <= 0) break;
+            have += (size_t)r;
+            continue;
         }
-        /* overlap the chunk boundary by one byte so a 0F A2 pair split across
-         * two reads is still found */
-        a += (n == want && a + n < end) ? n - 1 : n;
+        if (idx >= have) break;
+        {
+            int is_cpuid = 0;
+            int len = cpuid_decode_insn(buf + idx, (int)(have - idx), &is_cpuid);
+            if (len <= 0) break; /* unexpected data: stop rather than corrupt code */
+            if (is_cpuid) {
+                unsigned char nb[2] = { 0xcc, 0x90 };
+                pwrite(fd, nb, 2, (off_t)(base + idx));
+            }
+            idx += (size_t)len;
+        }
     }
 }
 
@@ -1153,11 +1171,14 @@ static void cpuid_patch_all(void) {
     while (fgets(line, sizeof(line), f)) {
         unsigned long s = 0, e = 0;
         char perms[8] = "";
-        if (sscanf(line, "%lx-%lx %7s", &s, &e, perms) != 3) continue;
+        char pathbuf[512] = "";
+        char *path = pathbuf;
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %511[^\n]", &s, &e, perms, pathbuf) < 3) continue;
         if (!strchr(perms, 'x')) continue;
         if (!strchr(perms, 'p')) continue; /* never touch shared mappings */
-        if (strstr(line, "[vdso]") || strstr(line, "[vvar]") || strstr(line, "[vsyscall]")) continue;
-        if (cpuid_own_path_set && strstr(line, cpuid_own_path)) continue;
+        while (*path == ' ' || *path == '\t') path++;
+        if (*path != '/') continue; /* skip anonymous/JIT/vdso/vvar mappings */
+        if (cpuid_own_path_set && strstr(path, cpuid_own_path)) continue;
         cpuid_patch_region(fd, s, e);
     }
     close(fd);

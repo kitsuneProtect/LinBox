@@ -33,6 +33,7 @@ import type {
 } from "@sandbox/shared";
 import { DEFAULT_SECRET_MASK_PATHS, usesProtectedContainer } from "@sandbox/shared";
 import { boxPaths, dataDir } from "./paths";
+import { ensureBtrfsUpper } from "./btrfs";
 import { readConfig, readRuntime, updateBox, writeRuntime, RpcError } from "./store";
 import { ensureAuditLib } from "./auditlib";
 import {
@@ -65,7 +66,7 @@ import { rotateBoxLogs } from "./logs";
 import { autoLockContainer, containerStatus, prepareContainerForStart, requireContainerUnlocked } from "./container";
 import { closeRelays, startVethPortRelays, vethNames, type RelayHandle } from "./veth";
 import { cleanupDesktopHost, effectiveGuiPolicy, getActiveDesktop, prepareDesktopHost } from "./desktop";
-import { runTriggers } from "./triggers";
+import { runExitTriggersOnce, runTriggers } from "./triggers";
 import {
   allocateUnprivilegedPort,
   findPrivHelper,
@@ -346,10 +347,12 @@ export function ensureTransProxyBin(): string | null {
 
 export function ensureSeccompRunBin(): string | null {
   const src = fileURLToPath(new URL("../native/sandbox-seccomp-run.c", import.meta.url));
+  const hdr = fileURLToPath(new URL("../native/cpuid-decode.h", import.meta.url));
   const bin = fileURLToPath(new URL("../bin/sandbox-seccomp-run", import.meta.url));
   try {
     if (!existsSync(src)) return null;
-    if (!existsSync(bin) || statSync(bin).mtimeMs < statSync(src).mtimeMs) {
+    const newest = Math.max(statSync(src).mtimeMs, existsSync(hdr) ? statSync(hdr).mtimeMs : 0);
+    if (!existsSync(bin) || statSync(bin).mtimeMs < newest) {
       mkdirSync(path.dirname(bin), { recursive: true });
       const res = spawnSync("gcc", ["-O2", "-o", bin, src], { stdio: "ignore" });
       if (res.status !== 0 || !existsSync(bin)) return null;
@@ -414,12 +417,23 @@ function staticSupervisorWrap(config: BoxConfig, rawCommand: string): string[] |
   if (tokens.length === 0) return reject("empty");
   const target = tokens[0];
   if (!target.startsWith("/")) return reject("relative target");
-  /* Map the in-box user home to its host storage so the ELF can be checked. */
+  /* Map the in-box user home to its host storage so the ELF can be checked.
+   * User-mode homes are an overlay: files created inside the box live in
+   * upper/<home-index>/..., files from the base home live in home-lower/... */
   const user = resolveBoxUser(config);
   let hostPath: string = target;
   if (user.enabled && (target === user.home || target.startsWith(`${user.home}/`))) {
     const rel = target.slice(user.home.length).replace(/^\/+/, "");
-    hostPath = path.join(boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption)).root, "home-lower", rel);
+    if (!rel || rel.split("/").some((seg) => seg === ".." || seg === "")) return reject(`invalid home path: ${target}`);
+    const normRel = path.resolve("/", rel).slice(1);
+    if (path.isAbsolute(normRel)) return reject(`invalid home path: ${target}`);
+    const root = boxPaths(config.name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption)).root;
+    const specs = effectiveOverlaySpecs(config);
+    const homeIdx = specs.findIndex((s) => s.clean && path.resolve(s.path) === path.resolve(user.home));
+    const candidates: string[] = [];
+    if (homeIdx >= 0) candidates.push(path.join(root, "upper", String(homeIdx), normRel));
+    candidates.push(path.join(root, "home-lower", normRel));
+    hostPath = candidates.find((c) => existsSync(c)) ?? candidates[0];
   }
   if (!isStaticElf(hostPath)) return reject(`not a static ELF: ${hostPath}`);
   return ["/tmp/.sandbox-seccomp-run", "--", ...tokens];
@@ -1740,7 +1754,7 @@ function buildBwrapArgs(
   const effectiveCommand = wineBackend ? wineWrapCommand(config, rawCommand) : rawCommand;
   const p = boxPaths(name, config.storagePath, config.ramDisk, usesProtectedContainer(config.encryption));
   ensureDir(p.root);
-  ensureDir(p.upper);
+  ensureBtrfsUpper(p.upper);
   ensureDir(p.work);
   repairUpperPermissions(config);
   cleanupStaleBrowserLocks(config);
@@ -2170,7 +2184,11 @@ function buildBwrapArgs(
     args.push("--setenv", "SANDBOX_SECCOMP_DEBUG", process.env.SANDBOX_SECCOMP_DEBUG);
   }
   if (shimLib) {
-    args.push("--setenv", "LD_PRELOAD", "/tmp/.sandbox-audit.so");
+    /* The static-binary supervisor must not inherit the LD_PRELOAD shim:
+     * its execve() wrapper resets PR_SET_TSC to ENABLE before exec, which
+     * would disable RDTSC trapping in the static target. The supervisor
+     * implements the same spoofing itself. */
+    if (!staticWrap) args.push("--setenv", "LD_PRELOAD", "/tmp/.sandbox-audit.so");
     if (config.audit) args.push("--setenv", "SANDBOX_AUDIT_LOG", "/tmp/.sandbox-audit.log");
     if (config.trace) {
       args.push(
@@ -2503,6 +2521,7 @@ async function prepareManagedNetwork(
     backendPorts.push(...config.network.ports.map((p) => ({ ...p })));
   }
   const backendNetwork: NetworkConfig = { ...config.network, ports: backendPorts };
+  const staticWrap = Boolean(staticSupervisorWrap(config, commandOverride ?? config.command));
   const bwrapArgs = buildBwrapArgs(config, commandOverride, config.security.seccomp ? 3 : undefined, {
     proxyEnvUrl: resolvedProxy?.envUrl,
     tlsProxyUrl: tlsProxyUrlValue,
@@ -2531,7 +2550,7 @@ async function prepareManagedNetwork(
   const agentConfig = {
     bwrapBin: bwrapSpec.bin,
     bwrapArgs: bwrapSpec.args,
-    seccompFile: config.security.seccomp ? ensureSeccompFile(name, config) : undefined,
+    seccompFile: config.security.seccomp ? ensureSeccompFile(name, config, staticWrap) : undefined,
     pidFile: forExec ? undefined : paths.pidFile,
     nftRuleset,
     sysctls: spoofTcpSysctls(config),
@@ -2931,7 +2950,7 @@ async function startManagedBox(name: string, config: BoxConfig, commandOverride?
       });
       repairUpperPermissions(config);
       autoLockContainer(name, config);
-      void runTriggers(name, "exit", config);
+      void runExitTriggersOnce(name, config, bwrapPid ?? sup.pid);
     }
   };
   sup.on("exit", (code, signal) => {
@@ -3219,7 +3238,7 @@ async function startBoxInner(name: string, config: BoxConfig, commandOverride: s
       repairUpperPermissions(config);
       autoLockContainer(name, config);
       cleanupDesktopHost(name);
-      void runTriggers(name, "exit", config);
+      void runExitTriggersOnce(name, config, child.pid);
     }
   });
   child.on("error", (err) => {
@@ -3254,6 +3273,7 @@ export async function stopBox(name: string, timeoutMs = 3000) {
       rotateBoxLogs(name, config);
       repairUpperPermissions(config);
       autoLockContainer(name, config);
+      await runExitTriggersOnce(name, config, runtime.pid);
       await runTriggers(name, "stop", config);
     }
     return { stopped: true };
@@ -3308,6 +3328,27 @@ export async function stopBox(name: string, timeoutMs = 3000) {
   }
   if (isAlive(pid) || isAlive(netPid) || isAlive(netAuxPid)) sendSignal("SIGKILL");
   killCgroup(runtime.cgroup);
+  // Wait briefly for the child/supervisor exit handler to finalize runtime
+  // state and fire the exit trigger while the runtime pid is still intact;
+  // otherwise the handler would observe pid=undefined and skip it.
+  const exitedChild = children.get(name);
+  if (exitedChild && exitedChild.exitCode === null && exitedChild.signalCode === null) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      exitedChild.once("exit", done);
+      const timer = setTimeout(done, Math.min(Math.max(timeoutMs, 500), 1500));
+      try {
+        (timer as unknown as { unref?: () => void }).unref?.();
+      } catch {
+        /* ignore */
+      }
+    });
+  }
   if (runtime.netBackend || runtime.netBackend === "veth" || netPid || netAuxPid) {
     closeRelays(vethRelays.get(name));
     vethRelays.delete(name);
@@ -3335,7 +3376,7 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     netAuxPid: undefined,
     netBackend: undefined,
     netProxyUrl: undefined,
-    exitedAt: new Date().toISOString(),
+    exitedAt: next.exitedAt ?? new Date().toISOString(),
     // Preserve an exit code already recorded by the finalize path (e.g. the
     // command exited just before stop) instead of blanking it.
     exitCode: next.exitCode ?? null,
@@ -3347,6 +3388,7 @@ export async function stopBox(name: string, timeoutMs = 3000) {
     rotateBoxLogs(name, config);
     repairUpperPermissions(config);
     autoLockContainer(name, config);
+    await runExitTriggersOnce(name, config, pid);
     await runTriggers(name, "stop", config);
   }
   return { stopped: true };

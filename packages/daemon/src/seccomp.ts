@@ -332,7 +332,10 @@ export function buildSeccompFilter(
     if (!strict) {
       // Mirror the deny-list behavior: non-strict allowlist keeps the
       // Chromium/namespace-sandbox and nested-bwrap syscalls available.
+      // ptrace is never part of the untrusted-code allowlist (only the
+      // compat deny-list intentionally leaves it available for browsers).
       for (const name of STRICT_ONLY) {
+        if (name === "ptrace") continue;
         const nr = numbers[name];
         if (typeof nr === "number") allowed.add(nr);
       }

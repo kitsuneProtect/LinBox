@@ -39,7 +39,7 @@ import { boxPaths, configDir, dataDir, runtimeDir } from "./paths";
 import { readRuntime, writeRuntime, RpcError } from "./store";
 import { rotateBoxLogs } from "./logs";
 import { killCgroup, removeCgroup, setupCgroup } from "./cgroup";
-import { runTriggers } from "./triggers";
+import { runExitTriggersOnce, runTriggers } from "./triggers";
 import { autoLockContainer } from "./container";
 import { cleanupDesktopHost } from "./desktop";
 import { ensureAuditLib } from "./auditlib";
@@ -2657,7 +2657,7 @@ export async function startMicroVm(
       } catch {
         /* ignore */
       }
-      void runTriggers(name, "exit", config);
+      void runExitTriggersOnce(name, config, pid);
     }
   };
   child.on("exit", (code, signal) => {

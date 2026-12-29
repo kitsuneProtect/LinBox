@@ -1532,20 +1532,34 @@ async function runSpoofing(): Promise<void> {
       };
     });
 
-    await runTest("S5", "Статический бинарник обходит LD_PRELOAD-шим (известное ограничение)", "box e2e-spoof → ~/probes/probe_static / probe_cpuid_static", "сравнение MHz/CPUID с моделью", async () => {
+    await runTest("S5", "Статический бинарник: seccomp-run supervisor (CPUID/RDTSC без LD_PRELOAD)", "box e2e-spoof (stopped one-shot) → /home/sandbox/probes/probe_static, probe_cpuid_static", "сравнение CPUID и MHz с моделью", async () => {
       if (!fixturesOk) return { skip: true, detail: "пробы не собраны" };
       const sp = await rpc<any>("boxes.spoofing", { name: spoof });
       const model = sp?.model ?? {};
-      const r = await execBox(spoof, "~/probes/probe_static 2>&1 | grep -E 'MHZ|OVERHEAD'; ~/probes/probe_cpuid_static 2>&1 | grep -E 'VENDOR|BRAND'", 60000);
-      const m = kv(r.out);
-      const staticMhz = Number(m.MHZ);
-      const modelMhz = Number(model?.cpu?.mhz);
-      const vendorBypass = Boolean(m.VENDOR) && m.VENDOR !== model?.cpu?.vendor;
-      const brandBypass = Boolean(m.BRAND) && (m.BRAND ?? "").trim() !== String(model?.cpu?.brand ?? "").trim();
-      const bypassed = vendorBypass || brandBypass;
+      await stopBox(spoof);
+      const rc = await execBox(spoof, "/home/sandbox/probes/probe_cpuid_static", 60000);
+      const cm = kv(rc.out);
+      const cpuidOk =
+        cm.VENDOR === model?.cpu?.vendor &&
+        (cm.BRAND ?? "").trim() === String(model?.cpu?.brand ?? "").trim() &&
+        Number(cm.FAMILY) === Number(model?.cpu?.family) &&
+        Number(cm.MODEL) === Number(model?.cpu?.model) &&
+        Number(cm.STEPPING) === Number(model?.cpu?.stepping) &&
+        cm.HYPERVISOR === "0";
+      const rr = await execBox(spoof, "/home/sandbox/probes/probe_static", 120000);
+      const rm = kv(rr.out);
+      const mhz = Number(rm.MHZ);
+      const wantMhz = Number(model?.cpu?.mhz);
+      const mhzOk = Number.isFinite(mhz) && wantMhz > 0 && Math.abs(mhz - wantMhz) / wantMhz <= 0.05;
+      const monoOk = rm.MONOTONIC === "1";
+      const overhead = parseFloat(String(rm.OVERHEAD_CYCLES_PER_CALL ?? "").split(/\s+/)[0] ?? "0");
+      const overheadOk = overhead > 1000;
+      const aux = Number(rm.RDTSCP_AUX);
+      const auxOk = Number.isFinite(aux) && aux >= 0 && aux < Math.max(1, Number(model?.cpu?.threads ?? 1));
+      const ok = rc.code === 0 && rr.code === 0 && cpuidOk && mhzOk && monoOk && overheadOk && auxOk;
       return {
-        skip: true,
-        detail: `static MHz=${m.MHZ ?? "?"} (model ${modelMhz}) vendor=${m.VENDOR ?? "?"} (model ${model?.cpu?.vendor}) brand="${trunc(m.BRAND ?? "", 36)}" — ${bypassed ? "шим не перехватывает статику (ожидаемо, ограничение PLAN.md)" : "значения совпали с моделью"}`,
+        ok,
+        detail: `static CPUID vendor=${cm.VENDOR} brand="${trunc(cm.BRAND ?? "", 36)}" match=${cpuidOk}; RDTSC MHz=${rm.MHZ ?? "?"} (model ${wantMhz}) mono=${rm.MONOTONIC} aux=${rm.RDTSCP_AUX} overhead=${rm.OVERHEAD_CYCLES_PER_CALL ?? "?"} — seccomp-run supervisor (ptrace + PR_SET_TSC), без LD_PRELOAD`,
       };
     });
   } finally {

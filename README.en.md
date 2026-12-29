@@ -248,9 +248,9 @@ spoofing
 | Layer | Namespace | MicroVM |
 |---|---|---|
 | Fake fs/proc/sys | bind-mount + shim | 9p `spoofroot` + shim in the guest |
-| CPUID | Intel — faulting; AMD — int3 patch + SIGTRAP | QEMU `-cpu max` + vendor/brand |
-| Static binaries | seccomp user-notif (`sandbox-seccomp-run`): ADDFD redirects, uname/sysinfo/statfs via `process_vm_writev`, CPUID via ptrace | guest CPUID comes from QEMU |
-| RDTSC/RDTSCP | shim `PR_SET_TSC` (dynamic, vDSO-compatible) | shim + `clocksource=tsc` |
+| CPUID | Intel — faulting; AMD — int3 patch with x86-64 decoder + SIGTRAP | QEMU `-cpu max` + vendor/brand |
+| Static binaries | seccomp user-notif (`sandbox-seccomp-run`): ADDFD redirects, uname/sysinfo/statfs via `process_vm_writev`, CPUID (int3+decoder) and RDTSC/RDTSCP (`PR_SET_TSC`+SIGSEGV) via ptrace; direct static ELF invocation only | guest CPUID comes from QEMU |
+| RDTSC/RDTSCP | shim `PR_SET_TSC` (dynamic, vDSO-compatible); static — `sandbox-seccomp-run` (ptrace) | shim + `clocksource=tsc` |
 | Anti-VM | CPUID hideHypervisor (if the CPU supports it) | `diskSerial`, MAC, `hideHypervisor` (QEMU + TSC clocksource), fake SMBIOS/DMI |
 | Browser/TLS | host helper + env/transparent proxy | host helper via `10.0.2.2` + `tlsroot` + guest relay |
 | Network/TCP | fake sysfs + managed netns + nft; relays reshape TTL/MSS/window | fake sysfs + guest nftables/DNS + TCP sysctl |
@@ -427,7 +427,7 @@ Spins up a temporary portable instance (`SANDBOX_HOME=/tmp/…`, its own daemon 
 | **Windows preset** is OS-layer cosmetics | Userspace cannot emulate the NT kernel and kernel-mode checks | Wine (the `wine`/WinVM backend) / a Windows VM |
 | **Side channels** (cache/timing on shared hardware) | Physics of shared hardware; RDTSC is spoofable, cache is not | None (MicroVM separates the kernel, not the die) |
 
-**Fundamental for Namespace** (shared kernel; the boundary is MicroVM only): kernel-level attacks and kernel fingerprints, raw `RDTSC` outside the vDSO and unpatchable instructions, the host's native GPU/WebGL stack, the host kernel's TCP stack beyond the relays; static binaries outside the seccomp user-notif interception (uname/statfs/open + CPUID via ptrace) are invisible to the shim.
+**Fundamental for Namespace** (shared kernel; the boundary is MicroVM only): kernel-level attacks and kernel fingerprints, RDPID/unpatchable instructions, the host's native GPU/WebGL stack, the host kernel's TCP stack beyond the relays; static binaries are spoofed only when launched directly as the box command / one-shot exec (`sandbox-seccomp-run`: seccomp user-notif + ptrace CPUID/RDTSC/RDTSCP), while static binaries launched from a shell command or inside an already running box are not wrapped; the vDSO uses the real TSC.
 
 **Fundamental for MicroVM** (the boundary is the QEMU code): VM detection (virtio/SMBIOS/TSC artifacts are partially spoofable; fully hiding the hypervisor is an arms race), VM escape via QEMU/virtio 0-days, `RAM ≥ 2048 MB → -M pc` (a workaround for an upstream `-M microvm` bug), virtio-sound requires QEMU built with audio backends (`qemu-base` ships only `none`/`wav` — hence audio goes over PulseAudio-over-TCP).
 
